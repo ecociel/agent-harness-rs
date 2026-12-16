@@ -1,0 +1,437 @@
+//! Journal events: the facts a run records, one JSON object per entry.
+//!
+//! A `Recorded` is the journal entry. Its header (`schema`, `seq`, `at`) and
+//! the event's `kind` and fields share one object. Unknown fields are ignored
+//! so older readers accept newer writers, and an unknown `kind` is a decode
+//! error rather than a silent skip.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
+
+/// The journal format version every `Recorded` carries.
+pub const SCHEMA_VERSION: u16 = 1;
+
+/// Wall-clock time in unix milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Timestamp(u64);
+
+impl Timestamp {
+    pub const fn new(millis: u64) -> Self {
+        Self(millis)
+    }
+
+    pub const fn as_millis(self) -> u64 {
+        self.0
+    }
+}
+
+/// Names a wait on a user, so a later signal can resolve it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WaitId(String);
+
+impl WaitId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunInput {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<crate::model::Message>,
+}
+
+/// Settings fixed when a run starts, so a replay runs under the same terms.
+/// `tools` maps each tool name to its fingerprint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pin {
+    pub schema: u16,
+    pub instructions: String,
+    pub model: String,
+    pub max_turns: u32,
+    pub max_repairs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParentRef {
+    pub run: RunId,
+}
+
+/// Replaces history entries `from..to` with `insert`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistoryEdit {
+    pub from: u32,
+    pub to: u32,
+    #[serde(rename = "with", default, skip_serializing_if = "Vec::is_empty")]
+    pub insert: Vec<crate::model::Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tag {
+    pub key: String,
+    pub value: String,
+}
+
+/// What a suspended run is waiting for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Wait {
+    Approval { call: CallId },
+    Connector { call: CallId },
+    User { id: WaitId },
+    Timer { until: Timestamp },
+    UnknownOutcome { call: CallId },
+    Child { child: RunId },
+}
+
+/// A gate's ruling on one tool call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Decision {
+    Allow,
+    Deny { reason: String },
+    Await { wait: Wait },
+    Halt { reason: StopReason },
+}
+
+/// An output check's ruling on the final answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Verdict {
+    Accept,
+    Revise { output: String },
+    Block { reason: String },
+}
+
+/// What to do after a failed model call. `after` is recorded in milliseconds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Recovery {
+    Retry {
+        #[serde(with = "millis")]
+        after: Duration,
+    },
+    Fallback {
+        model: String,
+    },
+    GiveUp,
+}
+
+mod millis {
+    use std::time::Duration;
+
+    use serde::{Deserialize, Deserializer, Serializer, ser::Error};
+
+    pub fn serialize<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(u64::try_from(d.as_millis()).map_err(S::Error::custom)?)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        u64::deserialize(d).map(Duration::from_millis)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    Completed,
+    MaxTurns,
+    MaxRepairs,
+    BudgetExhausted,
+    Guardrail,
+    Policy,
+    LoopDetected,
+    Cancelled,
+    Failed,
+    Refused,
+    Truncated,
+    Suspended,
+}
+
+/// The answer that resolves a wait. `expired` marks a wait that timed out,
+/// and `rerun` asks for the waiting step to run again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub expired: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rerun: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildTask {
+    pub prompt: String,
+}
+
+/// How a child run ended, as its parent records it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Completion {
+    pub child: RunId,
+    pub end_seq: Seq,
+    pub reason: StopReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+/// One fact in a run's journal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Event {
+    RunStarted {
+        input: RunInput,
+        pin: Pin,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<ParentRef>,
+    },
+    /// Fences writes from the previous worker.
+    RunClaimed {
+        epoch: Epoch,
+    },
+    HistoryEdited {
+        hook: String,
+        edit: HistoryEdit,
+    },
+    ModelStarted {
+        turn: u32,
+        attempt: u32,
+        request: crate::model::Request,
+    },
+    ModelDone {
+        turn: u32,
+        reply: crate::model::Message,
+        usage: crate::model::Usage,
+    },
+    ModelFailed {
+        turn: u32,
+        class: crate::model::ErrorClass,
+        recovery: Recovery,
+    },
+    ModelLost {
+        turn: u32,
+    },
+    ToolGated {
+        call: CallId,
+        decision: Decision,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<Tag>,
+    },
+    ToolStarted {
+        call: CallId,
+        effect: crate::tool::Effect,
+        key: IdemKey,
+    },
+    ToolDone {
+        call: CallId,
+        outcome: crate::tool::ToolOutcome,
+    },
+    ToolLost {
+        call: CallId,
+    },
+    WaitResolved {
+        wait: WaitId,
+        signal: Signal,
+    },
+    OutputChecked {
+        verdict: Verdict,
+    },
+    RunStopping {
+        reason: StopReason,
+    },
+    RunEnded {
+        reason: StopReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
+    ChildSpawned {
+        child: RunId,
+        key: ChildKey,
+        task: ChildTask,
+    },
+    ChildSteered {
+        child: RunId,
+        message: String,
+    },
+    ChildCancelRequested {
+        child: RunId,
+    },
+    /// Written to the parent's journal.
+    ChildCompleted {
+        completion: Completion,
+    },
+    CompletionDelivered {
+        child: RunId,
+        completion: Seq,
+    },
+}
+
+/// A journal entry: the header and the event in one JSON object.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Recorded {
+    pub schema: u16,
+    pub seq: Seq,
+    pub at: Timestamp,
+    #[serde(flatten)]
+    pub event: Event,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::model::{ErrorClass, Message, Request, Role, Usage};
+    use crate::tool::{Effect, ToolOutcome};
+
+    fn msg(role: Role, text: &str) -> Message {
+        Message {
+            role,
+            content: text.into(),
+            parts: vec![],
+            tool_calls: vec![],
+            tool_call_id: None,
+            name: None,
+            source: None,
+            opaque: None,
+        }
+    }
+
+    fn recorded(seq: u64, event: Event) -> Recorded {
+        Recorded {
+            schema: SCHEMA_VERSION,
+            seq: Seq::new(seq),
+            at: Timestamp::new(1_700_000_000_000),
+            event,
+        }
+    }
+
+    #[test]
+    fn every_event_round_trips_as_one_object() {
+        let (c1, kid, hi) = (CallId::new("c1"), RunId::new("kid"), msg(Role::User, "hi"));
+        let hi_json = json!({"role": "user", "content": "hi"});
+        #[rustfmt::skip]
+        let cases: Vec<(Event, Value)> = vec![
+            (Event::RunStarted {
+                input: RunInput { messages: vec![hi.clone()] },
+                pin: Pin { schema: 1, instructions: "be brief".into(), model: "m1".into(), max_turns: 8,
+                    max_repairs: 2, max_tokens: Some(512), temperature: None,
+                    tools: BTreeMap::from([("grep".into(), "fp1".into())]) },
+                parent: Some(ParentRef { run: RunId::new("p") }) },
+             json!({"kind": "run_started", "input": {"messages": [hi_json]},
+                "pin": {"schema": 1, "instructions": "be brief", "model": "m1", "max_turns": 8,
+                    "max_repairs": 2, "max_tokens": 512, "tools": {"grep": "fp1"}},
+                "parent": {"run": "p"}})),
+            (Event::RunClaimed { epoch: Epoch::new(2) }, json!({"kind": "run_claimed", "epoch": 2})),
+            (Event::HistoryEdited { hook: "compact".into(),
+                edit: HistoryEdit { from: 0, to: 3, insert: vec![hi.clone()], source: None } },
+             json!({"kind": "history_edited", "hook": "compact", "edit": {"from": 0, "to": 3, "with": [hi_json]}})),
+            (Event::ModelStarted { turn: 1, attempt: 0, request: Request { model: "m1".into(),
+                messages: vec![hi], tools: vec![], max_tokens: None, temperature: None } },
+             json!({"kind": "model_started", "turn": 1, "attempt": 0,
+                "request": {"model": "m1", "messages": [hi_json]}})),
+            (Event::ModelDone { turn: 1, reply: msg(Role::Assistant, "yo"),
+                usage: Usage { input: 3, output: 1, cached: 0, reasoning: 0 } },
+             json!({"kind": "model_done", "turn": 1, "reply": {"role": "assistant", "content": "yo"},
+                "usage": {"input": 3, "output": 1}})),
+            (Event::ModelFailed { turn: 1, class: ErrorClass::RateLimit,
+                recovery: Recovery::Retry { after: Duration::from_millis(1500) } },
+             json!({"kind": "model_failed", "turn": 1, "class": "rate_limit",
+                "recovery": {"kind": "retry", "after": 1500}})),
+            (Event::ModelLost { turn: 2 }, json!({"kind": "model_lost", "turn": 2})),
+            (Event::ToolGated { call: c1.clone(),
+                decision: Decision::Await { wait: Wait::Approval { call: c1.clone() } },
+                by: Some("policy".into()), tags: vec![Tag { key: "risk".into(), value: "write".into() }] },
+             json!({"kind": "tool_gated", "call": "c1",
+                "decision": {"kind": "await", "wait": {"kind": "approval", "call": "c1"}},
+                "by": "policy", "tags": [{"key": "risk", "value": "write"}]})),
+            (Event::ToolStarted { call: c1.clone(), effect: Effect::Once, key: IdemKey::new("k1") },
+             json!({"kind": "tool_started", "call": "c1", "effect": "once", "key": "k1"})),
+            (Event::ToolDone { call: c1.clone(), outcome: ToolOutcome::Ok { content: "42".into() } },
+             json!({"kind": "tool_done", "call": "c1", "outcome": {"kind": "ok", "content": "42"}})),
+            (Event::ToolLost { call: c1 }, json!({"kind": "tool_lost", "call": "c1"})),
+            (Event::WaitResolved { wait: WaitId::new("w1"),
+                signal: Signal { value: Some("yes".into()), expired: true, ..Signal::default() } },
+             json!({"kind": "wait_resolved", "wait": "w1", "signal": {"value": "yes", "expired": true}})),
+            (Event::OutputChecked { verdict: Verdict::Revise { output: "shorter".into() } },
+             json!({"kind": "output_checked", "verdict": {"kind": "revise", "output": "shorter"}})),
+            (Event::RunStopping { reason: StopReason::BudgetExhausted },
+             json!({"kind": "run_stopping", "reason": "budget_exhausted"})),
+            (Event::RunEnded { reason: StopReason::Completed, output: Some("ok".into()) },
+             json!({"kind": "run_ended", "reason": "completed", "output": "ok"})),
+            (Event::ChildSpawned { child: kid.clone(), key: ChildKey::new("ck"),
+                task: ChildTask { prompt: "dig".into() } },
+             json!({"kind": "child_spawned", "child": "kid", "key": "ck", "task": {"prompt": "dig"}})),
+            (Event::ChildSteered { child: kid.clone(), message: "faster".into() },
+             json!({"kind": "child_steered", "child": "kid", "message": "faster"})),
+            (Event::ChildCancelRequested { child: kid.clone() },
+             json!({"kind": "child_cancel_requested", "child": "kid"})),
+            (Event::ChildCompleted { completion: Completion { child: kid.clone(), end_seq: Seq::new(9),
+                reason: StopReason::Completed, output: Some("done".into()) } },
+             json!({"kind": "child_completed",
+                "completion": {"child": "kid", "end_seq": 9, "reason": "completed", "output": "done"}})),
+            (Event::CompletionDelivered { child: kid, completion: Seq::new(4) },
+             json!({"kind": "completion_delivered", "child": "kid", "completion": 4})),
+        ];
+
+        for (i, (event, mut want)) in cases.into_iter().enumerate() {
+            let rec = recorded(i as u64, event);
+            let fields = want.as_object_mut().unwrap();
+            fields.insert("schema".into(), json!(1));
+            fields.insert("seq".into(), json!(i));
+            fields.insert("at".into(), json!(1_700_000_000_000u64));
+            assert_eq!(serde_json::to_value(&rec).unwrap(), want, "encode {i}");
+            assert_eq!(
+                serde_json::from_value::<Recorded>(want).unwrap(),
+                rec,
+                "decode {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_kind_is_an_error() {
+        let raw = json!({"schema": 1, "seq": 0, "at": 0, "kind": "tool_exploded", "call": "c1"});
+        assert!(serde_json::from_value::<Recorded>(raw).is_err());
+    }
+
+    #[test]
+    fn extra_fields_are_ignored() {
+        let raw = json!({"schema": 1, "seq": 3, "at": 1_700_000_000_000u64, "kind": "tool_lost",
+            "call": "c1", "trace": "abc", "extra": {"nested": true}});
+        let want = recorded(
+            3,
+            Event::ToolLost {
+                call: CallId::new("c1"),
+            },
+        );
+        assert_eq!(serde_json::from_value::<Recorded>(raw).unwrap(), want);
+    }
+}
