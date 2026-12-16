@@ -196,7 +196,6 @@ pub trait Hooks: Send + Sync {
     fn before_tool(&self, s: &RunState, call: &ToolCall) -> Option<Decision> { None }
     fn after_tool(&self, s: &RunState, call: &ToolCall, out: &mut ToolOutcome) {}
     fn check_output(&self, s: &RunState, output: &str) -> Option<Verdict> { None }
-    fn after_run(&self, s: &RunState) {}
 }
 pub trait Redactor: Send + Sync {           // the ring, not a step
     fn redact(&self, text: &str) -> Result<String, RedactError>;
@@ -208,6 +207,7 @@ Rules:
 - Hooks run in list order. The first `Some` from `before_tool` or `recover` wins, and the deciding hook's name is recorded.
 - `WrapModel` and `WrapTool` are middleware around IO, so they are not pure. They are deferred to Phase 3 and take the shape of wrapper traits around `ModelProvider` and `Tool`, not methods on `Hooks`.
 - Purity is enforced by `&RunState`. The modified reply or result is what gets recorded.
+- After-run observation is an `EventSink` on `RunEnded`. A hook that returns `()` can only act through side effects, so `after_run` is not a hook.
 
 ## 6. Durable journal
 

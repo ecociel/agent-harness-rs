@@ -27,6 +27,8 @@ pub trait Hooks: Send + Sync {
     /// on `ModelStarted`, not a separate hook event.
     fn before_model(&self, _state: &RunState, _request: &mut Request) {}
 
+    /// Mutates the reply in place. The runner journals the final reply
+    /// on `ModelDone`, not a separate hook event.
     fn after_model(&self, _state: &RunState, _reply: &mut Message) {}
 
     fn recover(&self, _state: &RunState, _err: &ModelError) -> Option<crate::Recovery> {
@@ -37,13 +39,13 @@ pub trait Hooks: Send + Sync {
         None
     }
 
+    /// Mutates the outcome in place. The runner journals the final outcome
+    /// on `ToolDone`, not a separate hook event.
     fn after_tool(&self, _state: &RunState, _call: &ToolCall, _outcome: &mut ToolOutcome) {}
 
     fn check_output(&self, _state: &RunState, _output: &str) -> Option<Verdict> {
         None
     }
-
-    fn after_run(&self, _state: &RunState) {}
 }
 
 /// Hooks in registration order.
@@ -67,6 +69,8 @@ impl HookList {
             .find_map(|(name, hook)| pick(hook.as_ref()).map(|value| (name.as_str(), value)))
     }
 
+    /// Returns `RunStopping`. The runner calls this after `RunStarted` is
+    /// appended, in `Compose`, where that event is legal.
     pub fn before_run(&self, state: &RunState, input: &RunInput) -> Option<Event> {
         let (hook, reason) = self.first(|hook| hook.before_run(state, input))?;
         Some(Event::RunStopping {
@@ -128,12 +132,6 @@ impl HookList {
             hook: Some(hook.to_owned()),
         })
     }
-
-    pub fn after_run(&self, state: &RunState) {
-        for (_, hook) in &self.hooks {
-            hook.after_run(state);
-        }
-    }
 }
 
 /// Phase 3 points. Nothing in this slice calls them.
@@ -156,7 +154,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::{CallId, Recorded, SCHEMA_VERSION, Seq, State, Timestamp, fold_one};
+    use crate::{CallId, CallState, Recorded, SCHEMA_VERSION, Seq, State, Timestamp, fold_one};
 
     struct Named {
         name: &'static str,
@@ -300,5 +298,79 @@ mod tests {
         };
         fold_one(folded, &recorded).unwrap();
         assert_eq!(seen.lock().unwrap().len(), calls);
+    }
+
+    #[test]
+    fn each_decision_folds_from_its_call_site() {
+        let list = pair(&Arc::new(Mutex::new(Vec::new())), true);
+        let call = ToolCall {
+            id: CallId::new("c1"),
+            name: "grep".into(),
+            arguments: serde_json::json!({}),
+        };
+        let err = crate::ModelError {
+            class: crate::ErrorClass::Transient,
+            retry_after: None,
+            usage: crate::Usage::default(),
+            message: "down".into(),
+        };
+        let input = crate::RunInput { messages: vec![] };
+        let base = RunState::new(crate::RunId::new("r"));
+        let fold = |from, event, calls| {
+            let s = RunState {
+                state: from,
+                calls,
+                ..base.clone()
+            };
+            fold_one(
+                s,
+                &Recorded {
+                    schema: SCHEMA_VERSION,
+                    seq: Seq::new(1),
+                    at: Timestamp::new(0),
+                    event,
+                },
+            )
+            .unwrap()
+            .state
+        };
+        let open = vec![CallState {
+            call: call.clone(),
+            decision: None,
+            started: None,
+            outcome: None,
+        }];
+        assert_eq!(
+            fold(
+                State::Compose,
+                list.before_run(&base, &input).unwrap(),
+                vec![]
+            ),
+            State::Closing
+        );
+        assert_eq!(
+            fold(State::Compose, list.context(&base, &[]).unwrap(), vec![]),
+            State::Compose
+        );
+        let mut model = base.clone();
+        model.state = State::Model;
+        assert_eq!(
+            fold(State::Model, list.recover(&model, &err).unwrap(), vec![]),
+            State::Closing
+        );
+        let mut gate = base.clone();
+        gate.state = State::Gate;
+        assert_eq!(
+            fold(State::Gate, list.before_tool(&gate, &call).unwrap(), open),
+            State::Tools
+        );
+        assert_eq!(
+            fold(
+                State::Verify,
+                list.check_output(&base, "answer").unwrap(),
+                vec![]
+            ),
+            State::Closing
+        );
     }
 }
