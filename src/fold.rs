@@ -166,22 +166,24 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             }
         }
         Event::ModelFailed { recovery, .. } => {
-            s.pending_model = None;
             s.retry = None;
             match recovery {
                 Recovery::GiveUp => {
+                    s.pending_model = None;
                     s.stop = Some(StopReason::Failed);
                     s.calls.clear();
                     s.waits.clear();
                     State::Closing
                 }
                 Recovery::Retry { after } => {
+                    s.pending_model = None;
                     s.retry = Some(PendingRetry {
                         at: rec.at,
                         after: *after,
                     });
                     State::Compose
                 }
+                // The attempt is unfinished, so the turn stays open, as with ModelLost.
                 Recovery::Fallback { .. } => State::Compose,
             }
         }

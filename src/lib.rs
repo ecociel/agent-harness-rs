@@ -9,6 +9,7 @@ mod error;
 mod event;
 mod fold;
 mod ids;
+mod journal;
 mod model;
 mod next;
 mod state;
@@ -23,6 +24,7 @@ pub use fold::{
     CallState, ChildState, FoldError, PendingModel, PendingRetry, RunState, fold, fold_one,
 };
 pub use ids::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
+pub use journal::{Journal, MemJournal};
 pub use model::{
     ErrorClass, FinishReason, Message, ModelError, ModelProvider, Part, PartKind, Request,
     Response, Role, ToolCall, ToolSpec, Usage,
