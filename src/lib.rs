@@ -10,6 +10,7 @@ mod event;
 mod fold;
 mod ids;
 mod journal;
+mod journaltest;
 mod model;
 mod next;
 mod state;
@@ -25,6 +26,7 @@ pub use fold::{
 };
 pub use ids::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 pub use journal::{Journal, MemJournal};
+pub use journaltest::conformance;
 pub use model::{
     ErrorClass, FinishReason, Message, ModelError, ModelProvider, Part, PartKind, Request,
     Response, Role, ToolCall, ToolSpec, Usage,
