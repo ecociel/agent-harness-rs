@@ -1,0 +1,11 @@
+[package]
+name = "ecociel-agent-harness"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Agent harness with a durable journal and pure fold, next and hooks"
+repository = "https://github.com/ecociel/agent-harness-rs"
+
+[dependencies]
+thiserror = "2"
