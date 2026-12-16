@@ -11,7 +11,10 @@ const LONG_RETRY: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
     Start,
-    Compose,
+    /// Call the model. `model` is the fallback override, or the pin's model.
+    Compose {
+        model: String,
+    },
     LoseModel,
     Gate {
         calls: Vec<CallId>,
@@ -43,7 +46,7 @@ impl Step {
     pub fn records(&self) -> Option<EventKind> {
         Some(match self {
             Step::Start => EventKind::RunStarted,
-            Step::Compose => EventKind::ModelStarted,
+            Step::Compose { .. } => EventKind::ModelStarted,
             Step::LoseModel => EventKind::ModelLost,
             Step::Gate { .. } => EventKind::ToolGated,
             Step::Execute { .. } => EventKind::ToolStarted,
@@ -113,7 +116,13 @@ fn compose(s: &RunState, now: Timestamp) -> Step {
             reason: StopReason::MaxTurns,
         }
     } else {
-        Step::Compose
+        Step::Compose {
+            model: s
+                .model_override
+                .clone()
+                .or_else(|| s.pin.as_ref().map(|p| p.model.clone()))
+                .unwrap_or_default(),
+        }
     }
 }
 
@@ -128,6 +137,12 @@ mod tests {
     use super::*;
     use crate::fold::tests::journal;
     use crate::{EDGES, ErrorClass, Event, PendingRetry, Recovery, RunId, fold, fold_one};
+
+    fn composed(model: &str) -> Step {
+        Step::Compose {
+            model: model.into(),
+        }
+    }
 
     fn records_an_edge(from: State, step: &Step) -> bool {
         match step.records() {
@@ -161,7 +176,7 @@ mod tests {
             (0, Step::Start), (3, Step::LoseModel), (5, Step::Execute { calls: ids(&["c1"]) }),
             (11, Step::Verify { output: "ok".into() }), (17, Step::Gate { calls: ids(&["c3"]) }),
             (18, Step::Execute { calls: ids(&["c2", "c3"]) }), (21, Step::LoseTools { calls: ids(&["c3"]) }),
-            (22, Step::Park), (25, Step::Compose), (35, Step::Close), (36, Step::End),
+            (22, Step::Park), (25, composed("m")), (35, Step::Close), (36, Step::End),
         ];
         for (n, step) in want {
             let s = fold(&run, &j[..n]).unwrap();
@@ -197,9 +212,9 @@ mod tests {
             let until = Timestamp::new(at.as_millis() + secs * 1_000);
             let before = Timestamp::new(until.as_millis() - 1);
             assert_eq!(next(&s, before), Step::Sleep { until }, "{secs}s early");
-            assert_eq!(next(&s, until), Step::Compose, "{secs}s due");
+            assert_eq!(next(&s, until), composed("m"), "{secs}s due");
             let after = Timestamp::new(until.as_millis() + 1);
-            assert_eq!(next(&s, after), Step::Compose, "{secs}s late");
+            assert_eq!(next(&s, after), composed("m"), "{secs}s late");
         }
     }
 
@@ -209,7 +224,7 @@ mod tests {
         let folded = fold(&run, &j[..14]).unwrap();
         let turn = folded.pin.as_ref().unwrap().max_turns;
         let s = RunState { turn, ..folded };
-        assert_eq!(next(&s, Timestamp::new(61_000)), Step::Compose);
+        assert_eq!(next(&s, Timestamp::new(61_000)), composed("m"));
     }
 
     #[test]
@@ -226,7 +241,7 @@ mod tests {
         let s = fold_one(model, &lost).unwrap();
         assert_eq!(
             (s.state, next(&s, Timestamp::new(0))),
-            (State::Compose, Step::Compose)
+            (State::Compose, composed("m"))
         );
     }
 
@@ -250,8 +265,42 @@ mod tests {
         let s = fold_one(model, &failed).unwrap();
         assert_eq!(
             (s.state, next(&s, Timestamp::new(0))),
-            (State::Compose, Step::Compose)
+            (State::Compose, composed("other"))
         );
+    }
+
+    #[test]
+    fn a_fallback_model_lasts_until_the_turn_ends() {
+        let (run, (j, _)) = (RunId::new("r1"), journal());
+        let model = fold(&run, &j[..3]).unwrap();
+        let failed = crate::Recorded {
+            schema: crate::SCHEMA_VERSION,
+            seq: crate::Seq::new(model.seq.as_u64() + 1),
+            at: Timestamp::new(1_000),
+            event: Event::ModelFailed {
+                turn: 1,
+                class: ErrorClass::Transient,
+                recovery: Recovery::Fallback {
+                    model: "backup".into(),
+                },
+            },
+        };
+        let s = fold_one(model, &failed).unwrap();
+        assert_eq!(
+            (s.model_override.as_deref(), next(&s, Timestamp::new(0))),
+            (Some("backup"), composed("backup"))
+        );
+        let mut again = j[2].clone();
+        again.seq = crate::Seq::new(s.seq.as_u64() + 1);
+        if let Event::ModelStarted { attempt, .. } = &mut again.event {
+            *attempt = 1;
+        }
+        let s = fold_one(s, &again).unwrap();
+        assert_eq!(s.model_override.as_deref(), Some("backup"));
+        let mut done = j[3].clone();
+        done.seq = crate::Seq::new(s.seq.as_u64() + 1);
+        let s = fold_one(s, &done).unwrap();
+        assert_eq!(s.model_override, None);
     }
 
     #[test]
@@ -281,7 +330,7 @@ mod tests {
         let limit = Step::Limit {
             reason: StopReason::MaxTurns,
         };
-        assert_eq!((at(7), at(8)), (Step::Compose, limit.clone()));
+        assert_eq!((at(7), at(8)), (composed("m"), limit.clone()));
         assert!(records_an_edge(State::Compose, &limit));
     }
 }

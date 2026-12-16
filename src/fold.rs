@@ -50,6 +50,8 @@ pub struct RunState {
     pub turn: u32,
     pub pending_model: Option<PendingModel>,
     pub retry: Option<PendingRetry>,
+    /// Model to use instead of `pin.model` until this turn finishes.
+    pub model_override: Option<String>,
     pub calls: Vec<CallState>,
     pub waits: Vec<Wait>,
     pub children: BTreeMap<RunId, ChildState>,
@@ -72,6 +74,7 @@ impl RunState {
             turn: 0,
             pending_model: None,
             retry: None,
+            model_override: None,
             calls: Vec::new(),
             waits: Vec::new(),
             children: BTreeMap::new(),
@@ -140,6 +143,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             let (turn, attempt) = (*turn, *attempt);
             if attempt == 0 {
                 s.turn = s.turn.saturating_add(1);
+                s.model_override = None;
             }
             s.pending_model = Some(PendingModel { turn, attempt });
             s.retry = None;
@@ -148,6 +152,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
         Event::ModelDone { reply, usage, .. } => {
             s.usage = s.usage.add(usage);
             s.pending_model = None;
+            s.model_override = None;
             s.history.push(reply.clone());
             if reply.tool_calls.is_empty() {
                 State::Verify
@@ -170,6 +175,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             match recovery {
                 Recovery::GiveUp => {
                     s.pending_model = None;
+                    s.model_override = None;
                     s.stop = Some(StopReason::Failed);
                     s.calls.clear();
                     s.waits.clear();
@@ -184,7 +190,10 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     State::Compose
                 }
                 // The attempt is unfinished, so the turn stays open, as with ModelLost.
-                Recovery::Fallback { .. } => State::Compose,
+                Recovery::Fallback { model } => {
+                    s.model_override = Some(model.clone());
+                    State::Compose
+                }
             }
         }
         Event::ModelLost { .. } => State::Compose,
@@ -288,6 +297,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             s.calls.clear();
             s.pending_model = None;
             s.retry = None;
+            s.model_override = None;
             State::Closing
         }
         Event::RunEnded { .. } => match s.stop {
