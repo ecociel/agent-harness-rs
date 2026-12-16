@@ -8,11 +8,13 @@
 mod error;
 mod event;
 mod fold;
+mod hooks;
 mod ids;
 mod journal;
 mod journaltest;
 mod model;
 mod next;
+mod sink;
 mod state;
 pub mod tool;
 
@@ -24,6 +26,7 @@ pub use event::{
 pub use fold::{
     CallState, ChildState, FoldError, PendingModel, PendingRetry, RunState, fold, fold_one,
 };
+pub use hooks::{HookList, Hooks, PHASE3, Phase3};
 pub use ids::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 pub use journal::{Journal, MemJournal};
 pub use journaltest::conformance;
@@ -32,5 +35,6 @@ pub use model::{
     Response, Role, ToolCall, ToolSpec, Usage,
 };
 pub use next::{Step, next};
+pub use sink::{EventSink, observe};
 pub use state::{EDGES, EventKind, State, legal};
 pub use tool::{Effect, Risk, Tool, ToolError, ToolOutcome, ToolRegistry};
