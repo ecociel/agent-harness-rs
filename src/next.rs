@@ -231,6 +231,30 @@ mod tests {
     }
 
     #[test]
+    fn a_fallback_on_the_last_turn_still_composes() {
+        let (run, (j, _)) = (RunId::new("r1"), journal());
+        let mut model = fold(&run, &j[..3]).unwrap();
+        model.turn = model.pin.as_ref().unwrap().max_turns;
+        let failed = crate::Recorded {
+            schema: crate::SCHEMA_VERSION,
+            seq: crate::Seq::new(model.seq.as_u64() + 1),
+            at: Timestamp::new(1_000),
+            event: Event::ModelFailed {
+                turn: 1,
+                class: ErrorClass::Transient,
+                recovery: Recovery::Fallback {
+                    model: "other".into(),
+                },
+            },
+        };
+        let s = fold_one(model, &failed).unwrap();
+        assert_eq!(
+            (s.state, next(&s, Timestamp::new(0))),
+            (State::Compose, Step::Compose)
+        );
+    }
+
+    #[test]
     fn terminal_states_end() {
         for state in [State::Done, State::Stopped, State::Failed] {
             let s = RunState {
