@@ -1,14 +1,15 @@
 //! The runner reads the journal, folds it, and performs what `next` decides.
 //! It claims a higher epoch, and every append uses that epoch and a key of
 //! run, expected seq, and event kind. `Sleep` awaits [`Clock`]. `Park`
-//! returns [`Outcome::Parked`]. Tool steps land in a later slice.
+//! returns [`Outcome::Parked`]. `ToolStarted` is journaled before the tool runs.
 
 use std::future::Future;
 
 use crate::{
-    Epoch, Event, EventKind, EventSink, HookList, IdemKey, Journal, Message, ModelProvider, Pin,
-    Recorded, Recovery, Request, Role, RunId, RunInput, RunState, Seq, Step, StopReason, Timestamp,
-    ToolRegistry, Verdict, fold, fold_one, legal, next, observe,
+    CallId, Decision, Epoch, Event, EventKind, EventSink, HookList, IdemKey, Journal, Message,
+    ModelProvider, Pin, Recorded, Recovery, Request, Role, RunId, RunInput, RunState, Seq, Step,
+    StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Verdict, fold, fold_one, legal,
+    next, observe,
 };
 
 /// Time for `Sleep`. The future is ready immediately for a test clock.
@@ -117,6 +118,12 @@ impl<J: Journal, M: ModelProvider, C: Clock> Agent<J, M, C> {
                 let turn = state.turn;
                 self.record(state, epoch, Event::ModelLost { turn }).await?;
             }
+            Step::Gate { calls } => self.gate(state, epoch, &calls).await?,
+            Step::Execute { calls } => self.execute(state, epoch, &calls).await?,
+            Step::LoseTools { calls } => {
+                let call = required(&calls)?;
+                self.record(state, epoch, Event::ToolLost { call }).await?;
+            }
             Step::Verify { output } => {
                 let event =
                     self.hooks
@@ -137,11 +144,6 @@ impl<J: Journal, M: ModelProvider, C: Clock> Agent<J, M, C> {
             Step::Limit { reason } => {
                 self.record(state, epoch, Event::RunStopping { reason, hook: None })
                     .await?;
-            }
-            Step::Gate { .. } | Step::Execute { .. } | Step::LoseTools { .. } => {
-                return Err(crate::HarnessError::Unavailable(
-                    "tool steps land in 11b".into(),
-                ));
             }
             Step::Sleep { .. } | Step::Park | Step::End => {}
         }
@@ -196,6 +198,75 @@ impl<J: Journal, M: ModelProvider, C: Clock> Agent<J, M, C> {
         Ok(())
     }
 
+    async fn gate(
+        &mut self,
+        state: RunState,
+        epoch: Epoch,
+        calls: &[CallId],
+    ) -> Result<(), crate::HarnessError> {
+        let id = required(calls)?;
+        let call = find_call(&state, &id)?;
+        // A hook's decision wins. With none, a name the registry does not
+        // have is a deny the model can see. An allowed name is `Allow`.
+        let event = match self.hooks.before_tool(&state, &call) {
+            Some(event) => event,
+            None if self.tools.get(&call.name).is_none() => Event::ToolGated {
+                call: id,
+                decision: Decision::Deny {
+                    reason: format!("unknown tool: {}", call.name),
+                },
+                by: None,
+                tags: Vec::new(),
+            },
+            None => Event::ToolGated {
+                call: id,
+                decision: Decision::Allow,
+                by: None,
+                tags: Vec::new(),
+            },
+        };
+        self.record(state, epoch, event).await?;
+        Ok(())
+    }
+
+    async fn execute(
+        &mut self,
+        state: RunState,
+        epoch: Epoch,
+        calls: &[CallId],
+    ) -> Result<(), crate::HarnessError> {
+        let id = required(calls)?;
+        let call = find_call(&state, &id)?;
+        let effect = self
+            .tools
+            .get(&call.name)
+            .map(|tool| tool.spec().effect)
+            .ok_or_else(|| {
+                crate::HarnessError::Unavailable(format!("unknown tool: {}", call.name))
+            })?;
+        let key = tool_key(&state.id, &id);
+        let started = Event::ToolStarted {
+            call: id.clone(),
+            effect,
+            key: key.clone(),
+        };
+        let state = self.record(state, epoch, started).await?;
+        let mut outcome = match self
+            .tools
+            .call(&call.name, &id, &key, &call.arguments)
+            .await
+        {
+            Ok(content) => ToolOutcome::Ok { content },
+            Err(err) => ToolOutcome::Failed {
+                message: err.to_string(),
+            },
+        };
+        self.hooks.after_tool(&state, &call, &mut outcome);
+        self.record(state, epoch, Event::ToolDone { call: id, outcome })
+            .await?;
+        Ok(())
+    }
+
     fn request(&self, state: &RunState, model: &str) -> Request {
         let mut messages = Vec::new();
         if let Some(pin) = state
@@ -228,6 +299,26 @@ fn emit<'a>(sinks: &'a mut [Box<dyn EventSink>], recorded: &[Recorded]) {
 
 fn step_key(run: &RunId, seq: Seq, kind: EventKind) -> IdemKey {
     IdemKey::new(format!("{run}:{}:{}", seq.as_u64(), kind.as_str()))
+}
+
+fn tool_key(run: &RunId, call: &CallId) -> IdemKey {
+    IdemKey::new(format!("{run}:{call}"))
+}
+
+fn required(calls: &[CallId]) -> Result<CallId, crate::HarnessError> {
+    calls
+        .first()
+        .cloned()
+        .ok_or_else(|| crate::HarnessError::Unavailable("step had no call".into()))
+}
+
+fn find_call(state: &RunState, id: &CallId) -> Result<ToolCall, crate::HarnessError> {
+    state
+        .calls
+        .iter()
+        .find(|call| &call.call.id == id)
+        .map(|call| call.call.clone())
+        .ok_or_else(|| crate::HarnessError::Unavailable(format!("missing call {id}")))
 }
 
 fn turn_attempt(state: &RunState) -> (u32, u32) {
@@ -265,11 +356,16 @@ fn message(role: Role, content: String) -> Message {
 #[cfg(test)]
 mod tests {
     use std::future::Future;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use super::*;
-    use crate::{ErrorClass, FinishReason, MemJournal, ModelError, Response, State, Usage};
+    use crate::tool::ToolSpec;
+    use crate::{
+        Effect, ErrorClass, FinishReason, MemJournal, ModelError, Response, Risk, State, Tool,
+        ToolError, Usage,
+    };
 
     struct Manual(Mutex<Timestamp>);
 
@@ -287,7 +383,10 @@ mod tests {
         }
     }
 
-    struct Script(Mutex<Vec<Result<Response, ModelError>>>);
+    struct Script {
+        replies: Mutex<Vec<Result<Response, ModelError>>>,
+        saw: Mutex<Vec<String>>,
+    }
 
     impl ModelProvider for Script {
         fn complete(
@@ -295,9 +394,42 @@ mod tests {
             req: Request,
         ) -> impl Future<Output = Result<Response, ModelError>> + Send {
             assert_eq!(req.model, "m");
-            std::future::ready(self.0.lock().unwrap().remove(0))
+            self.saw
+                .lock()
+                .unwrap()
+                .extend(req.messages.iter().map(|message| message.content.clone()));
+            std::future::ready(self.replies.lock().unwrap().remove(0))
         }
     }
+
+    struct Once(Arc<AtomicUsize>);
+
+    impl Tool for Once {
+        fn spec(&self) -> &ToolSpec {
+            &SPEC
+        }
+
+        fn call<'a>(
+            &'a self,
+            call: &'a CallId,
+            key: &'a IdemKey,
+            _: &'a serde_json::Value,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>
+        {
+            assert_eq!(call.as_str(), "c1");
+            assert_eq!(key, &tool_key(&RunId::new("run-3"), call));
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(std::future::ready(Ok("42".into())))
+        }
+    }
+
+    static SPEC: std::sync::LazyLock<ToolSpec> = std::sync::LazyLock::new(|| ToolSpec {
+        name: "grep".into(),
+        description: "find".into(),
+        parameters: None,
+        risk: Risk::Read,
+        effect: Effect::Once,
+    });
 
     struct Retry(Duration);
 
@@ -353,24 +485,58 @@ mod tests {
         }
     }
 
+    fn call(id: &str, name: &str) -> Response {
+        Response {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: CallId::new(id),
+                name: name.into(),
+                arguments: serde_json::json!({}),
+            }],
+            finish: FinishReason::ToolCalls,
+            usage: Usage::default(),
+            opaque: None,
+            source: None,
+        }
+    }
+
+    fn boom() -> ModelError {
+        ModelError {
+            class: ErrorClass::Transient,
+            retry_after: None,
+            usage: Usage::default(),
+            message: "down".into(),
+        }
+    }
+
     fn agent(
         replies: Vec<Result<Response, ModelError>>,
+        tools: ToolRegistry,
         hooks: HookList,
     ) -> Agent<MemJournal, Script, Manual> {
         Agent {
             journal: MemJournal::new(),
-            model: Script(Mutex::new(replies)),
-            tools: ToolRegistry::new(),
+            model: Script {
+                replies: Mutex::new(replies),
+                saw: Mutex::new(Vec::new()),
+            },
+            tools,
             hooks,
             clock: Manual(Mutex::new(Timestamp::new(0))),
             sinks: Vec::new(),
         }
     }
 
+    fn grep(hits: &Arc<AtomicUsize>) -> ToolRegistry {
+        let mut tools = ToolRegistry::new();
+        tools.add(Box::new(Once(hits.clone()))).unwrap();
+        tools
+    }
+
     #[test]
     fn a_text_run_claims_and_finishes() {
         let input = input("run-1");
-        let mut worker = agent(vec![Ok(text("done"))], HookList::new());
+        let mut worker = agent(vec![Ok(text("done"))], ToolRegistry::new(), HookList::new());
         let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
             panic!("run did not finish");
         };
@@ -395,15 +561,8 @@ mod tests {
         let mut hooks = HookList::new();
         hooks.push("retry", Retry(Duration::from_secs(1)));
         let mut worker = agent(
-            vec![
-                Err(ModelError {
-                    class: ErrorClass::Transient,
-                    retry_after: None,
-                    usage: Usage::default(),
-                    message: "down".into(),
-                }),
-                Ok(text("later")),
-            ],
+            vec![Err(boom()), Ok(text("later"))],
+            ToolRegistry::new(),
             hooks,
         );
         let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
@@ -417,15 +576,8 @@ mod tests {
         let mut hooks = HookList::new();
         hooks.push("retry", Retry(Duration::from_secs(31)));
         let mut worker = agent(
-            vec![
-                Err(ModelError {
-                    class: ErrorClass::Transient,
-                    retry_after: None,
-                    usage: Usage::default(),
-                    message: "down".into(),
-                }),
-                Ok(text("later")),
-            ],
+            vec![Err(boom()), Ok(text("later"))],
+            ToolRegistry::new(),
             hooks,
         );
         assert!(matches!(
@@ -433,8 +585,74 @@ mod tests {
             Outcome::Parked(_)
         ));
         assert_eq!(
-            (worker.clock.now(), worker.model.0.lock().unwrap().len()),
+            (
+                worker.clock.now(),
+                worker.model.replies.lock().unwrap().len()
+            ),
             (Timestamp::new(0), 1)
         );
+    }
+
+    #[test]
+    fn a_scripted_run_calls_the_tool_once_and_finishes() {
+        let input = input("run-3");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut worker = agent(
+            vec![Ok(call("c1", "grep")), Ok(text("done"))],
+            grep(&hits),
+            HookList::new(),
+        );
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("run did not finish");
+        };
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert!(log.iter().any(|rec| matches!(
+            &rec.event,
+            Event::ToolStarted { key, .. } if key == &tool_key(&input.run, &CallId::new("c1"))
+        )));
+        assert!(state.history.iter().any(|message| message.content == "42"));
+        assert_eq!(
+            (state.state, state.stop, answer(&state).as_deref()),
+            (State::Done, Some(StopReason::Completed), Some("done"))
+        );
+    }
+
+    #[test]
+    fn an_unknown_tool_is_denied_and_the_model_sees_it() {
+        let input = input("run-4");
+        let mut worker = agent(
+            vec![Ok(call("c9", "missing")), Ok(text("after"))],
+            ToolRegistry::new(),
+            HookList::new(),
+        );
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("run did not finish");
+        };
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        assert!(log.iter().any(|rec| matches!(
+            &rec.event,
+            Event::ToolGated {
+                decision: Decision::Deny { reason },
+                by: None,
+                ..
+            } if reason == "unknown tool: missing"
+        )));
+        assert!(
+            state
+                .history
+                .iter()
+                .any(|message| message.role == Role::Tool && message.content == "denied")
+        );
+        assert!(
+            worker
+                .model
+                .saw
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|content| content == "denied")
+        );
+        assert_eq!(answer(&state).as_deref(), Some("after"));
     }
 }
