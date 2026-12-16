@@ -22,5 +22,5 @@ pub use model::{
     ErrorClass, FinishReason, Message, ModelError, ModelProvider, Part, PartKind, Request,
     Response, Role, ToolCall, ToolSpec, Usage,
 };
-pub use state::State;
+pub use state::{EDGES, EventKind, State, legal};
 pub use tool::{Effect, Risk, Tool, ToolError, ToolOutcome, ToolRegistry};
