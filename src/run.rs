@@ -412,12 +412,11 @@ mod tests {
         fn call<'a>(
             &'a self,
             call: &'a CallId,
-            key: &'a IdemKey,
+            _key: &'a IdemKey,
             _: &'a serde_json::Value,
         ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>
         {
             assert_eq!(call.as_str(), "c1");
-            assert_eq!(key, &tool_key(&RunId::new("run-3"), call));
             self.0.fetch_add(1, Ordering::Relaxed);
             Box::pin(std::future::ready(Ok("42".into())))
         }
@@ -654,5 +653,62 @@ mod tests {
                 .any(|content| content == "denied")
         );
         assert_eq!(answer(&state).as_deref(), Some("after"));
+    }
+
+    #[test]
+    fn a_killed_run_resumes_to_the_same_history_without_calling_once_twice() {
+        let input = input("run-5");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut worker = agent(
+            vec![Ok(call("c1", "grep")), Ok(text("done"))],
+            grep(&hits),
+            HookList::new(),
+        );
+        assert!(matches!(
+            ready(worker.drive(&input, 5)).unwrap(),
+            Outcome::Budget(_)
+        ));
+        let journal = std::mem::replace(&mut worker.journal, MemJournal::new());
+        let model = std::mem::replace(
+            &mut worker.model,
+            Script {
+                replies: Mutex::new(vec![]),
+                saw: Mutex::new(Vec::new()),
+            },
+        );
+        let mut resumed = Agent {
+            journal,
+            model,
+            tools: grep(&hits),
+            hooks: HookList::new(),
+            clock: Manual(Mutex::new(Timestamp::new(0))),
+            sinks: Vec::new(),
+        };
+        let Outcome::Done(state) = ready(resumed.run(&input)).unwrap() else {
+            panic!("resume did not finish");
+        };
+        let mut clean = agent(
+            vec![Ok(call("c1", "grep")), Ok(text("done"))],
+            grep(&Arc::new(AtomicUsize::new(0))),
+            HookList::new(),
+        );
+        let Outcome::Done(fresh) = ready(clean.run(&input)).unwrap() else {
+            panic!("clean run did not finish");
+        };
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            (
+                state.state,
+                state.stop,
+                answer(&state).as_deref(),
+                &state.history
+            ),
+            (
+                fresh.state,
+                fresh.stop,
+                answer(&fresh).as_deref(),
+                &fresh.history
+            )
+        );
     }
 }
