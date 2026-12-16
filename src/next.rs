@@ -205,6 +205,7 @@ mod tests {
                 turn: 1,
                 class,
                 recovery,
+                hook: None,
             };
             let s = fold(&run, &j[..13])
                 .and_then(|s| fold_one(s, &short))
@@ -260,6 +261,7 @@ mod tests {
                 recovery: Recovery::Fallback {
                     model: "other".into(),
                 },
+                hook: None,
             },
         };
         let s = fold_one(model, &failed).unwrap();
@@ -283,6 +285,7 @@ mod tests {
                 recovery: Recovery::Fallback {
                     model: "backup".into(),
                 },
+                hook: None,
             },
         };
         let s = fold_one(model, &failed).unwrap();

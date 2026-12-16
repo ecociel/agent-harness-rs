@@ -276,7 +276,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             }
             settle(&mut s)
         }
-        Event::OutputChecked { verdict } => {
+        Event::OutputChecked { verdict, .. } => {
             s.stop = match verdict {
                 Verdict::Accept => Some(StopReason::Completed),
                 Verdict::Block { .. } => Some(StopReason::Guardrail),
@@ -291,7 +291,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             };
             s.stop.map_or(State::Compose, |_| State::Closing)
         }
-        Event::RunStopping { reason } => {
+        Event::RunStopping { reason, .. } => {
             s.stop = Some(*reason);
             s.waits.clear();
             s.calls.clear();
@@ -404,7 +404,7 @@ pub(crate) mod tests {
         let start = |call, effect| Event::ToolStarted { call: CallId::new(call), effect, key: IdemKey::new(call) };
         let resolved = |wait, value: Option<&str>, expired| Event::WaitResolved { wait: WaitId::new(wait),
             signal: Signal { value: value.map(Into::into), expired, ..Signal::default() } };
-        let failed = |recovery| Event::ModelFailed { turn: 1, class: ErrorClass::Transient, recovery };
+        let failed = |recovery| Event::ModelFailed { turn: 1, class: ErrorClass::Transient, recovery, hook: None };
         let pin = Pin { schema: 1, instructions: String::new(), model: "m".into(), max_turns: 8,
             max_repairs: 1, max_tokens: None, temperature: None, tools: BTreeMap::new() };
         let kb = HistoryEdit { from: 0, to: 0, insert: vec![msg(Role::System, "kb")], source: None };
@@ -421,7 +421,7 @@ pub(crate) mod tests {
             (Event::ModelLost { turn: 2 }, S::Compose),
             (model(1), S::Model),
             (reply(&[]), S::Verify),
-            (Event::OutputChecked { verdict: Verdict::Revise { output: "shorter".into() } }, S::Compose),
+            (Event::OutputChecked { verdict: Verdict::Revise { output: "shorter".into() }, hook: None }, S::Compose),
             (model(0), S::Model),
             (failed(Recovery::Retry { after: Duration::from_secs(60) }), S::Compose),
             (model(1), S::Model),

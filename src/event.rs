@@ -245,6 +245,9 @@ pub enum Event {
         turn: u32,
         class: crate::model::ErrorClass,
         recovery: Recovery,
+        /// Hook that chose this recovery. Absent when no hook decided.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook: Option<String>,
     },
     ModelLost {
         turn: u32,
@@ -275,9 +278,15 @@ pub enum Event {
     },
     OutputChecked {
         verdict: Verdict,
+        /// Hook that returned this verdict.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook: Option<String>,
     },
     RunStopping {
         reason: StopReason,
+        /// Hook that stopped the run. Absent when `next` stops it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook: Option<String>,
     },
     RunEnded {
         reason: StopReason,
@@ -375,7 +384,7 @@ mod tests {
              json!({"kind": "model_done", "turn": 1, "reply": {"role": "assistant", "content": "yo"},
                 "usage": {"input": 3, "output": 1}})),
             (Event::ModelFailed { turn: 1, class: ErrorClass::RateLimit,
-                recovery: Recovery::Retry { after: Duration::from_millis(1500) } },
+                recovery: Recovery::Retry { after: Duration::from_millis(1500) }, hook: None },
              json!({"kind": "model_failed", "turn": 1, "class": "rate_limit",
                 "recovery": {"kind": "retry", "after": 1500}})),
             (Event::ModelLost { turn: 2 }, json!({"kind": "model_lost", "turn": 2})),
@@ -393,9 +402,9 @@ mod tests {
             (Event::WaitResolved { wait: WaitId::new("w1"),
                 signal: Signal { value: Some("yes".into()), expired: true, ..Signal::default() } },
              json!({"kind": "wait_resolved", "wait": "w1", "signal": {"value": "yes", "expired": true}})),
-            (Event::OutputChecked { verdict: Verdict::Revise { output: "shorter".into() } },
+            (Event::OutputChecked { verdict: Verdict::Revise { output: "shorter".into() }, hook: None },
              json!({"kind": "output_checked", "verdict": {"kind": "revise", "output": "shorter"}})),
-            (Event::RunStopping { reason: StopReason::BudgetExhausted },
+            (Event::RunStopping { reason: StopReason::BudgetExhausted, hook: None },
              json!({"kind": "run_stopping", "reason": "budget_exhausted"})),
             (Event::RunEnded { reason: StopReason::Completed, output: Some("ok".into()) },
              json!({"kind": "run_ended", "reason": "completed", "output": "ok"})),
