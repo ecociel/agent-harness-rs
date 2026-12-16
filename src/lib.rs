@@ -7,8 +7,13 @@
 
 mod error;
 mod ids;
+mod model;
 mod state;
 
 pub use error::HarnessError;
 pub use ids::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
+pub use model::{
+    ErrorClass, FinishReason, Message, ModelError, ModelProvider, Part, PartKind, Request,
+    Response, Role, ToolCall, ToolSpec, Usage,
+};
 pub use state::State;
