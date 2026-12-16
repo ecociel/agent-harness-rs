@@ -10,6 +10,7 @@ mod event;
 mod fold;
 mod ids;
 mod model;
+mod next;
 mod state;
 pub mod tool;
 
@@ -18,11 +19,14 @@ pub use event::{
     ChildTask, Completion, Decision, Event, HistoryEdit, ParentRef, Pin, Recorded, Recovery,
     RunInput, SCHEMA_VERSION, Signal, StopReason, Tag, Timestamp, Verdict, Wait, WaitId,
 };
-pub use fold::{CallState, ChildState, FoldError, PendingModel, RunState, fold, fold_one};
+pub use fold::{
+    CallState, ChildState, FoldError, PendingModel, PendingRetry, RunState, fold, fold_one,
+};
 pub use ids::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 pub use model::{
     ErrorClass, FinishReason, Message, ModelError, ModelProvider, Part, PartKind, Request,
     Response, Role, ToolCall, ToolSpec, Usage,
 };
+pub use next::{Step, next};
 pub use state::{EDGES, EventKind, State, legal};
 pub use tool::{Effect, Risk, Tool, ToolError, ToolOutcome, ToolRegistry};

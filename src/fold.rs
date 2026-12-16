@@ -12,13 +12,17 @@ use crate::{
 
 pub type FoldError = HarnessError;
 
-// TODO(slice 7): next owns LONG_RETRY; fold should only replay recorded waits
-const LONG_RETRY: Duration = Duration::from_secs(30);
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingModel {
     pub turn: u32,
     pub attempt: u32,
+}
+
+/// A model retry recorded at `at`, due `after` later.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingRetry {
+    pub at: Timestamp,
+    pub after: Duration,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +49,7 @@ pub struct RunState {
     pub history: Vec<Message>,
     pub turn: u32,
     pub pending_model: Option<PendingModel>,
+    pub retry: Option<PendingRetry>,
     pub calls: Vec<CallState>,
     pub waits: Vec<Wait>,
     pub children: BTreeMap<RunId, ChildState>,
@@ -66,6 +71,7 @@ impl RunState {
             history: Vec::new(),
             turn: 0,
             pending_model: None,
+            retry: None,
             calls: Vec::new(),
             waits: Vec::new(),
             children: BTreeMap::new(),
@@ -136,6 +142,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 s.turn = s.turn.saturating_add(1);
             }
             s.pending_model = Some(PendingModel { turn, attempt });
+            s.retry = None;
             State::Model
         }
         Event::ModelDone { reply, usage, .. } => {
@@ -160,6 +167,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
         }
         Event::ModelFailed { recovery, .. } => {
             s.pending_model = None;
+            s.retry = None;
             match recovery {
                 Recovery::GiveUp => {
                     s.stop = Some(StopReason::Failed);
@@ -167,15 +175,14 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     s.waits.clear();
                     State::Closing
                 }
-                Recovery::Retry { after } if *after > LONG_RETRY => {
-                    let after = u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
-                    s.waits.push(Wait::Timer {
-                        id: WaitId::new(format!("timer-{}", rec.seq)),
-                        until: Timestamp::new(rec.at.as_millis().saturating_add(after)),
+                Recovery::Retry { after } => {
+                    s.retry = Some(PendingRetry {
+                        at: rec.at,
+                        after: *after,
                     });
-                    State::Suspended
+                    State::Compose
                 }
-                Recovery::Retry { .. } | Recovery::Fallback { .. } => State::Compose,
+                Recovery::Fallback { .. } => State::Compose,
             }
         }
         Event::ModelLost { .. } => {
@@ -281,6 +288,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             s.waits.clear();
             s.calls.clear();
             s.pending_model = None;
+            s.retry = None;
             State::Closing
         }
         Event::RunEnded { .. } => match s.stop {
@@ -361,7 +369,7 @@ fn message(role: Role, content: String) -> Message {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
@@ -374,7 +382,7 @@ mod tests {
 
     /// One run: each entry and the state it must land on. Seq is position + 1.
     #[rustfmt::skip]
-    fn journal() -> (Vec<Recorded>, Vec<State>) {
+    pub(crate) fn journal() -> (Vec<Recorded>, Vec<State>) {
         use State as S;
         let msg = |role, text: &str| message(role, text.into());
         let model = |attempt| Event::ModelStarted { turn: 1, attempt, request: Request { model: "m".into(),
@@ -406,8 +414,7 @@ mod tests {
             (reply(&[]), S::Verify),
             (Event::OutputChecked { verdict: Verdict::Revise { output: "shorter".into() } }, S::Compose),
             (model(0), S::Model),
-            (failed(Recovery::Retry { after: Duration::from_secs(60) }), S::Suspended),
-            (resolved("timer-14", None, false), S::Compose),
+            (failed(Recovery::Retry { after: Duration::from_secs(60) }), S::Compose),
             (model(1), S::Model),
             (reply(&["c2", "c3"]), S::Gate),
             (gate("c2", Decision::Allow), S::Gate),
@@ -417,8 +424,8 @@ mod tests {
             (Event::ToolLost { call: c("c2") }, S::Tools),
             (Event::ToolLost { call: c("c3") }, S::Suspended),
             (Event::RunClaimed { epoch: Epoch::new(1) }, S::Suspended),
-            (resolved("lost-23", None, true), S::Suspended),
-            (resolved("lost-22", Some("sent"), false), S::Compose),
+            (resolved("lost-22", None, true), S::Suspended),
+            (resolved("lost-21", Some("sent"), false), S::Compose),
             (model(0), S::Model),
             (reply(&["c4", "c5", "c6"]), S::Gate),
             (ask("c4", Wait::Approval { id: w("approve"), call: c("c4") }), S::Gate),
@@ -452,14 +459,12 @@ mod tests {
         assert_eq!(s.history[10].role, Role::User);
 
         let at = |n: usize| fold(&run, &j[..n]).unwrap();
-        let (id, until) = (WaitId::new("timer-14"), Timestamp::new(61_000));
-        assert_eq!(at(14).waits, [Wait::Timer { id, until }]);
         let expired = || String::from("expired");
         let outcomes = |n: usize| Vec::from_iter(at(n).calls.into_iter().map(|c| c.outcome));
         let failed = Some(ToolOutcome::Failed { message: expired() });
-        assert_eq!(outcomes(25), [None, failed]);
+        assert_eq!(outcomes(24), [None, failed]);
         let denied = Some(ToolOutcome::Denied { reason: expired() });
-        assert_eq!(outcomes(33), [denied.clone(), denied, None]);
+        assert_eq!(outcomes(32), [denied.clone(), denied, None]);
     }
 
     #[test]
@@ -485,8 +490,8 @@ mod tests {
             (1, rec(3, j[2].event.clone()), illegal(State::Compose, "model_started")),
             (1, rec(2, Event::HistoryEdited { hook: "memory".into(), edit: HistoryEdit { from: 1, to: 0,
                 insert: vec![], source: None } }), illegal(State::Compose, "history_edited")),
-            (24, rec(25, j[23].event.clone()), HarnessError::Fenced(Epoch::new(1))),
-            (14, rec(15, j[24].event.clone()), HarnessError::StaleSignal),
+            (23, rec(24, j[22].event.clone()), HarnessError::Fenced(Epoch::new(1))),
+            (24, rec(25, j[23].event.clone()), HarnessError::StaleSignal),
         ];
         for (n, bad, want) in cases {
             let err = fold(&run, &j[..n]).and_then(|s| fold_one(s, &bad));
