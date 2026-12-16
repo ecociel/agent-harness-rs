@@ -13,18 +13,33 @@ pub enum Step {
     Start,
     Compose,
     LoseModel,
-    Gate { calls: Vec<CallId> },
-    Execute { calls: Vec<CallId> },
-    LoseTools { calls: Vec<CallId> },
-    Verify { output: String },
+    Gate {
+        calls: Vec<CallId>,
+    },
+    Execute {
+        calls: Vec<CallId>,
+    },
+    LoseTools {
+        calls: Vec<CallId>,
+    },
+    Verify {
+        output: String,
+    },
     Close,
+    /// A short retry that is not due yet. Records nothing.
+    Sleep {
+        until: Timestamp,
+    },
+    /// A long retry, or a run with open waits. Records nothing.
     Park,
     End,
-    Limit { reason: StopReason },
+    Limit {
+        reason: StopReason,
+    },
 }
 
 impl Step {
-    /// The kind of event the runner records for this step. `Park` and `End` record nothing.
+    /// The kind of event the runner records for this step. `Sleep`, `Park`, and `End` record nothing.
     pub fn records(&self) -> Option<EventKind> {
         Some(match self {
             Step::Start => EventKind::RunStarted,
@@ -36,25 +51,16 @@ impl Step {
             Step::Verify { .. } => EventKind::OutputChecked,
             Step::Close => EventKind::RunEnded,
             Step::Limit { .. } => EventKind::RunStopping,
-            Step::Park | Step::End => return None,
+            Step::Sleep { .. } | Step::Park | Step::End => return None,
         })
     }
 }
 
 /// Decides what the runner does next. Never panics, terminal states included.
 pub fn next(s: &RunState, now: Timestamp) -> Step {
-    let retrying = s.retry.as_ref().is_some_and(|r| {
-        let after = u64::try_from(r.after.as_millis()).unwrap_or(u64::MAX);
-        r.after > LONG_RETRY && now.as_millis() < r.at.as_millis().saturating_add(after)
-    });
-    let capped = s.pin.as_ref().is_some_and(|p| s.turn >= p.max_turns);
     match s.state {
         State::Start => Step::Start,
-        State::Compose if retrying => Step::Park,
-        State::Compose if capped => Step::Limit {
-            reason: StopReason::MaxTurns,
-        },
-        State::Compose => Step::Compose,
+        State::Compose => compose(s, now),
         State::Model => Step::LoseModel,
         State::Gate => Step::Gate {
             calls: open(s, |c| c.decision.is_none()),
@@ -80,6 +86,37 @@ pub fn next(s: &RunState, now: Timestamp) -> Step {
     }
 }
 
+/// A retry that is not due yet, and the time it becomes due.
+fn waiting(s: &RunState, now: Timestamp) -> Option<Timestamp> {
+    let retry = s.retry.as_ref()?;
+    let after = u64::try_from(retry.after.as_millis()).unwrap_or(u64::MAX);
+    let until = Timestamp::new(retry.at.as_millis().saturating_add(after));
+    (now < until).then_some(until)
+}
+
+/// The next `ModelStarted` opens a turn only when this one has finished.
+/// A recorded retry, or a model call lost before it finished, continues the turn.
+fn opens_turn(s: &RunState) -> bool {
+    s.retry.is_none() && s.pending_model.is_none()
+}
+
+fn compose(s: &RunState, now: Timestamp) -> Step {
+    if let Some(until) = waiting(s, now) {
+        return match s.retry.as_ref() {
+            Some(retry) if retry.after > LONG_RETRY => Step::Park,
+            _ => Step::Sleep { until },
+        };
+    }
+    let capped = s.pin.as_ref().is_some_and(|p| s.turn >= p.max_turns);
+    if opens_turn(s) && capped {
+        Step::Limit {
+            reason: StopReason::MaxTurns,
+        }
+    } else {
+        Step::Compose
+    }
+}
+
 /// Ids of the calls with no outcome that match `keep`, in batch order.
 fn open(s: &RunState, keep: impl Fn(&CallState) -> bool) -> Vec<CallId> {
     let open = s.calls.iter().filter(|c| c.outcome.is_none() && keep(c));
@@ -95,7 +132,7 @@ mod tests {
     fn records_an_edge(from: State, step: &Step) -> bool {
         match step.records() {
             Some(kind) => EDGES.iter().any(|e| (e.0, e.1) == (from, kind)),
-            None => matches!(step, Step::Park | Step::End),
+            None => matches!(step, Step::Sleep { .. } | Step::Park | Step::End),
         }
     }
 
@@ -154,9 +191,43 @@ mod tests {
                 class,
                 recovery,
             };
-            let s = fold(&run, &j[..13]).and_then(|s| fold_one(s, &short));
-            assert_eq!(next(&s.unwrap(), at), Step::Compose, "{secs}s");
+            let s = fold(&run, &j[..13])
+                .and_then(|s| fold_one(s, &short))
+                .unwrap();
+            let until = Timestamp::new(at.as_millis() + secs * 1_000);
+            let before = Timestamp::new(until.as_millis() - 1);
+            assert_eq!(next(&s, before), Step::Sleep { until }, "{secs}s early");
+            assert_eq!(next(&s, until), Step::Compose, "{secs}s due");
+            let after = Timestamp::new(until.as_millis() + 1);
+            assert_eq!(next(&s, after), Step::Compose, "{secs}s late");
         }
+    }
+
+    #[test]
+    fn a_retry_on_the_last_turn_still_composes() {
+        let (run, (j, _)) = (RunId::new("r1"), journal());
+        let folded = fold(&run, &j[..14]).unwrap();
+        let turn = folded.pin.as_ref().unwrap().max_turns;
+        let s = RunState { turn, ..folded };
+        assert_eq!(next(&s, Timestamp::new(61_000)), Step::Compose);
+    }
+
+    #[test]
+    fn a_lost_model_on_the_last_turn_still_composes() {
+        let (run, (j, _)) = (RunId::new("r1"), journal());
+        let mut model = fold(&run, &j[..3]).unwrap();
+        model.turn = model.pin.as_ref().unwrap().max_turns;
+        let lost = crate::Recorded {
+            schema: crate::SCHEMA_VERSION,
+            seq: crate::Seq::new(model.seq.as_u64() + 1),
+            at: Timestamp::new(1_000),
+            event: Event::ModelLost { turn: 1 },
+        };
+        let s = fold_one(model, &lost).unwrap();
+        assert_eq!(
+            (s.state, next(&s, Timestamp::new(0))),
+            (State::Compose, Step::Compose)
+        );
     }
 
     #[test]

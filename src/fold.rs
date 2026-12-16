@@ -185,10 +185,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 Recovery::Fallback { .. } => State::Compose,
             }
         }
-        Event::ModelLost { .. } => {
-            s.pending_model = None;
-            State::Compose
-        }
+        Event::ModelLost { .. } => State::Compose,
         Event::ToolGated { call, decision, .. } => {
             let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
             c.decision = Some(decision.clone());
