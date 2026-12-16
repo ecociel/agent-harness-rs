@@ -30,7 +30,7 @@ impl Timestamp {
     }
 }
 
-/// Names a wait on a user, so a later signal can resolve it.
+/// Names a wait, so a later signal can resolve it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct WaitId(String);
@@ -90,16 +90,29 @@ pub struct Tag {
     pub value: String,
 }
 
-/// What a suspended run is waiting for.
+/// What a suspended run is waiting for. `id` is what a `WaitResolved` names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Wait {
-    Approval { call: CallId },
-    Connector { call: CallId },
+    Approval { id: WaitId, call: CallId },
+    Connector { id: WaitId, call: CallId },
     User { id: WaitId },
-    Timer { until: Timestamp },
-    UnknownOutcome { call: CallId },
-    Child { child: RunId },
+    Timer { id: WaitId, until: Timestamp },
+    UnknownOutcome { id: WaitId, call: CallId },
+    Child { id: WaitId, child: RunId },
+}
+
+impl Wait {
+    pub fn id(&self) -> &WaitId {
+        match self {
+            Wait::Approval { id, .. }
+            | Wait::Connector { id, .. }
+            | Wait::User { id }
+            | Wait::Timer { id, .. }
+            | Wait::UnknownOutcome { id, .. }
+            | Wait::Child { id, .. } => id,
+        }
+    }
 }
 
 /// A gate's ruling on one tool call.
@@ -367,10 +380,10 @@ mod tests {
                 "recovery": {"kind": "retry", "after": 1500}})),
             (Event::ModelLost { turn: 2 }, json!({"kind": "model_lost", "turn": 2})),
             (Event::ToolGated { call: c1.clone(),
-                decision: Decision::Await { wait: Wait::Approval { call: c1.clone() } },
+                decision: Decision::Await { wait: Wait::Approval { id: WaitId::new("w1"), call: c1.clone() } },
                 by: Some("policy".into()), tags: vec![Tag { key: "risk".into(), value: "write".into() }] },
              json!({"kind": "tool_gated", "call": "c1",
-                "decision": {"kind": "await", "wait": {"kind": "approval", "call": "c1"}},
+                "decision": {"kind": "await", "wait": {"kind": "approval", "id": "w1", "call": "c1"}},
                 "by": "policy", "tags": [{"key": "risk", "value": "write"}]})),
             (Event::ToolStarted { call: c1.clone(), effect: Effect::Once, key: IdemKey::new("k1") },
              json!({"kind": "tool_started", "call": "c1", "effect": "once", "key": "k1"})),
@@ -403,6 +416,7 @@ mod tests {
 
         for (i, (event, mut want)) in cases.into_iter().enumerate() {
             let rec = recorded(i as u64, event);
+            assert_eq!(rec.event.kind().as_str(), want["kind"], "kind {i}");
             let fields = want.as_object_mut().unwrap();
             fields.insert("schema".into(), json!(1));
             fields.insert("seq".into(), json!(i));
@@ -414,6 +428,20 @@ mod tests {
                 "decode {i}"
             );
         }
+    }
+
+    #[test]
+    fn wait_id_names_every_wait() {
+        let approval = Wait::Approval {
+            id: WaitId::new("w1"),
+            call: CallId::new("c1"),
+        };
+        let timer = Wait::Timer {
+            id: WaitId::new("t1"),
+            until: Timestamp::new(5),
+        };
+        assert_eq!(approval.id(), &WaitId::new("w1"));
+        assert_eq!(timer.id(), &WaitId::new("t1"));
     }
 
     #[test]

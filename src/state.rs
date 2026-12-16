@@ -1,4 +1,9 @@
-//! The states a run moves through.
+//! The states a run moves through, and which events each state accepts.
+
+use EventKind as E;
+use State as S;
+
+use crate::Event;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum State {
@@ -13,4 +18,309 @@ pub enum State {
     Done,
     Stopped,
     Failed,
+}
+
+impl State {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            State::Start => "start",
+            State::Compose => "compose",
+            State::Model => "model",
+            State::Gate => "gate",
+            State::Tools => "tools",
+            State::Verify => "verify",
+            State::Suspended => "suspended",
+            State::Closing => "closing",
+            State::Done => "done",
+            State::Stopped => "stopped",
+            State::Failed => "failed",
+        }
+    }
+}
+
+/// An `Event` without its fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EventKind {
+    RunStarted,
+    RunClaimed,
+    HistoryEdited,
+    ModelStarted,
+    ModelDone,
+    ModelFailed,
+    ModelLost,
+    ToolGated,
+    ToolStarted,
+    ToolDone,
+    ToolLost,
+    WaitResolved,
+    OutputChecked,
+    RunStopping,
+    RunEnded,
+    ChildSpawned,
+    ChildSteered,
+    ChildCancelRequested,
+    ChildCompleted,
+    CompletionDelivered,
+}
+
+impl EventKind {
+    /// The event's `kind` on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            EventKind::RunStarted => "run_started",
+            EventKind::RunClaimed => "run_claimed",
+            EventKind::HistoryEdited => "history_edited",
+            EventKind::ModelStarted => "model_started",
+            EventKind::ModelDone => "model_done",
+            EventKind::ModelFailed => "model_failed",
+            EventKind::ModelLost => "model_lost",
+            EventKind::ToolGated => "tool_gated",
+            EventKind::ToolStarted => "tool_started",
+            EventKind::ToolDone => "tool_done",
+            EventKind::ToolLost => "tool_lost",
+            EventKind::WaitResolved => "wait_resolved",
+            EventKind::OutputChecked => "output_checked",
+            EventKind::RunStopping => "run_stopping",
+            EventKind::RunEnded => "run_ended",
+            EventKind::ChildSpawned => "child_spawned",
+            EventKind::ChildSteered => "child_steered",
+            EventKind::ChildCancelRequested => "child_cancel_requested",
+            EventKind::ChildCompleted => "child_completed",
+            EventKind::CompletionDelivered => "completion_delivered",
+        }
+    }
+}
+
+impl Event {
+    pub fn kind(&self) -> EventKind {
+        match self {
+            Event::RunStarted { .. } => EventKind::RunStarted,
+            Event::RunClaimed { .. } => EventKind::RunClaimed,
+            Event::HistoryEdited { .. } => EventKind::HistoryEdited,
+            Event::ModelStarted { .. } => EventKind::ModelStarted,
+            Event::ModelDone { .. } => EventKind::ModelDone,
+            Event::ModelFailed { .. } => EventKind::ModelFailed,
+            Event::ModelLost { .. } => EventKind::ModelLost,
+            Event::ToolGated { .. } => EventKind::ToolGated,
+            Event::ToolStarted { .. } => EventKind::ToolStarted,
+            Event::ToolDone { .. } => EventKind::ToolDone,
+            Event::ToolLost { .. } => EventKind::ToolLost,
+            Event::WaitResolved { .. } => EventKind::WaitResolved,
+            Event::OutputChecked { .. } => EventKind::OutputChecked,
+            Event::RunStopping { .. } => EventKind::RunStopping,
+            Event::RunEnded { .. } => EventKind::RunEnded,
+            Event::ChildSpawned { .. } => EventKind::ChildSpawned,
+            Event::ChildSteered { .. } => EventKind::ChildSteered,
+            Event::ChildCancelRequested { .. } => EventKind::ChildCancelRequested,
+            Event::ChildCompleted { .. } => EventKind::ChildCompleted,
+            Event::CompletionDelivered { .. } => EventKind::CompletionDelivered,
+        }
+    }
+}
+
+/// Every legal transition: from a state, on an event kind, to one of these
+/// states. One row per (from, kind). Terminal states have no rows.
+#[rustfmt::skip]
+pub const EDGES: &[(State, EventKind, &[State])] = &[
+    (S::Start, E::RunStarted, &[S::Compose]),
+
+    (S::Compose, E::HistoryEdited, &[S::Compose]),
+    (S::Compose, E::ModelStarted, &[S::Model]),
+    (S::Compose, E::RunClaimed, &[S::Compose]),
+    (S::Compose, E::RunStopping, &[S::Closing]),
+
+    (S::Model, E::ModelDone, &[S::Gate, S::Verify, S::Compose, S::Closing]),
+    (S::Model, E::ModelFailed, &[S::Compose, S::Suspended, S::Closing]),
+    (S::Model, E::ModelLost, &[S::Compose]),
+    (S::Model, E::RunClaimed, &[S::Model]),
+    (S::Model, E::RunStopping, &[S::Closing]),
+
+    (S::Gate, E::ToolGated, &[S::Gate, S::Tools, S::Suspended, S::Compose, S::Closing]),
+    (S::Gate, E::RunClaimed, &[S::Gate, S::Compose]),
+    (S::Gate, E::RunStopping, &[S::Closing]),
+
+    (S::Tools, E::ToolStarted, &[S::Tools]),
+    (S::Tools, E::ToolDone, &[S::Tools, S::Compose, S::Suspended, S::Closing]),
+    (S::Tools, E::ToolLost, &[S::Tools, S::Gate, S::Compose, S::Suspended]),
+    (S::Tools, E::RunClaimed, &[S::Tools, S::Gate, S::Compose]),
+    (S::Tools, E::RunStopping, &[S::Closing]),
+
+    (S::Verify, E::OutputChecked, &[S::Compose, S::Closing]),
+    (S::Verify, E::RunClaimed, &[S::Verify]),
+    (S::Verify, E::RunStopping, &[S::Closing]),
+
+    (S::Suspended, E::WaitResolved, &[S::Suspended, S::Gate, S::Compose]),
+    (S::Suspended, E::RunClaimed, &[S::Suspended]),
+    (S::Suspended, E::RunStopping, &[S::Closing]),
+
+    (S::Closing, E::RunEnded, &[S::Done, S::Stopped, S::Failed]),
+    (S::Closing, E::RunClaimed, &[S::Closing]),
+];
+
+/// True when `event` may be recorded in `from`. The destination is chosen later by fold.
+pub fn legal(from: State, event: &Event) -> bool {
+    let kind = event.kind();
+    EDGES.iter().any(|&(f, k, _)| f == from && k == kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ChildKey, ChildTask, Completion, RunId, Seq, Signal, StopReason, WaitId};
+
+    const STATES: [State; 11] = [
+        S::Start,
+        S::Compose,
+        S::Model,
+        S::Gate,
+        S::Tools,
+        S::Verify,
+        S::Suspended,
+        S::Closing,
+        S::Done,
+        S::Stopped,
+        S::Failed,
+    ];
+
+    /// Phase 2 adds the child edges. A new kind fails to compile until it is
+    /// classified here.
+    fn in_table(kind: EventKind) -> bool {
+        match kind {
+            E::RunStarted
+            | E::RunClaimed
+            | E::HistoryEdited
+            | E::ModelStarted
+            | E::ModelDone
+            | E::ModelFailed
+            | E::ModelLost
+            | E::ToolGated
+            | E::ToolStarted
+            | E::ToolDone
+            | E::ToolLost
+            | E::WaitResolved
+            | E::OutputChecked
+            | E::RunStopping
+            | E::RunEnded => true,
+            E::ChildSpawned
+            | E::ChildSteered
+            | E::ChildCancelRequested
+            | E::ChildCompleted
+            | E::CompletionDelivered => false,
+        }
+    }
+
+    #[test]
+    fn child_events_are_not_yet_legal_anywhere() {
+        let kid = RunId::new("kid");
+        let completion = Completion {
+            child: kid.clone(),
+            end_seq: Seq::new(1),
+            reason: StopReason::Completed,
+            output: None,
+        };
+        let children = [
+            Event::ChildSpawned {
+                child: kid.clone(),
+                key: ChildKey::new("ck"),
+                task: ChildTask { prompt: "p".into() },
+            },
+            Event::ChildSteered {
+                child: kid.clone(),
+                message: "m".into(),
+            },
+            Event::ChildCancelRequested { child: kid.clone() },
+            Event::ChildCompleted { completion },
+            Event::CompletionDelivered {
+                child: kid,
+                completion: Seq::new(1),
+            },
+        ];
+        for event in &children {
+            assert!(!in_table(event.kind()), "{}", event.kind().as_str());
+            for from in STATES {
+                assert!(
+                    !legal(from, event),
+                    "{} from {}",
+                    event.kind().as_str(),
+                    from.as_str()
+                );
+            }
+        }
+        for &(_, kind, _) in EDGES {
+            assert!(in_table(kind), "{}", kind.as_str());
+        }
+    }
+
+    #[test]
+    fn legal_follows_the_table() {
+        let started = Event::RunStarted {
+            input: Default::default(),
+            pin: crate::Pin {
+                schema: 1,
+                instructions: String::new(),
+                model: "m".into(),
+                max_turns: 1,
+                max_repairs: 0,
+                max_tokens: None,
+                temperature: None,
+                tools: Default::default(),
+            },
+            parent: None,
+        };
+        let model_started = Event::ModelStarted {
+            turn: 1,
+            attempt: 0,
+            request: crate::Request {
+                model: "m".into(),
+                messages: vec![],
+                tools: vec![],
+                max_tokens: None,
+                temperature: None,
+            },
+        };
+        let resolved = Event::WaitResolved {
+            wait: WaitId::new("w1"),
+            signal: Signal::default(),
+        };
+        assert!(legal(S::Start, &started));
+        assert!(!legal(S::Start, &model_started));
+        assert!(legal(S::Suspended, &resolved));
+        assert!(!legal(S::Tools, &resolved));
+    }
+
+    fn render_table() -> String {
+        let mut out = String::from("| From | Event | To |\n|---|---|---|\n");
+        for &(from, kind, to) in EDGES {
+            if matches!(kind, E::RunClaimed | E::RunStopping) {
+                continue;
+            }
+            let to: Vec<String> = to.iter().map(|s| format!("`{}`", s.as_str())).collect();
+            out += &format!(
+                "| `{}` | `{}` | {} |\n",
+                from.as_str(),
+                kind.as_str(),
+                to.join(", ")
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn docs_table_matches_edges() {
+        let doc = include_str!("../docs/state-machine.md");
+        let (_, rest) = doc.split_once("<!-- transitions -->").expect("open marker");
+        let (region, _) = rest
+            .split_once("<!-- /transitions -->")
+            .expect("close marker");
+        let want = render_table();
+        assert_eq!(
+            region.trim(),
+            want.trim(),
+            "\ndocs:\n{region}\nEDGES:\n{want}"
+        );
+        for state in STATES {
+            let name = format!("`{}`", state.as_str());
+            assert!(doc.contains(&name), "docs never mention {name}");
+        }
+    }
 }
