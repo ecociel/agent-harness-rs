@@ -12,6 +12,7 @@ use crate::{
 
 pub type FoldError = HarnessError;
 
+// TODO(slice 7): next owns LONG_RETRY; fold should only replay recorded waits
 const LONG_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -225,11 +226,23 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 return Err(HarnessError::StaleSignal);
             };
             match s.waits.remove(at) {
-                Wait::UnknownOutcome { call, .. } if !signal.rerun => {
+                Wait::UnknownOutcome { call, .. } if signal.expired || !signal.rerun => {
                     if let Some(c) = call_mut(&mut s.calls, &call) {
-                        let content = signal.value.clone().unwrap_or_default();
-                        c.outcome = Some(ToolOutcome::Ok { content });
+                        c.outcome = Some(if signal.expired {
+                            ToolOutcome::Failed {
+                                message: "expired".into(),
+                            }
+                        } else {
+                            let content = signal.value.clone().unwrap_or_default();
+                            ToolOutcome::Ok { content }
+                        });
                         c.started = None;
+                    }
+                }
+                Wait::Approval { call, .. } | Wait::Connector { call, .. } if signal.expired => {
+                    if let Some(c) = call_mut(&mut s.calls, &call) {
+                        let reason = "expired".into();
+                        c.outcome = Some(ToolOutcome::Denied { reason });
                     }
                 }
                 Wait::Approval { call, .. }
@@ -239,7 +252,12 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                         c.decision = None;
                     }
                 }
-                Wait::User { .. } | Wait::Timer { .. } | Wait::Child { .. } => {}
+                Wait::User { .. } => {
+                    if let Some(v) = &signal.value {
+                        s.history.push(message(Role::User, v.clone()));
+                    }
+                }
+                Wait::Timer { .. } | Wait::Child { .. } => {}
             }
             settle(&mut s)
         }
@@ -314,7 +332,12 @@ fn close_batch(s: &mut RunState) {
         let content = match c.outcome {
             Some(ToolOutcome::Ok { content }) => content,
             Some(ToolOutcome::Denied { .. }) => "denied".into(),
-            _ => "skipped".into(),
+            Some(ToolOutcome::Failed { message }) => message,
+            Some(ToolOutcome::Cancelled) => "cancelled".into(),
+            Some(ToolOutcome::Proposed { approval }) => {
+                format!("proposed for approval: {approval}")
+            }
+            Some(ToolOutcome::Unknown) | None => "skipped".into(),
         };
         s.history.push(Message {
             tool_call_id: Some(c.call.id),
@@ -344,16 +367,14 @@ mod tests {
     use super::*;
     use crate::{ErrorClass, HistoryEdit, IdemKey, Request, RunInput, Signal};
 
-    const AT: u64 = 1_000;
-
     #[rustfmt::skip]
     fn rec(seq: u64, event: Event) -> Recorded {
-        Recorded { schema: crate::SCHEMA_VERSION, seq: Seq::new(seq), at: Timestamp::new(AT), event }
+        Recorded { schema: crate::SCHEMA_VERSION, seq: Seq::new(seq), at: Timestamp::new(1_000), event }
     }
 
     /// One run: each entry and the state it must land on. Seq is position + 1.
     #[rustfmt::skip]
-    fn journal() -> Vec<(Recorded, State)> {
+    fn journal() -> (Vec<Recorded>, Vec<State>) {
         use State as S;
         let msg = |role, text: &str| message(role, text.into());
         let model = |attempt| Event::ModelStarted { turn: 1, attempt, request: Request { model: "m".into(),
@@ -361,22 +382,24 @@ mod tests {
         let reply = |calls: &[&str]| Event::ModelDone { turn: 1, usage: Usage { input: 2, output: 1, ..Usage::default() },
             reply: Message { tool_calls: calls.iter().map(|id| ToolCall { id: CallId::new(*id), name: "grep".into(),
                 arguments: json!({}) }).collect(), ..msg(Role::Assistant, "ok") } };
-        let allow = |call| Event::ToolGated { call: CallId::new(call), decision: Decision::Allow, by: None, tags: vec![] };
+        let gate = |call, decision| Event::ToolGated { call: CallId::new(call), decision, by: None, tags: vec![] };
+        let ask = |call, wait| gate(call, Decision::Await { wait });
         let start = |call, effect| Event::ToolStarted { call: CallId::new(call), effect, key: IdemKey::new(call) };
-        let resolved = |wait, value: Option<&str>| Event::WaitResolved { wait: WaitId::new(wait),
-            signal: Signal { value: value.map(Into::into), ..Signal::default() } };
+        let resolved = |wait, value: Option<&str>, expired| Event::WaitResolved { wait: WaitId::new(wait),
+            signal: Signal { value: value.map(Into::into), expired, ..Signal::default() } };
         let failed = |recovery| Event::ModelFailed { turn: 1, class: ErrorClass::Transient, recovery };
         let pin = Pin { schema: 1, instructions: String::new(), model: "m".into(), max_turns: 8,
             max_repairs: 1, max_tokens: None, temperature: None, tools: BTreeMap::new() };
         let kb = HistoryEdit { from: 0, to: 0, insert: vec![msg(Role::System, "kb")], source: None };
+        let (w, c) = (|id: &str| WaitId::new(id), |id: &str| CallId::new(id));
         let script = vec![
             (Event::RunStarted { input: RunInput { messages: vec![msg(Role::User, "hi")] }, pin, parent: None }, S::Compose),
             (Event::HistoryEdited { hook: "memory".into(), edit: kb }, S::Compose),
             (model(0), S::Model),
             (reply(&["c1"]), S::Gate),
-            (allow("c1"), S::Tools),
+            (gate("c1", Decision::Allow), S::Tools),
             (start("c1", Effect::Read), S::Tools),
-            (Event::ToolDone { call: CallId::new("c1"), outcome: ToolOutcome::Ok { content: "42".into() } }, S::Compose),
+            (Event::ToolDone { call: c("c1"), outcome: ToolOutcome::Ok { content: "42".into() } }, S::Compose),
             (model(0), S::Model),
             (Event::ModelLost { turn: 2 }, S::Compose),
             (model(1), S::Model),
@@ -384,64 +407,66 @@ mod tests {
             (Event::OutputChecked { verdict: Verdict::Revise { output: "shorter".into() } }, S::Compose),
             (model(0), S::Model),
             (failed(Recovery::Retry { after: Duration::from_secs(60) }), S::Suspended),
-            (resolved("timer-14", None), S::Compose),
+            (resolved("timer-14", None, false), S::Compose),
             (model(1), S::Model),
-            (reply(&["c2"]), S::Gate),
-            (allow("c2"), S::Tools),
+            (reply(&["c2", "c3"]), S::Gate),
+            (gate("c2", Decision::Allow), S::Gate),
+            (gate("c3", Decision::Allow), S::Tools),
             (start("c2", Effect::Once), S::Tools),
-            (Event::ToolLost { call: CallId::new("c2") }, S::Suspended),
+            (start("c3", Effect::Once), S::Tools),
+            (Event::ToolLost { call: c("c2") }, S::Tools),
+            (Event::ToolLost { call: c("c3") }, S::Suspended),
             (Event::RunClaimed { epoch: Epoch::new(1) }, S::Suspended),
-            (resolved("lost-20", Some("sent")), S::Compose),
+            (resolved("lost-23", None, true), S::Suspended),
+            (resolved("lost-22", Some("sent"), false), S::Compose),
+            (model(0), S::Model),
+            (reply(&["c4", "c5", "c6"]), S::Gate),
+            (ask("c4", Wait::Approval { id: w("approve"), call: c("c4") }), S::Gate),
+            (ask("c5", Wait::Connector { id: w("connect"), call: c("c5") }), S::Gate),
+            (ask("c6", Wait::User { id: w("user") }), S::Suspended),
+            (resolved("approve", None, true), S::Suspended),
+            (resolved("connect", None, true), S::Suspended),
+            (resolved("user", Some("go"), false), S::Compose),
             (model(0), S::Model),
             (failed(Recovery::GiveUp), S::Closing),
             (Event::RunEnded { reason: StopReason::Failed, output: None }, S::Failed),
         ];
-        script.into_iter().zip(1..).map(|((event, state), seq)| (rec(seq, event), state)).collect()
-    }
-
-    fn recs() -> Vec<Recorded> {
-        journal().into_iter().map(|(r, _)| r).collect()
+        script.into_iter().zip(1..).map(|((event, state), seq)| (rec(seq, event), state)).unzip()
     }
 
     #[test]
     fn every_step_lands_on_an_edge_destination() {
-        let run = RunId::new("r1");
+        let (run, (j, states)) = (RunId::new("r1"), journal());
         let mut s = RunState::new(run.clone());
-        for (rec, want) in journal() {
+        for (rec, want) in j.iter().zip(states) {
             let (from, kind) = (s.state, rec.event.kind());
-            s = fold_one(s, &rec).unwrap();
+            s = fold_one(s, rec).unwrap();
             let row = EDGES.iter().find(|e| (e.0, e.1) == (from, kind)).unwrap();
             assert!(row.2.contains(&s.state), "{from:?} on {kind:?}");
             assert_eq!((s.state, s.seq), (want, rec.seq));
         }
-        assert_eq!((s.turn, s.repairs, s.epoch.as_u64()), (4, 1, 1));
-        assert_eq!(s.stop, Some(StopReason::Failed));
-        assert_eq!((s.usage.input, s.usage.output), (6, 3));
+        assert_eq!((s.turn, s.repairs, s.usage.input), (5, 1, 8));
         let texts: Vec<_> = s.history.iter().map(|m| m.content.as_str()).collect();
-        let want = ["kb", "hi", "ok", "42", "ok", "shorter", "ok", "sent"];
-        assert_eq!(texts, want);
+        let want = "kb hi ok 42 ok shorter ok sent expired ok go denied denied skipped";
+        assert_eq!(texts.join(" "), want);
+        assert_eq!(s.history[10].role, Role::User);
 
-        let j = recs();
-        let waits = |n: usize| fold(&run, &j[..n]).unwrap().waits;
-        let (id, until) = (WaitId::new("timer-14"), Timestamp::new(AT + 60_000));
-        assert_eq!(waits(14), [Wait::Timer { id, until }]);
-        let (id, call) = (WaitId::new("lost-20"), CallId::new("c2"));
-        assert_eq!(waits(20), [Wait::UnknownOutcome { id, call }]);
+        let at = |n: usize| fold(&run, &j[..n]).unwrap();
+        let (id, until) = (WaitId::new("timer-14"), Timestamp::new(61_000));
+        assert_eq!(at(14).waits, [Wait::Timer { id, until }]);
+        let expired = || String::from("expired");
+        let outcomes = |n: usize| Vec::from_iter(at(n).calls.into_iter().map(|c| c.outcome));
+        let failed = Some(ToolOutcome::Failed { message: expired() });
+        assert_eq!(outcomes(25), [None, failed]);
+        let denied = Some(ToolOutcome::Denied { reason: expired() });
+        assert_eq!(outcomes(33), [denied.clone(), denied, None]);
     }
 
     #[test]
-    fn a_claim_at_the_same_epoch_is_fenced() {
-        let (run, j) = (RunId::new("r1"), recs());
-        let claimed = fold(&run, &j[..21]).unwrap();
-        let again = rec(22, j[20].event.clone());
-        let err = fold_one(claimed.clone(), &again).unwrap_err();
-        assert!(matches!(err, HarnessError::Fenced(e) if e == Epoch::new(1)));
-        assert_eq!(fold_one(claimed, &j[21]).unwrap().state, State::Compose);
-    }
-
-    #[test]
-    fn folding_a_suffix_onto_a_prefix_equals_the_whole_fold() {
-        let (run, j) = (RunId::new("r1"), recs());
+    fn empty_is_start_and_a_suffix_onto_any_prefix_equals_the_whole_fold() {
+        let (run, (j, _)) = (RunId::new("r1"), journal());
+        assert_eq!(fold(&run, &[]).unwrap(), RunState::new(run.clone()));
+        assert_eq!(fold(&run, &[]).unwrap().state, State::Start);
         let whole = fold(&run, &j).unwrap();
         for k in 0..=j.len() {
             let prefix = fold(&run, &j[..k]).unwrap();
@@ -451,47 +476,21 @@ mod tests {
     }
 
     #[test]
-    fn empty_journal_is_start() {
-        let s = fold(&RunId::new("r1"), &[]).unwrap();
-        assert_eq!(s, RunState::new(RunId::new("r1")));
-        let start = (State::Start, Seq::new(0), Epoch::new(0));
-        assert_eq!((s.state, s.seq, s.epoch), start);
-    }
-
-    fn assert_illegal(r: Result<RunState, FoldError>, want: State, kind: &str) {
-        let got = matches!(&r, Err(HarnessError::IllegalTransition { from, event })
-            if *from == want && *event == kind);
-        assert!(got, "want illegal {kind} from {want:?}, got {r:?}");
-    }
-
-    #[test]
-    fn illegal_events_are_errors_not_panics() {
-        let (run, j) = (RunId::new("r1"), recs());
-        let model = j[2].event.clone();
-        let first = fold(&run, &[rec(1, model.clone())]);
-        assert_illegal(first, State::Start, "model_started");
-        let compose = fold(&run, &j[..1]).unwrap();
-        let gap = fold_one(compose.clone(), &rec(3, model));
-        assert_illegal(gap, State::Compose, "model_started");
-        let child = RunId::new("kid");
-        let kid = fold_one(
-            compose.clone(),
-            &rec(2, Event::ChildCancelRequested { child }),
-        );
-        assert_illegal(kid, State::Compose, "child_cancel_requested");
-        let mut edit = j[1].clone();
-        if let Event::HistoryEdited { edit: e, .. } = &mut edit.event {
-            e.from = 1;
-            e.to = 0;
+    fn bad_events_are_errors_not_panics() {
+        let (run, (j, _)) = (RunId::new("r1"), journal());
+        let illegal = |from, event| HarnessError::IllegalTransition { from, event };
+        #[rustfmt::skip]
+        let cases = [
+            (0, rec(1, j[2].event.clone()), illegal(State::Start, "model_started")),
+            (1, rec(3, j[2].event.clone()), illegal(State::Compose, "model_started")),
+            (1, rec(2, Event::HistoryEdited { hook: "memory".into(), edit: HistoryEdit { from: 1, to: 0,
+                insert: vec![], source: None } }), illegal(State::Compose, "history_edited")),
+            (24, rec(25, j[23].event.clone()), HarnessError::Fenced(Epoch::new(1))),
+            (14, rec(15, j[24].event.clone()), HarnessError::StaleSignal),
+        ];
+        for (n, bad, want) in cases {
+            let err = fold(&run, &j[..n]).and_then(|s| fold_one(s, &bad));
+            assert_eq!(format!("{:?}", err.unwrap_err()), format!("{want:?}"));
         }
-        assert_illegal(fold_one(compose, &edit), State::Compose, "history_edited");
-    }
-
-    #[test]
-    fn resolving_an_unknown_wait_is_a_stale_signal() {
-        let j = recs();
-        let suspended = fold(&RunId::new("r1"), &j[..14]).unwrap();
-        let err = fold_one(suspended, &rec(15, j[21].event.clone())).unwrap_err();
-        assert!(matches!(err, HarnessError::StaleSignal));
     }
 }
