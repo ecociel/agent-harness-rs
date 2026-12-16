@@ -9,6 +9,8 @@ use crate::{Epoch, Seq, State};
 pub enum HarnessError {
     #[error("journal conflict at seq {0}")]
     Conflict(Seq),
+    #[error("idempotency conflict")]
+    Idempotency,
     #[error("run fenced by epoch {0}")]
     Fenced(Epoch),
     #[error("no such run")]
@@ -36,6 +38,7 @@ mod tests {
                 HarnessError::Conflict(Seq::new(7)),
                 "journal conflict at seq 7",
             ),
+            (HarnessError::Idempotency, "idempotency conflict"),
             (HarnessError::Fenced(Epoch::new(3)), "run fenced by epoch 3"),
             (HarnessError::NoSuchRun, "no such run"),
             (HarnessError::StaleSignal, "stale signal"),
