@@ -1,0 +1,66 @@
+//! Errors returned by the harness.
+//!
+//! A run outcome such as a stop reason or an open wait is data, not an error.
+
+use crate::{Epoch, Seq, State};
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum HarnessError {
+    #[error("journal conflict at seq {0}")]
+    Conflict(Seq),
+    #[error("run fenced by epoch {0}")]
+    Fenced(Epoch),
+    #[error("no such run")]
+    NoSuchRun,
+    #[error("stale signal")]
+    StaleSignal,
+    #[error("illegal transition from {from:?} on {event}")]
+    IllegalTransition { from: State, event: &'static str },
+    #[error("journal decode failed: {0}")]
+    Decode(String),
+    #[error("redaction failed: {0}")]
+    Redaction(String),
+    #[error("journal unavailable: {0}")]
+    Unavailable(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_are_go_style() {
+        let cases = [
+            (
+                HarnessError::Conflict(Seq::new(7)),
+                "journal conflict at seq 7",
+            ),
+            (HarnessError::Fenced(Epoch::new(3)), "run fenced by epoch 3"),
+            (HarnessError::NoSuchRun, "no such run"),
+            (HarnessError::StaleSignal, "stale signal"),
+            (
+                HarnessError::IllegalTransition {
+                    from: State::Gate,
+                    event: "model_done",
+                },
+                "illegal transition from Gate on model_done",
+            ),
+            (
+                HarnessError::Decode("unknown kind".into()),
+                "journal decode failed: unknown kind",
+            ),
+            (
+                HarnessError::Redaction("vault down".into()),
+                "redaction failed: vault down",
+            ),
+            (
+                HarnessError::Unavailable("timeout".into()),
+                "journal unavailable: timeout",
+            ),
+        ];
+        for (err, want) in cases {
+            assert_eq!(err.to_string(), want);
+        }
+    }
+}
