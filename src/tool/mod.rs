@@ -8,6 +8,8 @@ use std::pin::Pin;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::{CallId, IdemKey};
+
 /// How much harm a call can do. Ordered so a policy can compare against a
 /// threshold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -106,8 +108,11 @@ pub enum ToolError {
 /// different types.
 pub trait Tool: Send + Sync {
     fn spec(&self) -> &ToolSpec;
+    /// `call` is the model's id. `key` is the idempotency key on `ToolStarted`.
     fn call<'a>(
         &'a self,
+        call: &'a CallId,
+        key: &'a IdemKey,
         args: &'a Value,
     ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>;
 }
@@ -146,11 +151,17 @@ impl ToolRegistry {
         self.tools.iter().map(|t| t.spec())
     }
 
-    pub async fn call(&self, name: &str, args: &Value) -> Result<String, ToolError> {
+    pub async fn call(
+        &self,
+        name: &str,
+        call: &CallId,
+        key: &IdemKey,
+        args: &Value,
+    ) -> Result<String, ToolError> {
         let tool = self
             .get(name)
             .ok_or_else(|| ToolError::Unknown(name.into()))?;
-        tool.call(args).await
+        tool.call(call, key, args).await
     }
 }
 
@@ -158,6 +169,8 @@ impl ToolRegistry {
 mod tests {
     use super::*;
     use std::task::{Context, Poll, Waker};
+
+    use crate::{CallId, IdemKey};
 
     struct Echo(ToolSpec);
 
@@ -168,6 +181,8 @@ mod tests {
 
         fn call<'a>(
             &'a self,
+            _call: &'a CallId,
+            _key: &'a IdemKey,
             args: &'a Value,
         ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
             Box::pin(async move {
@@ -231,18 +246,26 @@ mod tests {
         assert!(reg.get("delete").is_none());
 
         let args = json!({"path": "a.txt"});
+        let (call, key) = (CallId::new("c"), IdemKey::new("k"));
         assert_eq!(
-            ready(reg.call("read", &args)).unwrap(),
+            ready(reg.call("read", &call, &key, &args)).unwrap(),
             r#"read: {"path":"a.txt"}"#
         );
-        let err = ready(reg.call("read", &json!({"fail": "no such file"}))).unwrap_err();
+        let err =
+            ready(reg.call("read", &call, &key, &json!({"fail": "no such file"}))).unwrap_err();
         assert_eq!(err, ToolError::Failed("no such file".into()));
         assert_eq!(err.to_string(), "no such file");
     }
 
     #[test]
     fn unknown_tool_is_an_error() {
-        let err = ready(ToolRegistry::new().call("delete", &json!({}))).unwrap_err();
+        let err = ready(ToolRegistry::new().call(
+            "delete",
+            &CallId::new("c"),
+            &IdemKey::new("k"),
+            &json!({}),
+        ))
+        .unwrap_err();
         assert_eq!(err, ToolError::Unknown("delete".into()));
         assert_eq!(err.to_string(), "unknown tool: delete");
     }
