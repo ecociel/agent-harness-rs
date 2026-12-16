@@ -120,15 +120,15 @@ impl Usage {
     /// Input plus output. Cached and reasoning tokens are subsets reported for
     /// pricing and are not added again.
     pub fn total(&self) -> u64 {
-        self.input + self.output
+        self.input.saturating_add(self.output)
     }
 
     pub fn add(&self, o: &Usage) -> Usage {
         Usage {
-            input: self.input + o.input,
-            output: self.output + o.output,
-            cached: self.cached + o.cached,
-            reasoning: self.reasoning + o.reasoning,
+            input: self.input.saturating_add(o.input),
+            output: self.output.saturating_add(o.output),
+            cached: self.cached.saturating_add(o.cached),
+            reasoning: self.reasoning.saturating_add(o.reasoning),
         }
     }
 }
@@ -359,6 +359,16 @@ mod tests {
         assert_eq!(a.total(), 15);
         assert_eq!(a.add(&usage(1, 2, 3, 4)), usage(11, 7, 5, 5));
         round_trip(&Usage::default(), json!({"input": 0, "output": 0}));
+    }
+
+    #[test]
+    fn usage_saturates_instead_of_overflowing() {
+        let max = u64::MAX;
+        assert_eq!(
+            usage(max, max, max, max).add(&usage(1, 1, 1, 1)),
+            usage(max, max, max, max)
+        );
+        assert_eq!(usage(max, 1, 0, 0).total(), max);
     }
 
     #[test]
