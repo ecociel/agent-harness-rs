@@ -6,12 +6,17 @@
 #![forbid(unsafe_code)]
 
 mod error;
+mod event;
 mod ids;
 mod model;
 mod state;
 pub mod tool;
 
 pub use error::HarnessError;
+pub use event::{
+    ChildTask, Completion, Decision, Event, HistoryEdit, ParentRef, Pin, Recorded, Recovery,
+    RunInput, SCHEMA_VERSION, Signal, StopReason, Tag, Timestamp, Verdict, Wait, WaitId,
+};
 pub use ids::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 pub use model::{
     ErrorClass, FinishReason, Message, ModelError, ModelProvider, Part, PartKind, Request,
