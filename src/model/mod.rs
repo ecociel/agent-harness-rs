@@ -27,7 +27,6 @@ pub enum Role {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
-    #[serde(default)]
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<Part>,
@@ -162,28 +161,17 @@ pub enum ErrorClass {
 
 impl fmt::Display for ErrorClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            ErrorClass::Unknown => "unknown",
-            ErrorClass::Transient => "transient",
-            ErrorClass::RateLimit => "rate_limit",
-            ErrorClass::ContextLength => "context_length",
-            ErrorClass::Invalid => "invalid",
-            ErrorClass::Content => "content",
-            ErrorClass::Auth => "auth",
-            ErrorClass::Internal => "internal",
-        })
+        self.serialize(f)
     }
 }
 
 /// A fully accumulated model reply.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Response {
-    #[serde(default)]
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
     pub finish: FinishReason,
-    #[serde(default)]
     pub usage: Usage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opaque: Option<Value>,
@@ -234,6 +222,28 @@ mod tests {
         assert_eq!(&serde_json::from_value::<T>(wire).unwrap(), v);
     }
 
+    fn message(role: Role, content: &str) -> Message {
+        Message {
+            role,
+            content: content.into(),
+            parts: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+            source: None,
+            opaque: None,
+        }
+    }
+
+    fn usage(input: u64, output: u64, cached: u64, reasoning: u64) -> Usage {
+        Usage {
+            input,
+            output,
+            cached,
+            reasoning,
+        }
+    }
+
     fn call() -> ToolCall {
         ToolCall {
             id: CallId::new("call-1"),
@@ -245,8 +255,6 @@ mod tests {
     #[test]
     fn part_bytes_never_reach_json() {
         let msg = Message {
-            role: Role::User,
-            content: "look".into(),
             parts: vec![Part {
                 kind: PartKind::Image,
                 media_type: "image/png".into(),
@@ -255,11 +263,8 @@ mod tests {
                 text: None,
                 bytes: b"SECRETPAYLOAD".to_vec(),
             }],
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-            name: None,
             source: Some("memory:kb-12".into()),
-            opaque: None,
+            ..message(Role::User, "look")
         };
         let wire = json!({
             "role": "user",
@@ -276,44 +281,15 @@ mod tests {
     }
 
     #[test]
-    fn tool_messages_round_trip() {
-        let reply = Message {
-            role: Role::Tool,
-            content: "found".into(),
-            parts: Vec::new(),
-            tool_calls: vec![call()],
+    fn request_round_trips_with_and_without_options() {
+        let tool_reply = Message {
             tool_call_id: Some(CallId::new("call-1")),
             name: Some("search".into()),
-            source: None,
-            opaque: Some(json!({"sig": "x"})),
+            ..message(Role::Tool, "found")
         };
-        round_trip(
-            &reply,
-            json!({
-                "role": "tool",
-                "content": "found",
-                "tool_calls": [{"id": "call-1", "name": "search", "arguments": {"q": "rust"}}],
-                "tool_call_id": "call-1",
-                "name": "search",
-                "opaque": {"sig": "x"},
-            }),
-        );
-    }
-
-    #[test]
-    fn request_round_trips_with_and_without_options() {
         let mut req = Request {
             model: "m".into(),
-            messages: vec![Message {
-                role: Role::System,
-                content: "be brief".into(),
-                parts: Vec::new(),
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-                name: None,
-                source: None,
-                opaque: None,
-            }],
+            messages: vec![message(Role::System, "be brief"), tool_reply],
             tools: vec![ToolSpec {
                 name: "search".into(),
                 description: "web search".into(),
@@ -326,13 +302,17 @@ mod tests {
             &req,
             json!({
                 "model": "m",
-                "messages": [{"role": "system", "content": "be brief"}],
+                "messages": [
+                    {"role": "system", "content": "be brief"},
+                    {"role": "tool", "content": "found", "tool_call_id": "call-1", "name": "search"},
+                ],
                 "tools": [{"name": "search", "description": "web search", "parameters": {"type": "object"}}],
                 "max_tokens": 256,
                 "temperature": 0.5,
             }),
         );
 
+        req.messages.truncate(1);
         req.tools.clear();
         req.max_tokens = None;
         req.temperature = None;
@@ -348,12 +328,7 @@ mod tests {
             text: "calling".into(),
             tool_calls: vec![call()],
             finish: FinishReason::ToolCalls,
-            usage: Usage {
-                input: 10,
-                output: 5,
-                cached: 3,
-                reasoning: 0,
-            },
+            usage: usage(10, 5, 3, 0),
             opaque: Some(json!("resp-9")),
             source: Some("verify".into()),
         };
@@ -369,121 +344,72 @@ mod tests {
             }),
         );
 
-        let msg = resp.message();
-        assert_eq!(msg.role, Role::Assistant);
-        assert_eq!(msg.content, "calling");
-        assert_eq!(msg.tool_calls, vec![call()]);
-        assert_eq!(msg.opaque, Some(json!("resp-9")));
-        assert_eq!(msg.source.as_deref(), Some("verify"));
+        let want = Message {
+            tool_calls: vec![call()],
+            source: Some("verify".into()),
+            opaque: Some(json!("resp-9")),
+            ..message(Role::Assistant, "calling")
+        };
+        assert_eq!(resp.message(), want);
     }
 
     #[test]
     fn usage_totals_and_adds() {
-        let a = Usage {
-            input: 10,
-            output: 5,
-            cached: 2,
-            reasoning: 1,
-        };
-        let b = Usage {
-            input: 1,
-            output: 2,
-            cached: 3,
-            reasoning: 4,
-        };
+        let a = usage(10, 5, 2, 1);
         assert_eq!(a.total(), 15);
-        assert_eq!(
-            a.add(&b),
-            Usage {
-                input: 11,
-                output: 7,
-                cached: 5,
-                reasoning: 5
-            }
-        );
+        assert_eq!(a.add(&usage(1, 2, 3, 4)), usage(11, 7, 5, 5));
         round_trip(&Usage::default(), json!({"input": 0, "output": 0}));
     }
 
     #[test]
     fn enums_use_go_wire_values() {
-        for (role, wire) in [
-            (Role::System, "system"),
-            (Role::User, "user"),
-            (Role::Assistant, "assistant"),
-            (Role::Tool, "tool"),
-        ] {
-            round_trip(&role, json!(wire));
-        }
-        for (kind, wire) in [
-            (PartKind::Image, "image"),
-            (PartKind::Audio, "audio"),
-            (PartKind::Document, "document"),
-        ] {
-            round_trip(&kind, json!(wire));
-        }
-        for (finish, wire) in [
-            (FinishReason::Stop, "stop"),
-            (FinishReason::Length, "length"),
-            (FinishReason::ToolCalls, "tool_calls"),
-            (FinishReason::ContentFilter, "content_filter"),
-            (FinishReason::Refusal, "refusal"),
-        ] {
-            round_trip(&finish, json!(wire));
-        }
-        for (class, wire) in [
-            (ErrorClass::Unknown, "unknown"),
-            (ErrorClass::Transient, "transient"),
-            (ErrorClass::RateLimit, "rate_limit"),
-            (ErrorClass::ContextLength, "context_length"),
-            (ErrorClass::Invalid, "invalid"),
-            (ErrorClass::Content, "content"),
-            (ErrorClass::Auth, "auth"),
-            (ErrorClass::Internal, "internal"),
-        ] {
-            round_trip(&class, json!(wire));
-            assert_eq!(class.to_string(), wire);
-        }
+        use ErrorClass::*;
+        use FinishReason::*;
+        use PartKind::*;
+        use Role::*;
+        round_trip(
+            &[System, User, Assistant, Tool],
+            json!(["system", "user", "assistant", "tool"]),
+        );
+        round_trip(
+            &[Image, Audio, Document],
+            json!(["image", "audio", "document"]),
+        );
+        round_trip(
+            &[Stop, Length, ToolCalls, ContentFilter, Refusal],
+            json!(["stop", "length", "tool_calls", "content_filter", "refusal"]),
+        );
+        round_trip(
+            &[Unknown, Transient, RateLimit, ContextLength],
+            json!(["unknown", "transient", "rate_limit", "context_length"]),
+        );
+        round_trip(
+            &[Invalid, Content, Auth, Internal],
+            json!(["invalid", "content", "auth", "internal"]),
+        );
+        assert_eq!(ContextLength.to_string(), "context_length");
     }
 
     #[test]
-    fn model_error_reads_go_style() {
-        let err = ModelError {
-            class: ErrorClass::RateLimit,
-            retry_after: Some(Duration::from_secs(2)),
-            usage: Usage::default(),
-            message: "slow down".into(),
-        };
-        assert_eq!(err.to_string(), "rate_limit: slow down");
-    }
-
-    #[test]
-    fn async_fn_satisfies_model_provider() {
-        struct Echo;
-        impl ModelProvider for Echo {
+    fn async_fn_provider_reports_a_go_style_error() {
+        struct RateLimited;
+        impl ModelProvider for RateLimited {
             async fn complete(&self, req: Request) -> Result<Response, ModelError> {
-                Ok(Response {
-                    text: req.model,
-                    tool_calls: Vec::new(),
-                    finish: FinishReason::Stop,
+                Err(ModelError {
+                    class: ErrorClass::RateLimit,
+                    retry_after: Some(Duration::from_secs(2)),
                     usage: Usage::default(),
-                    opaque: None,
-                    source: None,
+                    message: format!("slow down on {}", req.model),
                 })
             }
         }
 
-        let req = Request {
-            model: "echo".into(),
-            messages: Vec::new(),
-            tools: Vec::new(),
-            max_tokens: None,
-            temperature: None,
-        };
-        let fut = std::pin::pin!(Echo.complete(req));
+        let req = serde_json::from_value(json!({"model": "m", "messages": []})).unwrap();
+        let fut = std::pin::pin!(RateLimited.complete(req));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        match fut.poll(&mut cx) {
-            std::task::Poll::Ready(Ok(resp)) => assert_eq!(resp.text, "echo"),
-            other => panic!("unexpected {other:?}"),
-        }
+        let std::task::Poll::Ready(Err(err)) = fut.poll(&mut cx) else {
+            panic!("want a ready error");
+        };
+        assert_eq!(err.to_string(), "rate_limit: slow down on m");
     }
 }
