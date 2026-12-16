@@ -14,6 +14,7 @@ mod journal;
 mod journaltest;
 mod model;
 mod next;
+mod run;
 mod sink;
 mod state;
 pub mod tool;
@@ -35,6 +36,7 @@ pub use model::{
     Response, Role, ToolCall, ToolSpec, Usage,
 };
 pub use next::{Step, next};
+pub use run::{Agent, Clock, Input, Outcome};
 pub use sink::{EventSink, observe};
 pub use state::{EDGES, EventKind, State, legal};
 pub use tool::{Effect, Risk, Tool, ToolError, ToolOutcome, ToolRegistry};
