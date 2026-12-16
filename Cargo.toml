@@ -8,4 +8,6 @@ description = "Agent harness with a durable journal and pure fold, next and hook
 repository = "https://github.com/ecociel/agent-harness-rs"
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
