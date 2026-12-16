@@ -9,6 +9,7 @@ mod error;
 mod ids;
 mod model;
 mod state;
+pub mod tool;
 
 pub use error::HarnessError;
 pub use ids::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
@@ -17,3 +18,4 @@ pub use model::{
     Response, Role, ToolCall, ToolSpec, Usage,
 };
 pub use state::State;
+pub use tool::{Effect, Risk, Tool, ToolError, ToolOutcome, ToolRegistry};
