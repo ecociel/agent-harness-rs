@@ -50,7 +50,6 @@ pub struct RunState {
     pub undelivered: Vec<Completion>,
     pub stop: Option<StopReason>,
     pub usage: Usage,
-    /// Revisions requested by output checks, compared against `Pin::max_repairs`.
     pub repairs: u32,
 }
 
@@ -123,11 +122,11 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             }
         }
         Event::HistoryEdited { edit, .. } => {
-            let range = edit.from as usize..edit.to as usize;
-            if s.history.get(range.clone()).is_none() {
+            let (start, end) = (edit.from as usize, edit.to as usize);
+            if start > end || s.history.get(start..end).is_none() {
                 return Err(illegal());
             }
-            s.history.splice(range, edit.insert.iter().cloned());
+            s.history.splice(start..end, edit.insert.iter().cloned());
             State::Compose
         }
         Event::ModelStarted { turn, attempt, .. } => {
@@ -482,7 +481,8 @@ mod tests {
         assert_illegal(kid, State::Compose, "child_cancel_requested");
         let mut edit = j[1].clone();
         if let Event::HistoryEdited { edit: e, .. } = &mut edit.event {
-            e.to = 2;
+            e.from = 1;
+            e.to = 0;
         }
         assert_illegal(fold_one(compose, &edit), State::Compose, "history_edited");
     }
