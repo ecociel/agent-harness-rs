@@ -15,6 +15,7 @@ events. `start` accepts only `run_started`.
 | `start` | `run_started` | `compose` |
 | `compose` | `history_edited` | `compose` |
 | `compose` | `model_started` | `model` |
+| `compose` | `child_spawned` | `compose` |
 | `model` | `model_done` | `gate`, `verify`, `compose`, `closing` |
 | `model` | `model_failed` | `compose`, `suspended`, `closing` |
 | `model` | `model_lost` | `compose` |
@@ -22,6 +23,7 @@ events. `start` accepts only `run_started`.
 | `tools` | `tool_started` | `tools` |
 | `tools` | `tool_done` | `tools`, `compose`, `suspended`, `closing` |
 | `tools` | `tool_lost` | `tools`, `gate`, `compose`, `suspended` |
+| `tools` | `child_spawned` | `tools` |
 | `verify` | `output_checked` | `compose`, `closing` |
 | `suspended` | `wait_resolved` | `suspended`, `gate`, `tools`, `compose` |
 | `closing` | `run_ended` | `done`, `stopped`, `failed` |
@@ -31,5 +33,6 @@ Every live state also takes `run_claimed`, and every live state except `closing`
 takes `run_stopping` into `closing`.
 
 A `suspended` run leaves on `wait_resolved`, which names the wait by its id.
-Child run events (`child_spawned`, `child_steered`, `child_cancel_requested`,
-`child_completed`, `completion_delivered`) are not legal from any state yet.
+`child_spawned` stays in `compose` or `tools`. `child_steered`,
+`child_cancel_requested`, `child_completed` and `completion_delivered` are
+not legal from any state yet.

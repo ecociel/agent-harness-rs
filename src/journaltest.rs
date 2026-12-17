@@ -8,8 +8,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    Epoch, Event, HarnessError, IdemKey, Journal, Pin, Recorded, Request, RunId, RunInput,
-    SCHEMA_VERSION, Seq, Timestamp, fold,
+    ChildKey, ChildTask, Epoch, Event, HarnessError, IdemKey, Journal, LineageReader, Pin,
+    Recorded, Request, RunId, RunInput, SCHEMA_VERSION, Seq, Timestamp, fold,
 };
 
 fn sample() -> Vec<Event> {
@@ -82,7 +82,7 @@ fn recorded(events: &[Event], at: Timestamp) -> Vec<Recorded> {
 ///
 /// Callers that need an async constructor for Postgres can wrap it; this
 /// suite keeps a sync factory so `MemJournal` needs no runtime.
-pub async fn conformance<J: Journal>(make: impl Fn() -> J) {
+pub async fn conformance<J: LineageReader>(make: impl Fn() -> J) {
     let events = sample();
     let (run, at) = (RunId::new("r"), Timestamp::new(5_000));
     let j = make();
@@ -124,6 +124,28 @@ pub async fn conformance<J: Journal>(make: impl Fn() -> J) {
     let from_journal = fold(&run, &read(0).await).unwrap();
     let from_events = fold(&run, &recorded(&events, at)).unwrap();
     assert_eq!(from_journal, from_events);
+
+    let parent = RunId::new("parent");
+    let spawned = |child: &str| Event::ChildSpawned {
+        child: RunId::new(child),
+        key: ChildKey::new(child),
+        task: ChildTask {
+            prompt: "go".into(),
+        },
+    };
+    append(&j, &parent, 0, 1, "spawn-a", at, &[spawned("a")])
+        .await
+        .unwrap();
+    append(&j, &parent, 0, 1, "spawn-a", at, &[spawned("a")])
+        .await
+        .unwrap();
+    append(&j, &parent, 1, 1, "spawn-b", at, &[spawned("b")])
+        .await
+        .unwrap();
+    assert_eq!(
+        j.children(&parent).await.unwrap(),
+        vec![RunId::new("a"), RunId::new("b")]
+    );
 }
 
 #[cfg(test)]

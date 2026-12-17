@@ -310,8 +310,18 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             Some(StopReason::Failed) => State::Failed,
             _ => State::Stopped,
         },
-        Event::ChildSpawned { .. }
-        | Event::ChildSteered { .. }
+        Event::ChildSpawned { child, key, .. } => {
+            if let Some(existing) = s.children.get(child) {
+                if &existing.key != key {
+                    return Err(illegal());
+                }
+            } else {
+                s.children
+                    .insert(child.clone(), ChildState { key: key.clone() });
+            }
+            from
+        }
+        Event::ChildSteered { .. }
         | Event::ChildCancelRequested { .. }
         | Event::ChildCompleted { .. }
         | Event::CompletionDelivered { .. } => return Err(illegal()),

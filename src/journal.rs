@@ -70,6 +70,27 @@ impl MemJournal {
     }
 }
 
+impl crate::lineage::LineageReader for MemJournal {
+    fn children(
+        &self,
+        parent: &RunId,
+    ) -> impl Future<Output = Result<Vec<RunId>, HarnessError>> + Send {
+        let runs = self.lock();
+        let Some(log) = runs.get(parent) else {
+            return std::future::ready(Ok(Vec::new()));
+        };
+        let mut children = Vec::new();
+        for rec in &log.events {
+            if let Event::ChildSpawned { child, .. } = &rec.event
+                && !children.contains(child)
+            {
+                children.push(child.clone());
+            }
+        }
+        std::future::ready(Ok(children))
+    }
+}
+
 impl Journal for MemJournal {
     fn append(
         &self,
