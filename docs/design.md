@@ -40,7 +40,7 @@ ecociel-agent-harness/
   src/state.rs          State enum, EDGES table, legal(from, event)
   src/fold.rs           RunState, fold_one, fold, next
   src/hooks.rs          trait Hooks with default no-op methods, Decision, Verdict, Recovery
-  src/redact/mod.rs     trait Redactor (ring), rules, stream hold-back
+  src/redact/mod.rs     rules, redact, redact_json
   src/redact/pseudonym.rs  tokens ⟦class:hmac⟧, finders
   src/redact/vault.rs   trait Vault, MemVault
   src/journal/mod.rs    trait Journal, optional LeaseJournal, LineageReader
@@ -199,7 +199,7 @@ pub trait Hooks: Send + Sync {
 }
 pub trait Redactor: Send + Sync {           // the ring, not a step
     fn redact(&self, text: &str) -> Result<String, RedactError>;
-    fn redact_json(&self, v: &mut serde_json::Value) -> Result<(), RedactError>; // decoded string values, #999 Q6
+    fn redact_json(&self, v: &mut serde_json::Value) -> Result<(), RedactError>; // strings, keys, number text, #999 Q6
 }
 ```
 
@@ -269,10 +269,10 @@ pub trait Vault: Send + Sync {
 
 `Vault` uses the same `impl Future + Send` shape as `Journal`. No `async_trait`, and no runtime in this crate.
 
-- **Rules.** Regex rules give `[redacted:<name>]` for credentials (always) and for PII classes: email, IBAN, Swiss AHV, Swiss phone, card.
+- **Rules.** Regex rules give `[redacted:<name>]` for credentials (always) and for PII classes: email, IBAN, Swiss AHV, Swiss phone, card. A card candidate also passes Luhn, an AHV candidate passes the EAN-13 check, and an IBAN candidate passes mod-97. `Class` order breaks an equal-length overlap. A rule error returns no text. A private key runs from `BEGIN` through the matching `END`, or through the end of the text when no `END` follows. AHV also accepts those 13 digits undotted or separated by spaces.
 - **Pseudonyms.** The `Pseudonymizer` writes stable tokens `⟦class:hmac⟧`, keyed per tenant, and stores the mapping in the `Vault`. `Dictionary` and `Fuzzy` finders catch names and misspellings.
 - **Reveal.** `RevealPaths` restores values in declared tool arguments before the tool runs. `RevealText` restores them for a trusted reader.
-- **JSON.** `redact_json` walks decoded string values, including values after a line break. That closes the CA H3 gap (#999 Q6) from the start. Recommendation: yes.
+- **JSON.** `redact_json` walks decoded strings, object keys, and the decimal text of numbers, including a string that contains a line break. A matching number becomes the redacted string. Two keys that redact to the same string are an error. That closes the CA H3 gap (#999 Q6).
 - **Streaming.** A hold-back window keeps a match that spans two deltas from leaking.
 - **Fail closed.** A vault or regex error ends the run as `Failed` with reason `redaction failed`. Nothing unredacted reaches the model, journal, tools or sinks.
 - **Placement.** The ring runs on every event before `append`, on model requests before the provider call, and on sink events.
