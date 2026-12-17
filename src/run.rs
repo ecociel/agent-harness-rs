@@ -7,11 +7,13 @@
 //!
 //! `start_background` is a runner builtin. When the pin lists it, the model
 //! sees its spec. The runner starts the child, then appends `ChildSpawned`
-//! with `ToolDone` in one parent write. The child inherits that pin, so
-//! nesting stays unbounded until the depth and fan-out caps. `steer` resolves
-//! a user wait first, then records `ChildSteered` and signals that wait.
-//! `cancel_child` records `ChildCancelRequested` only when `RunStopping` is
-//! legal on the child, including after the parent has ended.
+//! with `ToolDone` in one parent write. The child inherits that pin.
+//! `max_child_depth` and `max_children` reject a spawn as `ToolDone`
+//! `Failed` and start no child. `steer` resolves a user wait first, then
+//! records `ChildSteered` and signals that wait. `cancel_child` records
+//! `ChildCancelRequested` only when `RunStopping` is legal on the child,
+//! including after the parent has ended. A panic inside `run_child` ends
+//! the child `Failed` and still completes the parent.
 //!
 //! A `Conflict` folds the records that won the seq, then retries the same
 //! events and idem key when each one is still legal. An event that is no
@@ -77,18 +79,75 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
     }
 
     /// Advances a child by id. The host schedules; this reuses [`Self::run`].
+    ///
+    /// A panic inside the child run is caught here. The child ends `Failed`
+    /// and still appends `ChildCompleted` to its parent.
     pub async fn run_child(&mut self, child: &RunId) -> Result<Outcome, crate::HarnessError> {
         let state = self.load(child).await?;
         let pin = state
             .pin
             .clone()
             .ok_or_else(|| crate::HarnessError::Unavailable("child has no pin".into()))?;
-        self.run(&Input {
+        let input = Input {
             run: child.clone(),
             input: RunInput::default(),
             pin,
-        })
-        .await
+        };
+        let outcome = {
+            let mut driven = std::pin::pin!(self.drive(&input, u32::MAX));
+            std::future::poll_fn(|cx| {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    driven.as_mut().poll(cx)
+                })) {
+                    Ok(poll) => poll.map(Ok),
+                    Err(payload) => std::task::Poll::Ready(Err(payload)),
+                }
+            })
+            .await
+        };
+        match outcome {
+            Ok(result) => result,
+            // Payload text is dropped: sinks only observe journaled Recorded
+            // events, and neither RunStopping nor RunEnded has a free-text
+            // field without schema churn. RunEnded.output stays None.
+            Err(_) => self.fail_panicked(child).await,
+        }
+    }
+
+    async fn fail_panicked(&mut self, child: &RunId) -> Result<Outcome, crate::HarnessError> {
+        let mut state = self.load(child).await?;
+        let stopping = Event::RunStopping {
+            reason: StopReason::Failed,
+            hook: None,
+        };
+        if legal(state.state, &stopping) {
+            let epoch = state.epoch;
+            state = self
+                .write(
+                    state,
+                    epoch,
+                    IdemKey::new(format!("{child}:panic-stop")),
+                    stopping,
+                )
+                .await?;
+        }
+        let ended = Event::RunEnded {
+            reason: state.stop.unwrap_or(StopReason::Failed),
+            output: None,
+        };
+        if legal(state.state, &ended) {
+            let epoch = state.epoch;
+            state = self
+                .write(
+                    state,
+                    epoch,
+                    IdemKey::new(format!("{child}:panic-end")),
+                    ended,
+                )
+                .await?;
+        }
+        self.complete_parent(&state, false).await?;
+        Ok(Outcome::Done(state))
     }
 
     /// Resolves an open wait and continues the run to its next stop.
@@ -714,21 +773,13 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
             ));
         }
         let Some(task) = child_task(&call.arguments) else {
-            let mut outcome = ToolOutcome::Failed {
-                message: "start_background requires prompt".into(),
-            };
-            self.hooks.after_tool(&state, call, &mut outcome);
-            self.record(
-                state,
-                epoch,
-                Event::ToolDone {
-                    call: id.clone(),
-                    outcome,
-                },
-            )
-            .await?;
-            return Ok(());
+            return self
+                .reject_tool(state, epoch, call, id, "start_background requires prompt")
+                .await;
         };
+        if let Some(message) = self.child_cap(&state, &pin).await? {
+            return self.reject_tool(state, epoch, call, id, message).await;
+        }
         let key = tool_key(&state.id, id);
         let started = Event::ToolStarted {
             call: id.clone(),
@@ -757,6 +808,52 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
         self.write_batch(state, epoch, key, &[spawned, done])
             .await?;
         Ok(())
+    }
+
+    async fn reject_tool(
+        &mut self,
+        state: RunState,
+        epoch: Epoch,
+        call: &ToolCall,
+        id: &CallId,
+        message: &str,
+    ) -> Result<(), crate::HarnessError> {
+        let mut outcome = ToolOutcome::Failed {
+            message: message.into(),
+        };
+        self.hooks.after_tool(&state, call, &mut outcome);
+        self.record(
+            state,
+            epoch,
+            Event::ToolDone {
+                call: id.clone(),
+                outcome,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn child_cap(
+        &self,
+        state: &RunState,
+        pin: &Pin,
+    ) -> Result<Option<&'static str>, crate::HarnessError> {
+        if let Some(max) = pin.max_children {
+            let max = usize::try_from(max).unwrap_or(usize::MAX);
+            if state.children.len() >= max {
+                return Ok(Some("child fan-out cap exceeded"));
+            }
+        }
+        if let Some(max) = pin.max_child_depth {
+            let depth = ancestry(&self.journal, state).await?.saturating_add(1);
+            // A ParentRef walk past 64 is treated as over any depth cap so a
+            // cyclic or hostile chain cannot understate depth and slip through.
+            if depth > max || depth > 64 {
+                return Ok(Some("child depth cap exceeded"));
+            }
+        }
+        Ok(None)
     }
 
     fn knows_tool(&self, state: &RunState, name: &str) -> bool {
@@ -788,6 +885,23 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
             temperature: state.pin.as_ref().and_then(|pin| pin.temperature),
         }
     }
+}
+
+/// How many `ParentRef` links sit between `state` and a root.
+///
+/// Stops after 65 so a cyclic chain cannot loop forever. Callers that enforce
+/// a depth cap treat a value over 64 as exceeded.
+async fn ancestry<J: Journal>(journal: &J, state: &RunState) -> Result<u32, crate::HarnessError> {
+    let mut depth = 0u32;
+    let mut parent = state.parent.clone();
+    while let Some(link) = parent {
+        depth = depth.saturating_add(1);
+        if depth > 64 {
+            break;
+        }
+        parent = fold(&link.run, &journal.read(&link.run, Seq::new(0)).await?)?.parent;
+    }
+    Ok(depth)
 }
 
 fn background_enabled(state: &RunState) -> bool {
@@ -1116,6 +1230,8 @@ mod tests {
             max_repairs: 1,
             max_tokens: None,
             temperature: None,
+            max_child_depth: None,
+            max_children: None,
             tools: std::collections::BTreeMap::new(),
         }
     }
@@ -2344,6 +2460,32 @@ mod tests {
         }
     }
 
+    struct Boom;
+
+    impl Tool for Boom {
+        fn spec(&self) -> &ToolSpec {
+            &BOOM
+        }
+
+        fn call<'a>(
+            &'a self,
+            _: &'a CallId,
+            _: &'a IdemKey,
+            _: &'a serde_json::Value,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>
+        {
+            Box::pin(async { panic!("tool blew up") })
+        }
+    }
+
+    static BOOM: std::sync::LazyLock<ToolSpec> = std::sync::LazyLock::new(|| ToolSpec {
+        name: "boom".into(),
+        description: "panic".into(),
+        parameters: None,
+        risk: Risk::Read,
+        effect: Effect::Once,
+    });
+
     fn count_kind(log: &[Recorded], kind: EventKind) -> usize {
         log.iter().filter(|rec| rec.event.kind() == kind).count()
     }
@@ -2575,6 +2717,127 @@ mod tests {
                 completions(&parent_log),
             ),
             (State::Done, 0, 1)
+        );
+    }
+
+    #[test]
+    fn a_panicking_child_fails_and_completes_the_parent() {
+        let mut tools = ToolRegistry::new();
+        tools.add(Box::new(Boom)).unwrap();
+        let mut worker = Agent {
+            journal: MemJournal::new(),
+            model: ScriptedProvider::new(vec![
+                Ok(spawn_call("c1", "look")),
+                Ok(text("parent")),
+                Ok(call("c9", "boom")),
+            ]),
+            tools,
+            hooks: HookList::new(),
+            clock: Manual(Mutex::new(Timestamp::new(0))),
+            waker: NoopWaker,
+            sinks: Vec::new(),
+        };
+        let input = input_background("parent");
+        let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+            panic!("parent did not finish");
+        };
+        let child = RunId::new("child:parent:c1");
+        let Outcome::Done(ended) = ready(worker.run_child(&child)).unwrap() else {
+            panic!("panic escaped the child run");
+        };
+        let parent_log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let reason = parent_log.iter().find_map(|rec| match &rec.event {
+            Event::ChildCompleted { completion } => Some(completion.reason),
+            _ => None,
+        });
+        let parent_state = fold(&input.run, &parent_log).unwrap();
+        assert_eq!(
+            (
+                ended.state,
+                ended.stop,
+                reason,
+                parent_state.state,
+                completions(&parent_log),
+            ),
+            (
+                State::Failed,
+                Some(StopReason::Failed),
+                Some(StopReason::Failed),
+                State::Done,
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn fan_out_cap_fails_the_extra_spawn() {
+        let mut input = input_background("parent");
+        input.pin.max_children = Some(1);
+        let mut worker = background_agent(
+            MemJournal::new(),
+            vec![
+                Ok(spawn_call("c1", "one")),
+                Ok(spawn_call("c2", "two")),
+                Ok(text("done")),
+            ],
+        );
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("parent did not finish");
+        };
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let failed = log.iter().any(|rec| {
+            matches!(
+                &rec.event,
+                Event::ToolDone { outcome: ToolOutcome::Failed { message }, .. }
+                    if message == "child fan-out cap exceeded"
+            )
+        });
+        assert_eq!(
+            (
+                state.state,
+                state.children.len(),
+                count_kind(&log, EventKind::ChildSpawned),
+                failed
+            ),
+            (State::Done, 1, 1, true)
+        );
+    }
+
+    #[test]
+    fn depth_cap_fails_a_grandchild() {
+        let mut input = input_background("parent");
+        input.pin.max_child_depth = Some(1);
+        let mut worker = background_agent(
+            MemJournal::new(),
+            vec![
+                Ok(spawn_call("c1", "one")),
+                Ok(text("parent")),
+                Ok(spawn_call("c2", "nest")),
+                Ok(text("child")),
+            ],
+        );
+        let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+            panic!("parent did not finish");
+        };
+        let child = RunId::new("child:parent:c1");
+        let Outcome::Done(ended) = ready(worker.run_child(&child)).unwrap() else {
+            panic!("child did not finish");
+        };
+        let child_log = ready(worker.journal.read(&child, Seq::new(0))).unwrap();
+        let failed = child_log.iter().any(|rec| {
+            matches!(
+                &rec.event,
+                Event::ToolDone { outcome: ToolOutcome::Failed { message }, .. }
+                    if message == "child depth cap exceeded"
+            )
+        });
+        let grandchild = RunId::new("child:child:parent:c1:c2");
+        let empty = ready(worker.journal.read(&grandchild, Seq::new(0)))
+            .unwrap()
+            .is_empty();
+        assert_eq!(
+            (ended.state, ended.children.len(), failed, empty),
+            (State::Done, 0, true, true)
         );
     }
 }

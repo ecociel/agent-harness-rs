@@ -140,6 +140,8 @@ mod tests {
             max_repairs: 0,
             max_tokens: None,
             temperature: None,
+            max_child_depth: None,
+            max_children: None,
             tools: std::collections::BTreeMap::new(),
         }
     }

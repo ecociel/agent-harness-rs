@@ -21,6 +21,8 @@ fn sample() -> Vec<Event> {
         max_repairs: 0,
         max_tokens: None,
         temperature: None,
+        max_child_depth: None,
+        max_children: None,
         tools: BTreeMap::new(),
     };
     let request = Request {
