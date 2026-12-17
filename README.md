@@ -6,6 +6,10 @@ The journal is the record of the run. `fold` rebuilds `RunState` from that recor
 
 `MemJournal` keeps the record in memory. Implement `Journal` when the record must outlive the process. This crate does not include a database.
 
+## Examples
+
+Runnable programs are indexed in [examples/README.md](examples/README.md). `cargo run --example demo` runs the full path with no API key.
+
 ## Run one turn
 
 `Agent::run` reads the journal, folds it, asks `next`, does that step, and appends the result. The same path resumes a run. The full program is [`examples/one_turn.rs`](https://github.com/ecociel/agent-harness-rs/blob/main/examples/one_turn.rs). It supplies a one-reply model, a clock, the pin, and a poll helper. `MemJournal` and that model are ready immediately, so one poll finishes the run. A host runtime can await `Agent::run` instead.
