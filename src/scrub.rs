@@ -210,6 +210,16 @@ async fn one_message<G: Engine>(guard: &G, message: &mut Message) -> Result<(), 
     slot(guard, &mut message.content).await?;
     slot_opt(guard, &mut message.source).await?;
     for part in &mut message.parts {
+        // Bytes never enter the journal. A binary part without a host
+        // reference cannot be scrubbed, so scrub fails closed.
+        part.bytes.clear();
+        if part
+            .reference
+            .as_ref()
+            .is_none_or(|reference| reference.is_empty())
+        {
+            return Err(HarnessError::Redaction);
+        }
         slot_opt(guard, &mut part.text).await?;
         slot_opt(guard, &mut part.name).await?;
         slot_opt(guard, &mut part.reference).await?;
@@ -229,4 +239,75 @@ async fn outcome_text<G: Engine>(guard: &G, outcome: &mut ToolOutcome) -> Result
         ToolOutcome::Cancelled | ToolOutcome::Unknown => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+    use crate::{Part, PartKind, Role};
+
+    fn ready<T>(fut: impl Future<Output = T>) -> T {
+        let fut = std::pin::pin!(fut);
+        let Poll::Ready(v) = fut.poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("want a ready future");
+        };
+        v
+    }
+
+    fn part(reference: Option<&str>, bytes: &[u8]) -> Part {
+        Part {
+            kind: PartKind::Image,
+            media_type: "image/png".into(),
+            name: None,
+            reference: reference.map(str::to_owned),
+            text: Some("see ada@b.ch".into()),
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn text_inside_a_multimodal_message_is_scrubbed() {
+        let mut message = Message {
+            role: Role::User,
+            content: "mail ada@b.ch".into(),
+            parts: vec![part(Some("blob:1"), b"raw")],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+            source: None,
+            opaque: None,
+        };
+        ready(one_message(&Rules::new(), &mut message)).unwrap();
+        assert!(message.parts[0].bytes.is_empty());
+        assert!(!message.content.contains("ada@"));
+        assert!(
+            !message.parts[0]
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .contains("ada@")
+        );
+        assert_eq!(message.parts[0].reference.as_deref(), Some("blob:1"));
+    }
+
+    #[test]
+    fn a_part_without_a_reference_fails_scrub() {
+        let mut message = Message {
+            role: Role::User,
+            content: "look".into(),
+            parts: vec![part(None, b"raw")],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+            source: None,
+            opaque: None,
+        };
+        assert!(matches!(
+            ready(one_message(&Rules::new(), &mut message)),
+            Err(HarnessError::Redaction)
+        ));
+        assert!(message.parts[0].bytes.is_empty());
+    }
 }

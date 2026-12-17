@@ -52,9 +52,10 @@ pub enum PartKind {
 
 /// Non-text input attached to a user message.
 ///
-/// `reference` names the content and is what the history and the journal keep.
-/// `bytes` is the content itself and never reaches JSON, so a resolver fills it
-/// on the request a provider receives.
+/// The journal keeps a `reference` (host id or URL), never inline bytes.
+/// `bytes` is live-only: `#[serde(skip)]`, cleared on scrub, and filled by a
+/// host resolver just before a provider call. Scrub fails closed when a part
+/// has no reference, because binary payloads cannot be redacted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Part {
     pub kind: PartKind,
@@ -249,6 +250,41 @@ mod tests {
             id: CallId::new("call-1"),
             name: "search".into(),
             arguments: json!({"q": "rust"}),
+        }
+    }
+
+    #[test]
+    fn an_old_message_without_parts_folds() {
+        let wire = json!({"role": "user", "content": "hi"});
+        let msg: Message = serde_json::from_value(wire.clone()).unwrap();
+        assert!(msg.parts.is_empty());
+        assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
+    }
+
+    #[test]
+    fn part_kinds_round_trip() {
+        for (kind, name) in [
+            (PartKind::Image, "image"),
+            (PartKind::Audio, "audio"),
+            (PartKind::Document, "document"),
+        ] {
+            let part = Part {
+                kind,
+                media_type: "application/octet-stream".into(),
+                name: None,
+                reference: Some("blob:1".into()),
+                text: Some("caption ada@b.ch".into()),
+                bytes: Vec::new(),
+            };
+            round_trip(
+                &part,
+                json!({
+                    "kind": name,
+                    "media_type": "application/octet-stream",
+                    "ref": "blob:1",
+                    "text": "caption ada@b.ch",
+                }),
+            );
         }
     }
 
