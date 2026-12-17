@@ -36,7 +36,9 @@ impl ScriptedProvider {
 impl ModelProvider for ScriptedProvider {
     fn complete(&self, req: Request) -> impl Future<Output = Result<Response, ModelError>> + Send {
         self.requests.lock().unwrap().push(req);
-        let next = self.replies.lock().unwrap().remove(0);
+        let mut replies = self.replies.lock().unwrap();
+        assert!(!replies.is_empty(), "scripted provider has no replies left");
+        let next = replies.remove(0);
         std::future::ready(next)
     }
 }
