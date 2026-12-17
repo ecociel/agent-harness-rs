@@ -112,6 +112,17 @@ impl Finders {
         })
     }
 
+    /// Longest original span a term can cover, in bytes. Each folded rune may
+    /// be 16 raw bytes, and the match may add `k` edits plus the boundary rune.
+    pub(crate) fn hold_bytes(&self) -> usize {
+        self.inner
+            .terms
+            .iter()
+            .map(|term| (term.runes.len() + term.k + 1).saturating_mul(MAX_SPACE))
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn redact(&self, text: &str) -> Result<Redacted, RedactError> {
         super::apply_text(text, Some(self))
     }
