@@ -33,9 +33,9 @@ use crate::tool::{Effect, Risk, ToolSpec};
 use crate::wake::{NoopWaker, Waker};
 use crate::{
     CallId, ChildTask, Completion, Decision, Epoch, Event, EventKind, EventSink, HookList, IdemKey,
-    Journal, Message, ModelProvider, Pin, Recorded, Recovery, Request, Role, RunId, RunInput,
-    RunState, Seq, Signal, Started, Step, StopReason, Timestamp, ToolCall, ToolOutcome,
-    ToolRegistry, Verdict, Wait, WaitId, fold, fold_one, legal, next, observe, start_child,
+    Journal, Message, ModelProvider, Pin, Recorded, Request, Role, RunId, RunInput, RunState, Seq,
+    Signal, Started, Step, StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Verdict,
+    Wait, WaitId, fold, fold_one, legal, next, observe, start_child,
 };
 
 /// Builtin that starts a durable child. Enabled when `Pin.tools` has this key.
@@ -728,10 +728,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             Err(err) => self
                 .hooks
                 .recover(&state, &err)
-                .unwrap_or(Event::ModelFailed {
+                .unwrap_or_else(|| Event::ModelFailed {
                     turn,
                     class: err.class,
-                    recovery: Recovery::GiveUp,
+                    recovery: crate::recover::default_recover(&state, &err),
                     hook: None,
                 }),
         };
@@ -1118,7 +1118,7 @@ fn turn_attempt(state: &RunState) -> (u32, u32) {
     if let Some(pending) = &state.pending_model {
         (pending.turn, pending.attempt.saturating_add(1))
     } else if state.retry.is_some() {
-        (state.turn, 1)
+        (state.turn, state.model_attempts)
     } else {
         (state.turn.saturating_add(1), 0)
     }
@@ -1158,8 +1158,8 @@ mod tests {
     use crate::tool::ToolSpec;
     use crate::{
         Effect, ErrorClass, FinishReason, HarnessError, Hooks, Journal, MemJournal, MemVault,
-        ModelError, Pseudonymizer, Response, Risk, State, TenantKey, Token, Tool, ToolError, Usage,
-        Vault, VaultError,
+        ModelError, Pseudonymizer, Recovery, Response, Risk, State, TenantKey, Token, Tool,
+        ToolError, Usage, Vault, VaultError,
     };
 
     struct Manual(Mutex<Timestamp>);
@@ -1346,6 +1346,8 @@ mod tests {
             max_child_depth: None,
             max_children: None,
             max_repeat_calls: None,
+            max_model_attempts: None,
+            fallback_models: Vec::new(),
             tools: std::collections::BTreeMap::new(),
         }
     }
@@ -1416,6 +1418,188 @@ mod tests {
         let mut tools = ToolRegistry::new();
         tools.add(Box::new(Once(hits.clone()))).unwrap();
         tools
+    }
+
+    fn fail(class: ErrorClass, retry_after: Option<Duration>) -> ModelError {
+        ModelError {
+            class,
+            retry_after,
+            usage: Usage::default(),
+            message: "down".into(),
+        }
+    }
+
+    #[test]
+    fn default_recover_retries_then_succeeds() {
+        let mut input = input("retry-ok");
+        input.pin.max_model_attempts = Some(3);
+        let mut worker = agent(
+            vec![
+                Err(fail(ErrorClass::Transient, None)),
+                Err(fail(ErrorClass::Transient, None)),
+                Ok(text("finally")),
+            ],
+            ToolRegistry::new(),
+            HookList::new(),
+        );
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("retry run did not finish");
+        };
+        assert_eq!(
+            (
+                state.stop,
+                answer(&state).as_deref(),
+                worker.model.remaining()
+            ),
+            (Some(StopReason::Completed), Some("finally"), 0)
+        );
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let retries = log
+            .iter()
+            .filter(|rec| {
+                matches!(
+                    rec.event,
+                    Event::ModelFailed {
+                        recovery: Recovery::Retry { .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(retries, 2);
+        assert_eq!(fold(&input.run, &log).unwrap().state, State::Done);
+    }
+
+    #[test]
+    fn a_rate_limit_honours_retry_after() {
+        let mut input = input("retry-rl");
+        input.pin.max_model_attempts = Some(2);
+        let after = Duration::from_secs(2);
+        let mut worker = agent(
+            vec![
+                Err(fail(ErrorClass::RateLimit, Some(after))),
+                Ok(text("later")),
+            ],
+            ToolRegistry::new(),
+            HookList::new(),
+        );
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("rate limit run did not finish");
+        };
+        assert_eq!(
+            (worker.clock.now(), answer(&state).as_deref()),
+            (Timestamp::new(2_000), Some("later"))
+        );
+    }
+
+    #[test]
+    fn exhausted_attempts_end_failed() {
+        let mut input = input("retry-out");
+        input.pin.max_model_attempts = Some(2);
+        let mut worker = agent(
+            vec![
+                Err(fail(ErrorClass::Transient, None)),
+                Err(fail(ErrorClass::Transient, None)),
+                Ok(text("never")),
+            ],
+            ToolRegistry::new(),
+            HookList::new(),
+        );
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("exhausted run did not finish");
+        };
+        assert_eq!(
+            (state.state, state.stop, worker.model.remaining()),
+            (State::Failed, Some(StopReason::Failed), 1)
+        );
+    }
+
+    #[test]
+    fn context_length_does_not_retry() {
+        let input = input("retry-ctx");
+        let mut worker = agent(
+            vec![
+                Err(fail(ErrorClass::ContextLength, None)),
+                Ok(text("never")),
+            ],
+            ToolRegistry::new(),
+            HookList::new(),
+        );
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("context run did not finish");
+        };
+        assert_eq!(
+            (state.stop, worker.model.remaining()),
+            (Some(StopReason::Failed), 1)
+        );
+    }
+
+    #[test]
+    fn fallback_switches_then_clears_on_the_next_turn() {
+        let mut input = input("retry-fb");
+        input.pin.model = "main".into();
+        input.pin.max_model_attempts = Some(1);
+        input.pin.fallback_models = vec!["backup".into()];
+        input.pin.max_turns = 4;
+        let mut worker = agent(
+            vec![
+                Err(fail(ErrorClass::Transient, None)),
+                Ok(call("c1", "grep")),
+                Ok(text("after")),
+            ],
+            grep(&Arc::new(AtomicUsize::new(0))),
+            HookList::new(),
+        );
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("fallback run did not finish");
+        };
+        let reqs = worker.model.requests();
+        assert_eq!(
+            (
+                reqs[0].model.as_str(),
+                reqs[1].model.as_str(),
+                reqs[2].model.as_str(),
+                state.model_override.as_deref(),
+                answer(&state).as_deref()
+            ),
+            ("main", "backup", "main", None, Some("after"))
+        );
+    }
+
+    #[test]
+    fn a_recover_hook_beats_the_default() {
+        let mut input = input("retry-hook");
+        input.pin.max_model_attempts = Some(5);
+        let mut hooks = HookList::new();
+        hooks.push("stop", GiveUpHook);
+        let mut worker = agent(
+            vec![Err(fail(ErrorClass::Transient, None)), Ok(text("never"))],
+            ToolRegistry::new(),
+            hooks,
+        );
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("hook run did not finish");
+        };
+        assert_eq!(
+            (state.stop, worker.model.remaining()),
+            (Some(StopReason::Failed), 1)
+        );
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        assert!(log.iter().any(|rec| matches!(
+            &rec.event,
+            Event::ModelFailed {
+                hook: Some(h),
+                recovery: Recovery::GiveUp,
+                ..
+            } if h == "stop"
+        )));
+    }
+
+    struct GiveUpHook;
+    impl Hooks for GiveUpHook {
+        fn recover(&self, _: &RunState, _: &ModelError) -> Option<Recovery> {
+            Some(Recovery::GiveUp)
+        }
     }
 
     #[test]

@@ -81,6 +81,14 @@ pub struct Pin {
     /// before `next` stops with `LoopDetected`. `None` leaves detection off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_repeat_calls: Option<u32>,
+    /// Model calls allowed on the pinned model before the default recover
+    /// gives up or falls back. `None` means [`crate::recover::DEFAULT_ATTEMPTS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_model_attempts: Option<u32>,
+    /// Models tried in order after the pinned model's attempts are spent.
+    /// Each entry gets one call; the override clears when the turn ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_models: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,6 +391,8 @@ mod tests {
                     budget_tokens: None,
                     max_child_depth: None, max_children: None,
                     max_repeat_calls: None,
+                    max_model_attempts: None,
+                    fallback_models: Vec::new(),
                     tools: BTreeMap::from([("grep".into(), "fp1".into())]) },
                 parent: Some(ParentRef { run: RunId::new("p") }) },
              json!({"kind": "run_started", "input": {"messages": [hi_json]},
