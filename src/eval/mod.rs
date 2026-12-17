@@ -2,13 +2,22 @@
 //!
 //! Checks name what must hold, not how a runner gets there, so a host's own
 //! mechanism passes when the intent holds. [`grade`] is pure, and a failed
-//! check is data.
+//! check is data. A [`Target`] plays a [`Scenario`], and [`evaluate`] turns
+//! a play error into data too.
 
 mod grade;
+mod local;
+mod scenario;
+#[cfg(test)]
+mod selftest;
+
+use std::future::Future;
 
 use serde::{Deserialize, Serialize};
 
 pub use grade::{Check, grade};
+pub use local::Local;
+pub use scenario::{Mechanism, Reply, Scenario, ToolFake};
 
 use crate::{Recorded, RunId, RunState};
 
@@ -26,4 +35,47 @@ pub struct CheckResult {
     pub check: String,
     pub pass: bool,
     pub reason: String,
+}
+
+/// `error` is set when play failed, and then `results` is empty.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    pub id: String,
+    pub results: Vec<CheckResult>,
+    pub error: Option<String>,
+}
+
+impl Report {
+    pub fn passed(&self) -> bool {
+        self.error.is_none() && self.results.iter().all(|result| result.pass)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PlayError {
+    #[error("invalid scenario: {0}")]
+    Scenario(String),
+    #[error(transparent)]
+    Harness(#[from] crate::HarnessError),
+}
+
+/// Runs a scenario. A host implements this over its own runner and journal.
+pub trait Target {
+    fn play(
+        &self,
+        scenario: &Scenario,
+    ) -> impl Future<Output = Result<Observation, PlayError>> + Send;
+}
+
+/// Plays and grades one scenario. A play error becomes `error`.
+pub async fn evaluate(target: &impl Target, scenario: &Scenario) -> Report {
+    let (results, error) = match target.play(scenario).await {
+        Ok(observation) => (grade(&observation, &scenario.checks), None),
+        Err(err) => (Vec::new(), Some(err.to_string())),
+    };
+    Report {
+        id: scenario.id.clone(),
+        results,
+        error,
+    }
 }
