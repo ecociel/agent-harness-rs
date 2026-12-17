@@ -4,6 +4,7 @@
 //! number. `redact` returns the rewritten text and the rule names that hit.
 //! A compile error is [`RedactError`] and carries no source text.
 
+mod pseudonym;
 mod vault;
 
 use std::sync::OnceLock;
@@ -11,6 +12,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::Value;
 
+pub use pseudonym::{PseudonymError, Pseudonymizer, TenantKey};
 pub use vault::{MemVault, Token, Vault, VaultError};
 
 /// `redact` could not compile a rule. The source text is not in this error.
@@ -33,7 +35,7 @@ pub struct Redacted {
 
 /// Declaration order is the tie-break. An earlier class wins an equal-length overlap.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Class {
+pub(crate) enum Class {
     ApiKey,
     AwsKey,
     GithubToken,
@@ -50,7 +52,7 @@ enum Class {
 }
 
 impl Class {
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Class::ApiKey => "api_key",
             Class::AwsKey => "aws_key",
@@ -67,6 +69,20 @@ impl Class {
             Class::Card => "card",
         }
     }
+
+    pub(crate) const fn is_pii(self) -> bool {
+        match self {
+            Class::Email | Class::Iban | Class::Ahv | Class::Phone | Class::Card => true,
+            Class::ApiKey
+            | Class::AwsKey
+            | Class::GithubToken
+            | Class::SlackToken
+            | Class::Jwt
+            | Class::Bearer
+            | Class::PrivateKey
+            | Class::Password => false,
+        }
+    }
 }
 
 struct Rule {
@@ -75,15 +91,20 @@ struct Rule {
     check: fn(&str) -> bool,
 }
 
-struct Hit {
-    start: usize,
-    end: usize,
-    class: Class,
+pub(crate) struct Hit {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) class: Class,
 }
 
 /// Rewrites credentials and PII in `text`.
 pub fn redact(text: &str) -> Result<Redacted, RedactError> {
-    Ok(apply(rules()?, text))
+    let hits = select(text)?;
+    let pieces: Vec<String> = hits
+        .iter()
+        .map(|hit| format!("[redacted:{}]", hit.class.name()))
+        .collect();
+    Ok(splice(text, &hits, &pieces))
 }
 
 /// Rewrites strings, object keys, and the decimal text of numbers in `value`.
@@ -162,9 +183,9 @@ fn compile() -> Result<Vec<Rule>, String> {
     Ok(out)
 }
 
-fn apply(rules: &[Rule], text: &str) -> Redacted {
+pub(crate) fn select(text: &str) -> Result<Vec<Hit>, RedactError> {
     let mut found = Vec::new();
-    for rule in rules {
+    for rule in rules()? {
         for hit in rule.pattern.find_iter(text) {
             if hit.start() == hit.end() || !(rule.check)(hit.as_str()) {
                 continue;
@@ -182,25 +203,27 @@ fn apply(rules: &[Rule], text: &str) -> Redacted {
             .then(a.class.cmp(&b.class))
             .then(a.start.cmp(&b.start))
     });
-    let mut chosen: Vec<Hit> = Vec::new();
+    let mut chosen = Vec::new();
     for hit in found {
         if chosen
             .iter()
-            .any(|kept| hit.start < kept.end && kept.start < hit.end)
+            .any(|kept: &Hit| hit.start < kept.end && kept.start < hit.end)
         {
             continue;
         }
         chosen.push(hit);
     }
     chosen.sort_by_key(|hit| hit.start);
+    Ok(chosen)
+}
+
+pub(crate) fn splice(text: &str, hits: &[Hit], pieces: &[String]) -> Redacted {
     let mut text_out = String::with_capacity(text.len());
     let mut rules_hit = Vec::new();
     let mut cursor = 0;
-    for hit in chosen {
+    for (hit, piece) in hits.iter().zip(pieces) {
         text_out.push_str(&text[cursor..hit.start]);
-        text_out.push_str("[redacted:");
-        text_out.push_str(hit.class.name());
-        text_out.push(']');
+        text_out.push_str(piece);
         rules_hit.push(hit.class.name());
         cursor = hit.end;
     }
