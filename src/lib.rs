@@ -15,6 +15,7 @@ mod journaltest;
 mod lineage;
 mod model;
 mod next;
+mod recover;
 mod redact;
 mod reveal;
 mod run;
@@ -45,6 +46,7 @@ pub use model::{
     Response, Role, ToolCall, ToolSpec, Usage,
 };
 pub use next::{Step, next};
+pub use recover::{DEFAULT_ATTEMPTS, default_recover};
 pub use redact::{
     Finders, MemVault, Piece, PseudonymError, Pseudonymizer, RedactError, Redacted, Ring,
     TenantKey, Term, Token, Vault, VaultError, redact, redact_json,

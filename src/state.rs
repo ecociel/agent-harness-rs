@@ -315,6 +315,8 @@ mod tests {
                 max_child_depth: None,
                 max_children: None,
                 max_repeat_calls: None,
+                max_model_attempts: None,
+                fallback_models: Vec::new(),
                 tools: Default::default(),
             },
             parent: None,

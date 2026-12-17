@@ -70,6 +70,8 @@ pub struct RunState {
     pub usage: Usage,
     pub repairs: u32,
     pub repeat: Option<RepeatStreak>,
+    /// Model starts in the current turn. Used by the default recover policy.
+    pub model_attempts: u32,
 }
 
 impl RunState {
@@ -95,6 +97,7 @@ impl RunState {
             usage: Usage::default(),
             repairs: 0,
             repeat: None,
+            model_attempts: 0,
         }
     }
 }
@@ -159,6 +162,9 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             if attempt == 0 {
                 s.turn = s.turn.saturating_add(1);
                 s.model_override = None;
+                s.model_attempts = 1;
+            } else {
+                s.model_attempts = s.model_attempts.saturating_add(1);
             }
             s.pending_model = Some(PendingModel { turn, attempt });
             s.retry = None;
@@ -479,7 +485,7 @@ pub(crate) mod tests {
         let failed = |recovery| Event::ModelFailed { turn: 1, class: ErrorClass::Transient, recovery, hook: None };
         let pin = Pin { schema: 1, instructions: String::new(), model: "m".into(), max_turns: 8,
             max_repairs: 1, max_tokens: None, budget_tokens: None, temperature: None, max_child_depth: None,
-            max_children: None, max_repeat_calls: None, tools: BTreeMap::new() };
+            max_children: None, max_repeat_calls: None, max_model_attempts: None, fallback_models: Vec::new(), tools: BTreeMap::new() };
         let kb = HistoryEdit { from: 0, to: 0, insert: vec![msg(Role::System, "kb")], source: None };
         let (w, c) = (|id: &str| WaitId::new(id), |id: &str| CallId::new(id));
         let script = vec![
@@ -576,6 +582,8 @@ pub(crate) mod tests {
         assert_eq!(pin.budget_tokens, None);
         assert_eq!(pin.max_tokens, None);
         assert_eq!(pin.max_repeat_calls, None);
+        assert_eq!(pin.max_model_attempts, None);
+        assert!(pin.fallback_models.is_empty());
     }
 
     #[test]
@@ -695,6 +703,8 @@ pub(crate) mod tests {
             max_child_depth: None,
             max_children: None,
             max_repeat_calls: None,
+            max_model_attempts: None,
+            fallback_models: Vec::new(),
             tools: BTreeMap::new(),
         };
         let events = [
@@ -777,6 +787,8 @@ pub(crate) mod tests {
             max_child_depth: None,
             max_children: None,
             max_repeat_calls: None,
+            max_model_attempts: None,
+            fallback_models: Vec::new(),
             tools: BTreeMap::new(),
         };
         let completion = Completion {
