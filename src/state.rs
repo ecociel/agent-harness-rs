@@ -126,6 +126,7 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
 
     (S::Compose, E::HistoryEdited, &[S::Compose]),
     (S::Compose, E::ModelStarted, &[S::Model]),
+    (S::Compose, E::ChildSpawned, &[S::Compose]),
     (S::Compose, E::RunClaimed, &[S::Compose]),
     (S::Compose, E::RunStopping, &[S::Closing]),
 
@@ -142,6 +143,7 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Tools, E::ToolStarted, &[S::Tools]),
     (S::Tools, E::ToolDone, &[S::Tools, S::Compose, S::Suspended, S::Closing]),
     (S::Tools, E::ToolLost, &[S::Tools, S::Gate, S::Compose, S::Suspended]),
+    (S::Tools, E::ChildSpawned, &[S::Tools]),
     (S::Tools, E::RunClaimed, &[S::Tools, S::Gate, S::Compose]),
     (S::Tools, E::RunStopping, &[S::Closing]),
 
@@ -200,9 +202,9 @@ mod tests {
             | E::WaitResolved
             | E::OutputChecked
             | E::RunStopping
-            | E::RunEnded => true,
-            E::ChildSpawned
-            | E::ChildSteered
+            | E::RunEnded
+            | E::ChildSpawned => true,
+            E::ChildSteered
             | E::ChildCancelRequested
             | E::ChildCompleted
             | E::CompletionDelivered => false,
@@ -218,12 +220,15 @@ mod tests {
             reason: StopReason::Completed,
             output: None,
         };
+        let spawned = Event::ChildSpawned {
+            child: kid.clone(),
+            key: ChildKey::new("ck"),
+            task: ChildTask { prompt: "p".into() },
+        };
+        assert!(legal(S::Compose, &spawned));
+        assert!(legal(S::Tools, &spawned));
+        assert!(!legal(S::Start, &spawned));
         let children = [
-            Event::ChildSpawned {
-                child: kid.clone(),
-                key: ChildKey::new("ck"),
-                task: ChildTask { prompt: "p".into() },
-            },
             Event::ChildSteered {
                 child: kid.clone(),
                 message: "m".into(),
