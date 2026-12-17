@@ -559,22 +559,20 @@ mod tests {
         }
     }
 
-    /// Awaits once, then allows. Lets an approval signal re-gate and finish.
-    struct OnceAwait {
+    /// Awaits the named approval call. Other calls are allowed. A granted
+    /// approval becomes `Decision::Allow` in fold, so this hook stays pure.
+    struct AwaitApproval {
         wait: Wait,
-        used: Arc<Mutex<bool>>,
     }
 
-    impl Hooks for OnceAwait {
-        fn before_tool(&self, _: &RunState, _: &ToolCall) -> Option<Decision> {
-            let mut used = self.used.lock().unwrap();
-            if *used {
-                return Some(Decision::Allow);
+    impl Hooks for AwaitApproval {
+        fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
+            match &self.wait {
+                Wait::Approval { call: id, .. } if id == &call.id => Some(Decision::Await {
+                    wait: self.wait.clone(),
+                }),
+                _ => Some(Decision::Allow),
             }
-            *used = true;
-            Some(Decision::Await {
-                wait: self.wait.clone(),
-            })
         }
     }
 
@@ -928,12 +926,8 @@ mod tests {
     }
 
     fn await_hooks(wait: Wait) -> HookList {
-        await_hooks_used(wait, Arc::new(Mutex::new(false)))
-    }
-
-    fn await_hooks_used(wait: Wait, used: Arc<Mutex<bool>>) -> HookList {
         let mut hooks = HookList::new();
-        hooks.push("await", OnceAwait { wait, used });
+        hooks.push("await", AwaitApproval { wait });
         hooks
     }
 
@@ -990,20 +984,6 @@ mod tests {
             .count()
     }
 
-    fn approval_used(log: &[Recorded]) -> bool {
-        log.iter().any(|rec| {
-            matches!(
-                &rec.event,
-                Event::ToolGated {
-                    decision: Decision::Await {
-                        wait: Wait::Approval { id, .. }
-                    },
-                    ..
-                } if id.as_str() == "approve"
-            )
-        })
-    }
-
     #[test]
     fn an_approval_signal_resumes_to_done() {
         let input = input("run-6");
@@ -1022,6 +1002,17 @@ mod tests {
         ));
         let state =
             ready(worker.signal(&input.run, &WaitId::new("approve"), Signal::default())).unwrap();
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let gates = log
+            .iter()
+            .filter(|rec| {
+                matches!(
+                    &rec.event,
+                    Event::ToolGated { call, .. } if call.as_str() == "c1"
+                )
+            })
+            .count();
+        assert_eq!(gates, 1);
         assert_eq!(
             (state.state, state.stop, answer(&state).as_deref()),
             (State::Done, Some(StopReason::Completed), Some("done"))
@@ -1271,13 +1262,12 @@ mod tests {
 
         for k in 0..n {
             let hits = Arc::new(AtomicUsize::new(0));
-            let used = Arc::new(Mutex::new(false));
             let journal = CrashJournal::after(k);
             let mut worker = Agent {
                 journal,
                 model: ScriptedProvider::new(replies.clone()),
                 tools: sweep_tools(&hits),
-                hooks: await_hooks_used(wait.clone(), used.clone()),
+                hooks: await_hooks(wait.clone()),
                 clock: Manual(Mutex::new(Timestamp::new(0))),
                 sinks: Vec::new(),
             };
@@ -1289,11 +1279,10 @@ mod tests {
                     let log = ready(worker.journal.read(&case.run, Seq::new(0))).unwrap();
                     let crashed = fold(&case.run, &log).unwrap();
                     let epoch = crashed.epoch;
-                    *used.lock().unwrap() = approval_used(&log);
                     worker.journal.clear();
                     worker.model = ScriptedProvider::new(replies[model_skip(&log)..].to_vec());
                     worker.tools = sweep_tools(&hits);
-                    worker.hooks = await_hooks_used(wait.clone(), used);
+                    worker.hooks = await_hooks(wait.clone());
                     let state = run_until_stop(&mut worker, &case).expect("resume");
                     assert!(
                         state.epoch > epoch,

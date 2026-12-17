@@ -23,7 +23,7 @@ events. `start` accepts only `run_started`.
 | `tools` | `tool_done` | `tools`, `compose`, `suspended`, `closing` |
 | `tools` | `tool_lost` | `tools`, `gate`, `compose`, `suspended` |
 | `verify` | `output_checked` | `compose`, `closing` |
-| `suspended` | `wait_resolved` | `suspended`, `gate`, `compose` |
+| `suspended` | `wait_resolved` | `suspended`, `gate`, `tools`, `compose` |
 | `closing` | `run_ended` | `done`, `stopped`, `failed` |
 <!-- /transitions -->
 
