@@ -33,6 +33,14 @@ pub struct CallState {
     pub outcome: Option<ToolOutcome>,
 }
 
+/// Consecutive identical tool calls seen in model replies.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RepeatStreak {
+    pub name: String,
+    pub arguments: serde_json::Value,
+    pub count: u32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChildState {
     pub key: ChildKey,
@@ -61,6 +69,7 @@ pub struct RunState {
     pub stop: Option<StopReason>,
     pub usage: Usage,
     pub repairs: u32,
+    pub repeat: Option<RepeatStreak>,
 }
 
 impl RunState {
@@ -85,6 +94,7 @@ impl RunState {
             stop: None,
             usage: Usage::default(),
             repairs: 0,
+            repeat: None,
         }
     }
 }
@@ -159,6 +169,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             s.pending_model = None;
             s.model_override = None;
             s.history.push(reply.clone());
+            track_repeat(&mut s, &reply.tool_calls);
             if reply.tool_calls.is_empty() {
                 State::Verify
             } else {
@@ -363,6 +374,28 @@ fn call_mut<'a>(calls: &'a mut [CallState], id: &CallId) -> Option<&'a mut CallS
     calls.iter_mut().find(|c| c.call.id == *id)
 }
 
+/// A text-only reply clears the streak. Each tool call continues or resets it.
+fn track_repeat(s: &mut RunState, calls: &[ToolCall]) {
+    if calls.is_empty() {
+        s.repeat = None;
+        return;
+    }
+    for call in calls {
+        match &mut s.repeat {
+            Some(streak) if streak.name == call.name && streak.arguments == call.arguments => {
+                streak.count = streak.count.saturating_add(1);
+            }
+            _ => {
+                s.repeat = Some(RepeatStreak {
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                    count: 1,
+                });
+            }
+        }
+    }
+}
+
 /// The only place a tool batch picks its next state.
 fn settle(s: &mut RunState) -> State {
     let open = || s.calls.iter().filter(|c| c.outcome.is_none());
@@ -446,7 +479,7 @@ pub(crate) mod tests {
         let failed = |recovery| Event::ModelFailed { turn: 1, class: ErrorClass::Transient, recovery, hook: None };
         let pin = Pin { schema: 1, instructions: String::new(), model: "m".into(), max_turns: 8,
             max_repairs: 1, max_tokens: None, budget_tokens: None, temperature: None, max_child_depth: None,
-            max_children: None, tools: BTreeMap::new() };
+            max_children: None, max_repeat_calls: None, tools: BTreeMap::new() };
         let kb = HistoryEdit { from: 0, to: 0, insert: vec![msg(Role::System, "kb")], source: None };
         let (w, c) = (|id: &str| WaitId::new(id), |id: &str| CallId::new(id));
         let script = vec![
@@ -542,6 +575,88 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(pin.budget_tokens, None);
         assert_eq!(pin.max_tokens, None);
+        assert_eq!(pin.max_repeat_calls, None);
+    }
+
+    #[test]
+    fn identical_tool_calls_grow_a_streak_and_a_text_reply_clears_it() {
+        let (run, (j, _)) = (RunId::new("r1"), journal());
+        let after_first = fold(&run, &j[..4]).unwrap();
+        assert_eq!(
+            after_first
+                .repeat
+                .as_ref()
+                .map(|r| (r.name.as_str(), r.count)),
+            Some(("grep", 1))
+        );
+
+        let compose = fold(&run, &j[..7]).unwrap();
+        assert_eq!(
+            (compose.state, compose.repeat.as_ref().map(|r| r.count)),
+            (State::Compose, Some(1))
+        );
+        let started = rec(
+            8,
+            Event::ModelStarted {
+                turn: 2,
+                attempt: 0,
+                request: Request {
+                    model: "m".into(),
+                    messages: vec![],
+                    tools: vec![],
+                    max_tokens: None,
+                    temperature: None,
+                },
+            },
+        );
+        let same = |seq, args| {
+            rec(
+                seq,
+                Event::ModelDone {
+                    turn: 2,
+                    usage: Usage::default(),
+                    reply: Message {
+                        tool_calls: vec![ToolCall {
+                            id: CallId::new("c9"),
+                            name: "grep".into(),
+                            arguments: args,
+                        }],
+                        ..message(Role::Assistant, "again".into())
+                    },
+                },
+            )
+        };
+
+        let twin = fold_one(
+            fold_one(compose.clone(), &started).unwrap(),
+            &same(9, json!({})),
+        )
+        .unwrap();
+        assert_eq!(twin.repeat.as_ref().map(|r| r.count), Some(2));
+
+        let different = fold_one(
+            fold_one(compose.clone(), &started).unwrap(),
+            &same(9, json!({"q": 1})),
+        )
+        .unwrap();
+        assert_eq!(
+            different
+                .repeat
+                .as_ref()
+                .map(|r| (r.count, r.arguments.clone())),
+            Some((1, json!({"q": 1})))
+        );
+
+        let text = rec(
+            9,
+            Event::ModelDone {
+                turn: 2,
+                usage: Usage::default(),
+                reply: message(Role::Assistant, "done".into()),
+            },
+        );
+        let cleared = fold_one(fold_one(compose, &started).unwrap(), &text).unwrap();
+        assert_eq!(cleared.repeat, None);
     }
 
     #[test]
@@ -579,6 +694,7 @@ pub(crate) mod tests {
             temperature: None,
             max_child_depth: None,
             max_children: None,
+            max_repeat_calls: None,
             tools: BTreeMap::new(),
         };
         let events = [
@@ -660,6 +776,7 @@ pub(crate) mod tests {
             temperature: None,
             max_child_depth: None,
             max_children: None,
+            max_repeat_calls: None,
             tools: BTreeMap::new(),
         };
         let completion = Completion {

@@ -1345,6 +1345,7 @@ mod tests {
             temperature: None,
             max_child_depth: None,
             max_children: None,
+            max_repeat_calls: None,
             tools: std::collections::BTreeMap::new(),
         }
     }
@@ -1415,6 +1416,73 @@ mod tests {
         let mut tools = ToolRegistry::new();
         tools.add(Box::new(Once(hits.clone()))).unwrap();
         tools
+    }
+
+    #[test]
+    fn a_repeat_cap_stops_before_the_n_plus_one_call() {
+        struct Count(Arc<AtomicUsize>);
+        impl Tool for Count {
+            fn spec(&self) -> &ToolSpec {
+                &SPEC
+            }
+            fn call<'a>(
+                &'a self,
+                _: &'a CallId,
+                _: &'a IdemKey,
+                _: &'a serde_json::Value,
+            ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>
+            {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Box::pin(std::future::ready(Ok("42".into())))
+            }
+        }
+        let mut input = input("loop");
+        input.pin.max_repeat_calls = Some(2);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolRegistry::new();
+        tools.add(Box::new(Count(hits.clone()))).unwrap();
+        let mut worker = agent(
+            vec![
+                Ok(call("c1", "grep")),
+                Ok(call("c2", "grep")),
+                Ok(call("c3", "grep")),
+                Ok(text("never")),
+            ],
+            tools,
+            HookList::new(),
+        );
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("loop run did not finish");
+        };
+        assert_eq!(
+            (
+                state.state,
+                state.stop,
+                hits.load(Ordering::Relaxed),
+                worker.model.remaining()
+            ),
+            (State::Stopped, Some(StopReason::LoopDetected), 2, 1)
+        );
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let before_stop = log
+            .iter()
+            .position(|rec| matches!(rec.event, Event::RunStopping { .. }))
+            .expect("run stopped");
+        let at_gate = fold(&input.run, &log[..before_stop]).unwrap();
+        assert_eq!(
+            (
+                at_gate.state,
+                at_gate.repeat.as_ref().map(|r| r.count),
+                next(&at_gate, Timestamp::new(0))
+            ),
+            (
+                State::Gate,
+                Some(3),
+                Step::Limit {
+                    reason: StopReason::LoopDetected,
+                }
+            )
+        );
     }
 
     #[test]

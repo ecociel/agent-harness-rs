@@ -32,7 +32,8 @@ pub use event::{
     RunInput, SCHEMA_VERSION, Signal, StopReason, Tag, Timestamp, Verdict, Wait, WaitId,
 };
 pub use fold::{
-    CallState, ChildState, FoldError, PendingModel, PendingRetry, RunState, fold, fold_one,
+    CallState, ChildState, FoldError, PendingModel, PendingRetry, RepeatStreak, RunState, fold,
+    fold_one,
 };
 pub use hooks::{HookList, Hooks, PHASE3, Phase3};
 pub use ids::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};

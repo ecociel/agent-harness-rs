@@ -219,6 +219,7 @@ mod tests {
             temperature: None,
             max_child_depth: None,
             max_children: None,
+            max_repeat_calls: None,
             tools: BTreeMap::new(),
         };
         let request = Request {
