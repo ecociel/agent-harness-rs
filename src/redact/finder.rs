@@ -1,4 +1,7 @@
 //! Whole-word matches for caller-supplied terms. The automaton is built once.
+//!
+//! A term under 5 runes is exact, so a short word does not hit its neighbours.
+//! A term of 5 to 8 runes may be one Levenshtein edit away, and a longer term two.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -28,11 +31,19 @@ impl Term {
 struct OwnedTerm {
     class: String,
     canonical: String,
+    runes: Vec<char>,
+    k: usize,
+}
+
+struct Pat {
+    term: usize,
+    off: usize,
     len: usize,
 }
 
 struct Built {
     ac: Option<AhoCorasick>,
+    pats: Vec<Pat>,
     terms: Vec<OwnedTerm>,
 }
 
@@ -49,6 +60,7 @@ impl Finders {
         let mut owned = Vec::new();
         let mut seen = BTreeSet::new();
         let mut patterns = Vec::new();
+        let mut pats = Vec::new();
         for term in terms {
             if !class_ok(&term.class) {
                 return Err(RedactError::FinderClass {
@@ -59,11 +71,21 @@ impl Finders {
             if folded.runes.is_empty() || !seen.insert(folded.runes.clone()) {
                 continue;
             }
-            patterns.push(folded.runes.iter().collect::<String>());
+            let k = edits(folded.runes.len());
+            let term_idx = owned.len();
+            for (off, len) in pieces(folded.runes.len(), k) {
+                patterns.push(folded.runes[off..off + len].iter().collect::<String>());
+                pats.push(Pat {
+                    term: term_idx,
+                    off,
+                    len,
+                });
+            }
             owned.push(OwnedTerm {
                 class: term.class.clone(),
                 canonical: canonical(term.text.trim()),
-                len: folded.runes.len(),
+                runes: folded.runes,
+                k,
             });
         }
         let ac = if patterns.is_empty() {
@@ -77,7 +99,11 @@ impl Finders {
             )
         };
         Ok(Self {
-            inner: Arc::new(Built { ac, terms: owned }),
+            inner: Arc::new(Built {
+                ac,
+                pats,
+                terms: owned,
+            }),
         })
     }
 
@@ -100,30 +126,122 @@ impl Finders {
             if mat.end() == 0 {
                 continue;
             }
-            let term = &self.inner.terms[mat.pattern().as_usize()];
+            let pat = &self.inner.pats[mat.pattern().as_usize()];
+            let term = &self.inner.terms[pat.term];
             let start_rune = folded.at[mat.start()];
             let end_rune = folded.at[mat.end() - 1] + 1;
-            if end_rune - start_rune != term.len
-                || !word_start(&folded.runes, start_rune)
-                || !word_end(&folded.runes, end_rune)
-            {
+            if end_rune - start_rune != pat.len {
                 continue;
             }
-            let start = folded.start[start_rune];
-            let end = folded.end[end_rune - 1];
-            if seen.insert((start, end, mat.pattern().as_usize())) {
-                out.push(Hit {
-                    start,
-                    end,
-                    source: Source::Term {
-                        class: term.class.clone(),
-                        canonical: term.canonical.clone(),
-                    },
-                });
-            }
+            consider(&folded, term, pat, end_rune, &mut out, &mut seen);
         }
         out
     }
+}
+
+fn consider(
+    folded: &Folded,
+    term: &OwnedTerm,
+    pat: &Pat,
+    end_rune: usize,
+    out: &mut Vec<Hit>,
+    seen: &mut BTreeSet<(usize, usize, usize)>,
+) {
+    let n = term.runes.len();
+    let k = term.k as isize;
+    let aligned = end_rune as isize - pat.len as isize - pat.off as isize;
+    let from = (aligned - k).max(0) as usize;
+    let last = folded.runes.len().saturating_sub(1);
+    let to = ((aligned + k).max(0) as usize).min(last);
+    if from > to {
+        return;
+    }
+    for s in from..=to {
+        if !word_start(&folded.runes, s) {
+            continue;
+        }
+        let cand_end = (s + n + term.k).min(folded.runes.len());
+        let cand = &folded.runes[s..cand_end];
+        let dist = prefix_dist(&term.runes, cand);
+        let mut best = term.k + 1;
+        let mut best_end = 0;
+        let e_from = (s + n).saturating_sub(term.k).max(s + 1);
+        for e in e_from..=s + cand.len() {
+            let d = dist[e - s];
+            let closer = best_end == 0 || abs_delta(e - s, n) < abs_delta(best_end - s, n);
+            if d > term.k || !word_end(&folded.runes, e) || has_gap(&folded.runes[s..e]) {
+                continue;
+            }
+            if d < best || (d == best && closer) {
+                best = d;
+                best_end = e;
+            }
+        }
+        if best > term.k {
+            continue;
+        }
+        let start = folded.start[s];
+        let end = folded.end[best_end - 1];
+        if seen.insert((start, end, pat.term)) {
+            out.push(Hit {
+                start,
+                end,
+                source: Source::Term {
+                    class: term.class.clone(),
+                    canonical: term.canonical.clone(),
+                },
+            });
+        }
+    }
+}
+
+fn pieces(n: usize, k: usize) -> Vec<(usize, usize)> {
+    let parts = k + 1;
+    let size = n / parts;
+    let extra = n % parts;
+    let mut off = 0;
+    let mut out = Vec::with_capacity(parts);
+    for i in 0..parts {
+        let len = size + usize::from(i < extra);
+        if len == 0 {
+            continue;
+        }
+        out.push((off, len));
+        off += len;
+    }
+    out
+}
+
+fn edits(n: usize) -> usize {
+    if n > 8 {
+        2
+    } else if n >= 5 {
+        1
+    } else {
+        0
+    }
+}
+
+fn prefix_dist(term: &[char], cand: &[char]) -> Vec<usize> {
+    let mut prev: Vec<usize> = (0..=cand.len()).collect();
+    let mut cur = vec![0; cand.len() + 1];
+    for (i, tc) in term.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cc) in cand.iter().enumerate() {
+            let cost = usize::from(tc != cc);
+            cur[j + 1] = (cur[j] + 1).min(prev[j + 1] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev
+}
+
+fn abs_delta(len: usize, n: usize) -> usize {
+    len.abs_diff(n)
+}
+
+fn has_gap(runes: &[char]) -> bool {
+    runes.contains(&GAP)
 }
 
 fn class_ok(class: &str) -> bool {
@@ -225,6 +343,36 @@ fn fold(text: &str) -> Folded {
             }
         }
     }
+    ocr(out)
+}
+
+fn ocr(folded: Folded) -> Folded {
+    let mut out = Folded::default();
+    let mut i = 0;
+    while i < folded.runes.len() {
+        let ch = folded.runes[i];
+        if i + 1 < folded.runes.len() {
+            let next = folded.runes[i + 1];
+            if ch == 'r' && next == 'n' {
+                out.push('m', folded.start[i], folded.end[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == 'i' && next == 'i' {
+                out.push('u', folded.start[i], folded.end[i + 1]);
+                out.push('e', folded.start[i], folded.end[i + 1]);
+                i += 2;
+                continue;
+            }
+        }
+        let mapped = match ch {
+            '0' => 'o',
+            '1' => 'l',
+            other => other,
+        };
+        out.push(mapped, folded.start[i], folded.end[i]);
+        i += 1;
+    }
     out
 }
 
@@ -289,7 +437,7 @@ mod tests {
         assert_eq!(mask(&terms, "Annabelle Müllerin"), "Annabelle Müllerin");
         assert_eq!(
             mask(&terms, "xMueller and Muellerx"),
-            "xMueller and Muellerx"
+            "[redacted:person] and [redacted:person]"
         );
         assert_eq!(
             mask(&terms, &gap),
@@ -367,6 +515,86 @@ mod tests {
         assert!(
             err.to_string()
                 .starts_with("redaction failed: duplicate key ⟦person:")
+        );
+    }
+
+    #[test]
+    fn fuzzy_edits_follow_the_term_length() {
+        let terms = [
+            ("Arno", "person"),
+            ("Mueller", "person"),
+            ("Bernhard Keller", "person"),
+        ];
+        assert_eq!(mask(&terms, "Arno and Arne"), "[redacted:person] and Arne");
+        assert_eq!(mask(&terms, "Muller signed"), "[redacted:person] signed");
+        assert_eq!(mask(&terms, "Mülker signed"), "[redacted:person] signed");
+        assert_eq!(mask(&terms, "Mxyler signed"), "Mxyler signed");
+        assert_eq!(
+            mask(&terms, "Bernhart Kelle signed"),
+            "[redacted:person] signed"
+        );
+        assert_eq!(
+            mask(&terms, "Bernhard Keller, Bemhard Keler"),
+            "[redacted:person], [redacted:person]"
+        );
+        assert_eq!(mask(&terms, "Bernhrt Kele signed"), "Bernhrt Kele signed");
+        assert_eq!(mask(&terms, "xMueller"), "[redacted:person]");
+        assert_eq!(
+            mask(&terms, "zzMueller and Muellerxy"),
+            "zzMueller and Muellerxy"
+        );
+        let wide = format!("Bernhard{}Keller", " ".repeat(40));
+        assert_eq!(mask(&terms, &wide), wide);
+        let ocr_terms = [
+            ("Arno", "person"),
+            ("Lou", "person"),
+            ("Jürg", "person"),
+            ("Schmid", "person"),
+        ];
+        assert_eq!(mask(&ocr_terms, "Amo wrote"), "[redacted:person] wrote");
+        assert_eq!(
+            mask(&ocr_terms, "L0u and 1ou"),
+            "[redacted:person] and [redacted:person]"
+        );
+        assert_eq!(mask(&ocr_terms, "Jiirg"), "[redacted:person]");
+        assert_eq!(mask(&ocr_terms, "Schrnidt GmbH"), "[redacted:person] GmbH");
+        assert_eq!(mask(&ocr_terms, "Lau"), "Lau");
+    }
+
+    #[test]
+    fn a_typo_shares_the_term_token() {
+        let finders = Finders::new(&[Term::new("Mueller", "person")]).unwrap();
+        let p = Pseudonymizer::with_finders(MemVault::new(), TenantKey::new([3; 32]), finders);
+        let exact = ready(p.pseudonymize("Mueller")).unwrap().text;
+        let typo = ready(p.pseudonymize("Muller")).unwrap().text;
+        assert_eq!(exact, typo);
+        assert!(exact.starts_with("⟦person:"));
+        assert_eq!(
+            ready(p.vault().get(&Token::new(typo.clone())))
+                .unwrap()
+                .as_deref(),
+            Some("Muller")
+        );
+    }
+
+    #[test]
+    fn a_long_text_redacts_a_misspelling_and_leaves_the_filler() {
+        let terms: Vec<Term> = (0..200)
+            .map(|i| Term::new(format!("Name{i:04} Keller"), "person"))
+            .collect();
+        let mut text = "The board met on Tuesday to review the accounts. ".repeat(80);
+        text.push_str("Name0007 Keler signed. ");
+        let started = std::time::Instant::now();
+        let got = Finders::new(&terms).unwrap().redact(&text).unwrap().text;
+        let elapsed = started.elapsed();
+        assert!(got.contains("[redacted:person] signed."));
+        assert!(got.contains("The board met on Tuesday"));
+        assert!(!got.contains("Name0007"));
+        assert!(
+            elapsed.as_millis() < 200,
+            "{elapsed:?} for {} bytes and {} terms",
+            text.len(),
+            terms.len()
         );
     }
 }
