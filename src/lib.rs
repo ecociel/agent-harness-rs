@@ -15,6 +15,7 @@ mod journaltest;
 mod lineage;
 mod model;
 mod next;
+mod redact;
 mod run;
 mod sink;
 mod state;
@@ -41,6 +42,7 @@ pub use model::{
     Response, Role, ToolCall, ToolSpec, Usage,
 };
 pub use next::{Step, next};
+pub use redact::{MemVault, Token, Vault, VaultError};
 pub use run::{Agent, Clock, Input, Outcome, START_BACKGROUND};
 pub use sink::{EventSink, observe};
 pub use state::{EDGES, EventKind, State, legal};

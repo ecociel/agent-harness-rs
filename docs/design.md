@@ -253,13 +253,21 @@ pub trait LineageReader: Journal {
 ## 8. Redaction ring and Vault (#999)
 
 ```rust
-#[async_trait]
 pub trait Vault: Send + Sync {
     /// Latest put wins. A token keyed on an entity keeps its token when renamed.
-    async fn put(&self, token: &Token, value: &str) -> Result<(), VaultError>;
-    async fn get(&self, token: &Token) -> Result<Option<String>, VaultError>;
+    fn put(
+        &self,
+        token: &Token,
+        value: &str,
+    ) -> impl Future<Output = Result<(), VaultError>> + Send;
+    fn get(
+        &self,
+        token: &Token,
+    ) -> impl Future<Output = Result<Option<String>, VaultError>> + Send;
 }
 ```
+
+`Vault` uses the same `impl Future + Send` shape as `Journal`. No `async_trait`, and no runtime in this crate.
 
 - **Rules.** Regex rules give `[redacted:<name>]` for credentials (always) and for PII classes: email, IBAN, Swiss AHV, Swiss phone, card.
 - **Pseudonyms.** The `Pseudonymizer` writes stable tokens `⟦class:hmac⟧`, keyed per tenant, and stores the mapping in the `Vault`. `Dictionary` and `Fuzzy` finders catch names and misspellings.
