@@ -66,6 +66,12 @@ pub struct Pin {
     pub temperature: Option<f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, String>,
+    /// Deepest child allowed. A root is depth 0. `None` does not cap depth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_child_depth: Option<u32>,
+    /// Children this run may spawn. `None` does not cap fan-out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_children: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,6 +371,7 @@ mod tests {
                 input: RunInput { messages: vec![hi.clone()] },
                 pin: Pin { schema: 1, instructions: "be brief".into(), model: "m1".into(), max_turns: 8,
                     max_repairs: 2, max_tokens: Some(512), temperature: None,
+                    max_child_depth: None, max_children: None,
                     tools: BTreeMap::from([("grep".into(), "fp1".into())]) },
                 parent: Some(ParentRef { run: RunId::new("p") }) },
              json!({"kind": "run_started", "input": {"messages": [hi_json]},

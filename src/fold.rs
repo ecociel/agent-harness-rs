@@ -445,7 +445,8 @@ pub(crate) mod tests {
             signal: Signal { value: value.map(Into::into), expired, ..Signal::default() } };
         let failed = |recovery| Event::ModelFailed { turn: 1, class: ErrorClass::Transient, recovery, hook: None };
         let pin = Pin { schema: 1, instructions: String::new(), model: "m".into(), max_turns: 8,
-            max_repairs: 1, max_tokens: None, temperature: None, tools: BTreeMap::new() };
+            max_repairs: 1, max_tokens: None, temperature: None, max_child_depth: None,
+            max_children: None, tools: BTreeMap::new() };
         let kb = HistoryEdit { from: 0, to: 0, insert: vec![msg(Role::System, "kb")], source: None };
         let (w, c) = (|id: &str| WaitId::new(id), |id: &str| CallId::new(id));
         let script = vec![
@@ -560,6 +561,8 @@ pub(crate) mod tests {
             max_repairs: 1,
             max_tokens: None,
             temperature: None,
+            max_child_depth: None,
+            max_children: None,
             tools: BTreeMap::new(),
         };
         let events = [
@@ -638,6 +641,8 @@ pub(crate) mod tests {
             max_repairs: 0,
             max_tokens: None,
             temperature: None,
+            max_child_depth: None,
+            max_children: None,
             tools: BTreeMap::new(),
         };
         let completion = Completion {
