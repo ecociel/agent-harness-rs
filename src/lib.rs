@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod compact;
 mod error;
 mod event;
 mod fold;
@@ -27,6 +28,7 @@ pub mod testing;
 pub mod tool;
 mod wake;
 
+pub use compact::{Compactor, NoCompact};
 pub use error::HarnessError;
 pub use event::{
     ChildTask, Completion, Decision, Event, HistoryEdit, ParentRef, Pin, Recorded, Recovery,

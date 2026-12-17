@@ -27,6 +27,7 @@ fn sample() -> Vec<Event> {
         max_repeat_calls: None,
         max_model_attempts: None,
         fallback_models: Vec::new(),
+        compact_tokens: None,
         tools: BTreeMap::new(),
     };
     let request = Request {

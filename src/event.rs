@@ -89,6 +89,11 @@ pub struct Pin {
     /// Each entry gets one call; the override clears when the turn ends.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback_models: Vec<String>,
+    /// Compact when a new turn would open and [`crate::compact::estimate`]
+    /// is at or over this. `None` leaves compaction off, including after
+    /// `ContextLength`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +110,13 @@ pub struct HistoryEdit {
     pub insert: Vec<crate::model::Message>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Model spend for this edit. Empty for a hook that did not call a model.
+    #[serde(default, skip_serializing_if = "usage_empty")]
+    pub usage: crate::Usage,
+}
+
+fn usage_empty(usage: &crate::Usage) -> bool {
+    usage.input == 0 && usage.output == 0 && usage.cached == 0 && usage.reasoning == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,6 +405,7 @@ mod tests {
                     max_repeat_calls: None,
                     max_model_attempts: None,
                     fallback_models: Vec::new(),
+                    compact_tokens: None,
                     tools: BTreeMap::from([("grep".into(), "fp1".into())]) },
                 parent: Some(ParentRef { run: RunId::new("p") }) },
              json!({"kind": "run_started", "input": {"messages": [hi_json]},
@@ -401,7 +414,7 @@ mod tests {
                 "parent": {"run": "p"}})),
             (Event::RunClaimed { epoch: Epoch::new(2) }, json!({"kind": "run_claimed", "epoch": 2})),
             (Event::HistoryEdited { hook: "compact".into(),
-                edit: HistoryEdit { from: 0, to: 3, insert: vec![hi.clone()], source: None } },
+                edit: HistoryEdit { from: 0, to: 3, insert: vec![hi.clone()], source: None, usage: Usage::default() } },
              json!({"kind": "history_edited", "hook": "compact", "edit": {"from": 0, "to": 3, "with": [hi_json]}})),
             (Event::ModelStarted { turn: 1, attempt: 0, request: Request { model: "m1".into(),
                 messages: vec![hi], tools: vec![], max_tokens: None, temperature: None } },

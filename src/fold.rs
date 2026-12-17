@@ -72,6 +72,10 @@ pub struct RunState {
     pub repeat: Option<RepeatStreak>,
     /// Model starts in the current turn. Used by the default recover policy.
     pub model_attempts: u32,
+    /// A context-length failure is waiting for one compaction before retry.
+    pub compact_now: bool,
+    /// Compaction already ran for this turn number.
+    pub block_through: Option<u32>,
 }
 
 impl RunState {
@@ -98,6 +102,8 @@ impl RunState {
             repairs: 0,
             repeat: None,
             model_attempts: 0,
+            compact_now: false,
+            block_through: None,
         }
     }
 }
@@ -149,12 +155,22 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 from
             }
         }
-        Event::HistoryEdited { edit, .. } => {
+        Event::HistoryEdited { hook, edit } => {
             let (start, end) = (edit.from as usize, edit.to as usize);
             if start > end || s.history.get(start..end).is_none() {
                 return Err(illegal());
             }
             s.history.splice(start..end, edit.insert.iter().cloned());
+            s.usage = s.usage.add(&edit.usage);
+            if hook == "compact" {
+                let served = if s.compact_now {
+                    s.turn
+                } else {
+                    s.turn.saturating_add(1)
+                };
+                s.block_through = Some(served);
+            }
+            s.compact_now = false;
             State::Compose
         }
         Event::ModelStarted { turn, attempt, .. } => {
@@ -163,6 +179,10 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 s.turn = s.turn.saturating_add(1);
                 s.model_override = None;
                 s.model_attempts = 1;
+                s.compact_now = false;
+                if s.block_through.is_some_and(|turn| s.turn > turn) {
+                    s.block_through = None;
+                }
             } else {
                 s.model_attempts = s.model_attempts.saturating_add(1);
             }
@@ -192,8 +212,11 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 settle(&mut s)
             }
         }
-        Event::ModelFailed { recovery, .. } => {
+        Event::ModelFailed {
+            recovery, class, ..
+        } => {
             s.retry = None;
+            s.compact_now = false;
             match recovery {
                 Recovery::GiveUp => {
                     s.pending_model = None;
@@ -209,6 +232,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                         at: rec.at,
                         after: *after,
                     });
+                    s.compact_now = *class == crate::ErrorClass::ContextLength;
                     State::Compose
                 }
                 // The attempt is unfinished, so the turn stays open, as with ModelLost.
@@ -485,8 +509,9 @@ pub(crate) mod tests {
         let failed = |recovery| Event::ModelFailed { turn: 1, class: ErrorClass::Transient, recovery, hook: None };
         let pin = Pin { schema: 1, instructions: String::new(), model: "m".into(), max_turns: 8,
             max_repairs: 1, max_tokens: None, budget_tokens: None, temperature: None, max_child_depth: None,
-            max_children: None, max_repeat_calls: None, max_model_attempts: None, fallback_models: Vec::new(), tools: BTreeMap::new() };
-        let kb = HistoryEdit { from: 0, to: 0, insert: vec![msg(Role::System, "kb")], source: None };
+            max_children: None, max_repeat_calls: None, max_model_attempts: None, fallback_models: Vec::new(),
+            compact_tokens: None, tools: BTreeMap::new() };
+        let kb = HistoryEdit { from: 0, to: 0, insert: vec![msg(Role::System, "kb")], source: None, usage: Usage::default() };
         let (w, c) = (|id: &str| WaitId::new(id), |id: &str| CallId::new(id));
         let script = vec![
             (Event::RunStarted { input: RunInput { messages: vec![msg(Role::User, "hi")] }, pin, parent: None }, S::Compose),
@@ -584,6 +609,7 @@ pub(crate) mod tests {
         assert_eq!(pin.max_repeat_calls, None);
         assert_eq!(pin.max_model_attempts, None);
         assert!(pin.fallback_models.is_empty());
+        assert_eq!(pin.compact_tokens, None);
     }
 
     #[test]
@@ -676,7 +702,7 @@ pub(crate) mod tests {
             (0, rec(1, j[2].event.clone()), illegal(State::Start, "model_started")),
             (1, rec(3, j[2].event.clone()), illegal(State::Compose, "model_started")),
             (1, rec(2, Event::HistoryEdited { hook: "memory".into(), edit: HistoryEdit { from: 1, to: 0,
-                insert: vec![], source: None } }), illegal(State::Compose, "history_edited")),
+                insert: vec![], source: None, usage: Usage::default() } }), illegal(State::Compose, "history_edited")),
             (23, rec(24, j[22].event.clone()), HarnessError::Fenced(Epoch::new(1))),
             (24, rec(25, j[23].event.clone()), HarnessError::StaleSignal),
         ];
@@ -705,6 +731,7 @@ pub(crate) mod tests {
             max_repeat_calls: None,
             max_model_attempts: None,
             fallback_models: Vec::new(),
+            compact_tokens: None,
             tools: BTreeMap::new(),
         };
         let events = [
@@ -789,6 +816,7 @@ pub(crate) mod tests {
             max_repeat_calls: None,
             max_model_attempts: None,
             fallback_models: Vec::new(),
+            compact_tokens: None,
             tools: BTreeMap::new(),
         };
         let completion = Completion {
