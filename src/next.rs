@@ -110,20 +110,33 @@ fn compose(s: &RunState, now: Timestamp) -> Step {
             _ => Step::Sleep { until },
         };
     }
-    let capped = s.pin.as_ref().is_some_and(|p| s.turn >= p.max_turns);
-    if opens_turn(s) && capped {
-        Step::Limit {
-            reason: StopReason::MaxTurns,
-        }
-    } else {
-        Step::Compose {
-            model: s
-                .model_override
-                .clone()
-                .or_else(|| s.pin.as_ref().map(|p| p.model.clone()))
-                .unwrap_or_default(),
-        }
+    if opens_turn(s)
+        && let Some(reason) = turn_limit(s)
+    {
+        return Step::Limit { reason };
     }
+    Step::Compose {
+        model: s
+            .model_override
+            .clone()
+            .or_else(|| s.pin.as_ref().map(|p| p.model.clone()))
+            .unwrap_or_default(),
+    }
+}
+
+/// Caps that apply only when a new turn would open.
+fn turn_limit(s: &RunState) -> Option<StopReason> {
+    let pin = s.pin.as_ref()?;
+    if s.turn >= pin.max_turns {
+        return Some(StopReason::MaxTurns);
+    }
+    if pin
+        .budget_tokens
+        .is_some_and(|budget| s.usage.total() >= budget)
+    {
+        return Some(StopReason::BudgetExhausted);
+    }
+    None
 }
 
 /// Ids of the calls with no outcome that match `keep`, in batch order.
@@ -335,5 +348,61 @@ mod tests {
         };
         assert_eq!((at(7), at(8)), (composed("m"), limit.clone()));
         assert!(records_an_edge(State::Compose, &limit));
+    }
+
+    #[test]
+    fn a_spent_budget_stops_only_when_a_new_turn_opens() {
+        use crate::Usage;
+        let (run, (j, _)) = (RunId::new("r1"), journal());
+        let mut compose = fold(&run, &j[..2]).unwrap();
+        let pin = compose.pin.as_mut().unwrap();
+        pin.budget_tokens = Some(100);
+        compose.usage = Usage {
+            input: 80,
+            output: 30,
+            ..Usage::default()
+        };
+        let limit = Step::Limit {
+            reason: StopReason::BudgetExhausted,
+        };
+        assert_eq!(next(&compose, Timestamp::new(0)), limit.clone());
+        assert!(records_an_edge(State::Compose, &limit));
+
+        let retrying = RunState {
+            retry: Some(PendingRetry {
+                at: Timestamp::new(0),
+                after: Duration::from_secs(1),
+            }),
+            ..compose.clone()
+        };
+        assert_eq!(next(&retrying, Timestamp::new(1_000)), composed("m"));
+
+        let lost = RunState {
+            pending_model: Some(crate::PendingModel {
+                turn: 1,
+                attempt: 0,
+            }),
+            ..compose
+        };
+        assert_eq!(next(&lost, Timestamp::new(0)), composed("m"));
+    }
+
+    #[test]
+    fn a_budget_at_the_same_total_stops() {
+        use crate::Usage;
+        let (run, (j, _)) = (RunId::new("r1"), journal());
+        let mut compose = fold(&run, &j[..2]).unwrap();
+        compose.pin.as_mut().unwrap().budget_tokens = Some(10);
+        compose.usage = Usage {
+            input: 7,
+            output: 3,
+            ..Usage::default()
+        };
+        assert_eq!(
+            next(&compose, Timestamp::new(0)),
+            Step::Limit {
+                reason: StopReason::BudgetExhausted,
+            }
+        );
     }
 }

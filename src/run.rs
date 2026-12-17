@@ -1341,6 +1341,7 @@ mod tests {
             max_turns: 4,
             max_repairs: 1,
             max_tokens: None,
+            budget_tokens: None,
             temperature: None,
             max_child_depth: None,
             max_children: None,
@@ -1414,6 +1415,53 @@ mod tests {
         let mut tools = ToolRegistry::new();
         tools.add(Box::new(Once(hits.clone()))).unwrap();
         tools
+    }
+
+    #[test]
+    fn a_spent_budget_ends_before_the_next_turn() {
+        let mut input = input("budget");
+        input.pin.budget_tokens = Some(100);
+        let mut spent = call("c1", "grep");
+        spent.usage = Usage {
+            input: 80,
+            output: 30,
+            ..Usage::default()
+        };
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut worker = agent(
+            vec![Ok(spent), Ok(text("never"))],
+            grep(&hits),
+            HookList::new(),
+        );
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("budget run did not finish");
+        };
+        assert_eq!(
+            (
+                state.state,
+                state.stop,
+                hits.load(Ordering::Relaxed),
+                worker.model.remaining()
+            ),
+            (State::Stopped, Some(StopReason::BudgetExhausted), 1, 1)
+        );
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let folded = fold(&input.run, &log).unwrap();
+        assert_eq!(next(&folded, Timestamp::new(0)), Step::End);
+        let before_stop = log
+            .iter()
+            .position(|rec| matches!(rec.event, Event::RunStopping { .. }))
+            .expect("run stopped");
+        let at_compose = fold(&input.run, &log[..before_stop]).unwrap();
+        assert_eq!(
+            (at_compose.state, next(&at_compose, Timestamp::new(0))),
+            (
+                State::Compose,
+                Step::Limit {
+                    reason: StopReason::BudgetExhausted,
+                }
+            )
+        );
     }
 
     #[test]

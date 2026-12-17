@@ -20,6 +20,7 @@ fn sample() -> Vec<Event> {
         max_turns: 4,
         max_repairs: 0,
         max_tokens: None,
+        budget_tokens: None,
         temperature: None,
         max_child_depth: None,
         max_children: None,
