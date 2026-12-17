@@ -5,6 +5,7 @@
 pub mod anthropic;
 mod compact;
 mod error;
+pub mod eval;
 mod event;
 mod fold;
 mod hooks;

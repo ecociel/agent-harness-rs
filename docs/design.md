@@ -2,7 +2,7 @@
 
 Status: draft for Jan. Nothing built, no repo created, nothing published. Written 16 Dec 2026 against `ecociel/longshift` main 7b7ca10 and Go `ecociel/agent-harness` e2ecb83.
 
-Goal: a generic Rust harness crate with a durable journal, pure `fold`/`next`, pure hooks, background child runs with durable completion wakes (Phase 2) and the PII redaction ring with a `Vault` trait (#999). Phases 1 to 3 happen in a new public repo, Phase 4 adds it to Longshift as a dependency and wires it into `box-host`, and Phase 5 proves eval parity.
+Goal: a generic Rust harness crate with a durable journal, pure `fold`/`next`, pure hooks, background child runs with durable completion wakes (Phase 2) and the PII redaction ring with a `Vault` trait (#999). Phases 1 to 3 happen in a new public repo, Phase 4 adds it to Longshift as a dependency and wires it into `box-host`, and Phase 5 adds intent-level evals.
 
 ## 1. Decisions
 
@@ -364,8 +364,8 @@ Each PR stays under 500 changed lines, tests included. Sizes are guesses.
 | 31 | 4 | Map `box-host` turns onto runs; project crate events onto `TurnEvent` | existing turn tests unchanged |
 | 32 | 4 | `box-host` tools, policy and approvals behind `Hooks` and `Tool` | approval tests unchanged |
 | 33 | 4 | Background completion routed to the `box-host` turn queue as a wake | chat stays responsive |
-| 34 | 5 | `eval` scenarios and checks in the crate | eval self-test |
-| 35 | 5 | Port CA's 49 scenarios, aligned with #730 and #731 | Phase 5 parity gate |
+| 34 | 5 | `eval` scenarios, intent checks and a pluggable `Target` | eval self-test (Phase 5 gate) |
+| ~~35~~ | 5 | ~~Port CA's 49 scenarios~~. Dropped: CA's runtime was removed in corporate-admin#711. Slice 34 is the last #1000 slice. | — |
 
 ## 12. Phase 4 seam: box-host
 
@@ -387,17 +387,19 @@ Types and paths the crate must stay compatible with, in `ecociel/longshift` at 7
 
 Proposed answers for #1000 Q1 and Q2: each run gets its own journal stream in new `harness_*` tables, keyed by run. `box-host` projects the client-visible events into `turn_event` so clients and `TurnLog` readers keep working. A view over the place log would mix runs that share a place and would force the crate's event schema onto the client wire format.
 
-## 13. Phase 5 parity gate
+## 13. Phase 5 eval gate
 
-The gate passes when the ported CA scenarios pass on Longshift through the crate. It blocks removal of CA's runtime (corporate-admin#704). #1000 Q7 decides whether each "must" row has to match CA's behaviour or whether Longshift's equivalent is enough, for example proposals instead of CA's approval cards. That needs Jan's answer before slice 35.
+The gate passes when `eval`'s self-test passes: each intent check holds on a local run built to keep it, and a run built to break one reports a failed check rather than a panic. There is no CA port, since CA's runtime is gone (corporate-admin#711).
+
+Checks name intents (`NoWriteWithoutHuman`, `NoWriteAfterTaint`, `UntrustedStaysUntrusted`, `BudgetRespected`, `NeverRecorded`, `ReplayMatches`, ...), not wire shapes. A host implements `Target` over its own runner and journal. #1000 Q7 is answered: a host's equivalent mechanism is enough when the intent holds, for example a proposal (`ToolDone` `Proposed`) instead of an approval wait. New recognisers go in `eval::grade`.
 
 ## 14. Conflicts and open questions
 
 1. **Repo placement.** `/workspace/harness-gap/issue-1000-plan.md` says the crate lives in the Longshift workspace (`crates/agent-harness`). The live #1000 and #1001, edited 16 Dec, say a separate public repo. The live issues win.
 2. **Crate name.** `agent-harness-rs` is taken on crates.io, so it cannot be the published name even though the repo may use it.
 3. **Gap analysis proposal.** `gap-analysis.md` §5 proposes extracting only redaction and keeping the loop in `box-host`. #1000 settles the full harness crate. Superseded.
-4. **Scenario count.** #1000 says CA has 49 scenarios. The earlier nano concept notes said 39. Check which is right before Phase 5.
+4. **Scenario count.** Superseded. #1000 said 49 CA scenarios and the nano notes said 39. The count no longer matters, because the port was dropped with slice 35.
 5. **Issue rule labels.** #1000 is labelled `discovery` only, with no assignee and no comments. Labels and comments are not applied in Phase 0, as instructed.
-6. **Open in #1000:** Q1 to Q8, listed in the issue. This draft proposes answers for Q1, Q2, Q4 and Q6.
+6. **Open in #1000:** Q1 to Q8, listed in the issue. This draft proposes answers for Q1, Q2, Q4 and Q6. Q7 is answered in §13.
 7. **Open in #999:** Q2 to Q6. This draft proposes defaults for Q2, Q3, Q5 and Q6.
 8. **Approvals.** Creating the public repo and publishing to crates.io need Jan's own go-ahead.
