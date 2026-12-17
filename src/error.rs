@@ -23,8 +23,8 @@ pub enum HarnessError {
     IllegalTransition { from: State, event: &'static str },
     #[error("journal decode failed: {0}")]
     Decode(String),
-    #[error("redaction failed: {0}")]
-    Redaction(String),
+    #[error("redaction failed")]
+    Redaction,
     #[error("journal unavailable: {0}")]
     Unavailable(String),
 }
@@ -56,10 +56,7 @@ mod tests {
                 HarnessError::Decode("unknown kind".into()),
                 "journal decode failed: unknown kind",
             ),
-            (
-                HarnessError::Redaction("vault down".into()),
-                "redaction failed: vault down",
-            ),
+            (HarnessError::Redaction, "redaction failed"),
             (
                 HarnessError::Unavailable("timeout".into()),
                 "journal unavailable: timeout",

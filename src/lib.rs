@@ -17,6 +17,7 @@ mod model;
 mod next;
 mod redact;
 mod run;
+mod scrub;
 mod sink;
 mod state;
 #[cfg(any(test, feature = "testing"))]
@@ -47,6 +48,7 @@ pub use redact::{
     TenantKey, Term, Token, Vault, VaultError, redact, redact_json,
 };
 pub use run::{Agent, Clock, Input, Outcome, START_BACKGROUND};
+pub use scrub::{Engine, Rules};
 pub use sink::{EventSink, observe};
 pub use state::{EDGES, EventKind, State, legal};
 #[cfg(any(test, feature = "testing"))]
