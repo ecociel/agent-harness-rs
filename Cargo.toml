@@ -10,9 +10,11 @@ repository = "https://github.com/ecociel/agent-harness-rs"
 [features]
 default = []
 testing = []
+anthropic = ["dep:base64"]
 
 [dependencies]
 aho-corasick = "1.1"
+base64 = { version = "0.22", optional = true }
 hmac = "0.12"
 regex = "1"
 sha2 = "0.10"
