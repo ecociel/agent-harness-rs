@@ -60,6 +60,7 @@ dependencies = [
 name = "ecociel-agent-harness"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "hmac",
  "regex",
  "serde",

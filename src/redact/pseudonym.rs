@@ -6,7 +6,9 @@ use hmac::{Hmac, Mac};
 use serde_json::Value;
 use sha2::Sha256;
 
-use super::{Class, Hit, RedactError, Redacted, Token, Vault, VaultError, select, splice};
+use super::{
+    Class, Finders, Hit, RedactError, Redacted, Source, Token, Vault, VaultError, select_in, splice,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -48,11 +50,24 @@ pub enum PseudonymError {
 pub struct Pseudonymizer<V> {
     vault: V,
     key: TenantKey,
+    finders: Option<Finders>,
 }
 
 impl<V> Pseudonymizer<V> {
     pub fn new(vault: V, key: TenantKey) -> Self {
-        Self { vault, key }
+        Self {
+            vault,
+            key,
+            finders: None,
+        }
+    }
+
+    pub fn with_finders(vault: V, key: TenantKey, finders: Finders) -> Self {
+        Self {
+            vault,
+            key,
+            finders: Some(finders),
+        }
     }
 
     pub fn vault(&self) -> &V {
@@ -62,7 +77,7 @@ impl<V> Pseudonymizer<V> {
 
 impl<V: Vault> Pseudonymizer<V> {
     pub async fn pseudonymize(&self, text: &str) -> Result<Redacted, PseudonymError> {
-        let hits = select(text)?;
+        let hits = select_in(text, self.finders.as_ref())?;
         let mut pieces = Vec::with_capacity(hits.len());
         for hit in &hits {
             pieces.push(self.piece(text, hit).await?);
@@ -79,11 +94,15 @@ impl<V: Vault> Pseudonymizer<V> {
 
     async fn piece(&self, text: &str, hit: &Hit) -> Result<String, PseudonymError> {
         let raw = &text[hit.start..hit.end];
-        if !hit.class.is_pii() {
-            return Ok(format!("[redacted:{}]", hit.class.name()));
-        }
-        let tag = tag(&self.key, hit.class, &normalize(hit.class, raw))?;
-        let placeholder = format!("⟦{}:{tag}⟧", hit.class.name());
+        let (class_name, normalized) = match &hit.source {
+            Source::Rule(class) if !class.is_pii() => {
+                return Ok(format!("[redacted:{}]", class.name()));
+            }
+            Source::Rule(class) => (class.name(), normalize(*class, raw)),
+            Source::Term { class, canonical } => (class.as_str(), canonical.clone()),
+        };
+        let tag = tag(&self.key, class_name, &normalized)?;
+        let placeholder = format!("⟦{class_name}:{tag}⟧");
         self.vault
             .put(&Token::new(placeholder.clone()), raw)
             .await?;
@@ -125,9 +144,9 @@ impl<V: Vault> Pseudonymizer<V> {
     }
 }
 
-fn tag(key: &TenantKey, class: Class, normalized: &str) -> Result<String, PseudonymError> {
+fn tag(key: &TenantKey, class: &str, normalized: &str) -> Result<String, PseudonymError> {
     let mut mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(|_| PseudonymError::Key)?;
-    mac.update(class.name().as_bytes());
+    mac.update(class.as_bytes());
     mac.update(&[0]);
     mac.update(normalized.as_bytes());
     let digest = mac.finalize().into_bytes();
