@@ -127,16 +127,19 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Compose, E::HistoryEdited, &[S::Compose]),
     (S::Compose, E::ModelStarted, &[S::Model]),
     (S::Compose, E::ChildSpawned, &[S::Compose]),
+    (S::Compose, E::ChildCompleted, &[S::Compose]),
     (S::Compose, E::RunClaimed, &[S::Compose]),
     (S::Compose, E::RunStopping, &[S::Closing]),
 
     (S::Model, E::ModelDone, &[S::Gate, S::Verify, S::Compose, S::Closing]),
     (S::Model, E::ModelFailed, &[S::Compose, S::Suspended, S::Closing]),
     (S::Model, E::ModelLost, &[S::Compose]),
+    (S::Model, E::ChildCompleted, &[S::Model]),
     (S::Model, E::RunClaimed, &[S::Model]),
     (S::Model, E::RunStopping, &[S::Closing]),
 
     (S::Gate, E::ToolGated, &[S::Gate, S::Tools, S::Suspended, S::Compose, S::Closing]),
+    (S::Gate, E::ChildCompleted, &[S::Gate]),
     (S::Gate, E::RunClaimed, &[S::Gate, S::Compose]),
     (S::Gate, E::RunStopping, &[S::Closing]),
 
@@ -144,19 +147,27 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Tools, E::ToolDone, &[S::Tools, S::Compose, S::Suspended, S::Closing]),
     (S::Tools, E::ToolLost, &[S::Tools, S::Gate, S::Compose, S::Suspended]),
     (S::Tools, E::ChildSpawned, &[S::Tools]),
+    (S::Tools, E::ChildCompleted, &[S::Tools]),
     (S::Tools, E::RunClaimed, &[S::Tools, S::Gate, S::Compose]),
     (S::Tools, E::RunStopping, &[S::Closing]),
 
     (S::Verify, E::OutputChecked, &[S::Compose, S::Closing]),
+    (S::Verify, E::ChildCompleted, &[S::Verify]),
     (S::Verify, E::RunClaimed, &[S::Verify]),
     (S::Verify, E::RunStopping, &[S::Closing]),
 
     (S::Suspended, E::WaitResolved, &[S::Suspended, S::Gate, S::Tools, S::Compose]),
+    (S::Suspended, E::ChildCompleted, &[S::Suspended, S::Gate, S::Tools, S::Compose]),
     (S::Suspended, E::RunClaimed, &[S::Suspended]),
     (S::Suspended, E::RunStopping, &[S::Closing]),
 
     (S::Closing, E::RunEnded, &[S::Done, S::Stopped, S::Failed]),
+    (S::Closing, E::ChildCompleted, &[S::Closing]),
     (S::Closing, E::RunClaimed, &[S::Closing]),
+
+    (S::Done, E::ChildCompleted, &[S::Done]),
+    (S::Stopped, E::ChildCompleted, &[S::Stopped]),
+    (S::Failed, E::ChildCompleted, &[S::Failed]),
 ];
 
 /// True when `event` may be recorded in `from`. The destination is chosen later by fold.
@@ -203,11 +214,9 @@ mod tests {
             | E::OutputChecked
             | E::RunStopping
             | E::RunEnded
-            | E::ChildSpawned => true,
-            E::ChildSteered
-            | E::ChildCancelRequested
-            | E::ChildCompleted
-            | E::CompletionDelivered => false,
+            | E::ChildSpawned
+            | E::ChildCompleted => true,
+            E::ChildSteered | E::ChildCancelRequested | E::CompletionDelivered => false,
         }
     }
 
@@ -228,13 +237,21 @@ mod tests {
         assert!(legal(S::Compose, &spawned));
         assert!(legal(S::Tools, &spawned));
         assert!(!legal(S::Start, &spawned));
+        let completed = Event::ChildCompleted { completion };
+        for from in STATES {
+            assert_eq!(
+                legal(from, &completed),
+                from != S::Start,
+                "{}",
+                from.as_str()
+            );
+        }
         let children = [
             Event::ChildSteered {
                 child: kid.clone(),
                 message: "m".into(),
             },
             Event::ChildCancelRequested { child: kid.clone() },
-            Event::ChildCompleted { completion },
             Event::CompletionDelivered {
                 child: kid,
                 completion: Seq::new(1),

@@ -56,6 +56,8 @@ pub struct RunState {
     pub waits: Vec<Wait>,
     pub children: BTreeMap<RunId, ChildState>,
     pub undelivered: Vec<Completion>,
+    /// Same `(child, end_seq)` already handed off. A later `ChildCompleted` does not re-enter `undelivered`.
+    pub delivered: Vec<Completion>,
     pub stop: Option<StopReason>,
     pub usage: Usage,
     pub repairs: u32,
@@ -79,6 +81,7 @@ impl RunState {
             waits: Vec::new(),
             children: BTreeMap::new(),
             undelivered: Vec::new(),
+            delivered: Vec::new(),
             stop: None,
             usage: Usage::default(),
             repairs: 0,
@@ -321,9 +324,9 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             }
             from
         }
+        Event::ChildCompleted { completion } => note_completion(&mut s, from, completion),
         Event::ChildSteered { .. }
         | Event::ChildCancelRequested { .. }
-        | Event::ChildCompleted { .. }
         | Event::CompletionDelivered { .. } => return Err(illegal()),
     };
 
@@ -333,6 +336,28 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
     s.state = to;
     s.seq = rec.seq;
     Ok(s)
+}
+
+fn note_completion(s: &mut RunState, from: State, completion: &Completion) -> State {
+    let seen = |list: &[Completion]| {
+        list.iter()
+            .any(|have| have.child == completion.child && have.end_seq == completion.end_seq)
+    };
+    if !seen(&s.undelivered) && !seen(&s.delivered) {
+        s.undelivered.push(completion.clone());
+    }
+    if from != State::Suspended {
+        return from;
+    }
+    let Some(at) = s
+        .waits
+        .iter()
+        .position(|wait| matches!(wait, Wait::Child { child, .. } if child == &completion.child))
+    else {
+        return from;
+    };
+    s.waits.remove(at);
+    settle(s)
 }
 
 fn call_mut<'a>(calls: &'a mut [CallState], id: &CallId) -> Option<&'a mut CallState> {
@@ -600,5 +625,54 @@ pub(crate) mod tests {
         assert_eq!(s.calls.len(), 1);
         assert_eq!(s.calls[0].decision, Some(Decision::Allow));
         assert_eq!(s.calls[0].outcome, None);
+    }
+
+    #[test]
+    fn a_duplicate_completion_folds_once() {
+        let parent = RunId::new("parent");
+        let child = RunId::new("kid");
+        let pin = Pin {
+            schema: 1,
+            instructions: String::new(),
+            model: "m".into(),
+            max_turns: 4,
+            max_repairs: 0,
+            max_tokens: None,
+            temperature: None,
+            tools: BTreeMap::new(),
+        };
+        let completion = Completion {
+            child: child.clone(),
+            end_seq: Seq::new(4),
+            reason: StopReason::Completed,
+            output: Some("ok".into()),
+        };
+        let started = rec(
+            1,
+            Event::RunStarted {
+                input: RunInput {
+                    messages: vec![message(Role::User, "hi".into())],
+                },
+                pin,
+                parent: None,
+            },
+        );
+        let first = rec(
+            2,
+            Event::ChildCompleted {
+                completion: completion.clone(),
+            },
+        );
+        let second = rec(
+            3,
+            Event::ChildCompleted {
+                completion: completion.clone(),
+            },
+        );
+        let once = fold(&parent, &[started.clone(), first.clone()]).unwrap();
+        let twice = fold(&parent, &[started, first, second]).unwrap();
+        assert_eq!(once.undelivered, vec![completion]);
+        assert_eq!(twice.undelivered, once.undelivered);
+        assert_eq!(twice.state, State::Compose);
     }
 }
