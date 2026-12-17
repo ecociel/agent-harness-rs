@@ -65,7 +65,29 @@ pub enum ToolOutcome {
     Unknown,
 }
 
+/// JSON pointers restored from the vault immediately before [`Tool::call`].
+///
+/// Other argument paths stay as they were journaled.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RevealPaths(Vec<String>);
+
+impl RevealPaths {
+    pub fn new(paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self(paths.into_iter().map(Into::into).collect())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
+    fn is_empty(paths: &Self) -> bool {
+        paths.0.is_empty()
+    }
+}
+
 /// How the harness runs a tool. `parameters` is a JSON Schema object.
+/// `reveal` is not sent to the model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolSpec {
     pub name: String,
@@ -74,6 +96,8 @@ pub struct ToolSpec {
     pub parameters: Option<Value>,
     pub risk: Risk,
     pub effect: Effect,
+    #[serde(default, skip_serializing_if = "RevealPaths::is_empty")]
+    pub reveal: RevealPaths,
 }
 
 impl ToolSpec {
@@ -201,6 +225,7 @@ mod tests {
             parameters: None,
             risk: Risk::Read,
             effect: Effect::Read,
+            reveal: RevealPaths::default(),
         }
     }
 
