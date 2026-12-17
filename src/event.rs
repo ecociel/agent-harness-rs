@@ -60,8 +60,13 @@ pub struct Pin {
     pub model: String,
     pub max_turns: u32,
     pub max_repairs: u32,
+    /// Per-call ceiling passed to the model request. Not a run budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    /// Cap on cumulative `Usage::total` (input + output) for the run.
+    /// Checked when a new turn would open. `None` does not cap spend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -371,6 +376,7 @@ mod tests {
                 input: RunInput { messages: vec![hi.clone()] },
                 pin: Pin { schema: 1, instructions: "be brief".into(), model: "m1".into(), max_turns: 8,
                     max_repairs: 2, max_tokens: Some(512), temperature: None,
+                    budget_tokens: None,
                     max_child_depth: None, max_children: None,
                     tools: BTreeMap::from([("grep".into(), "fp1".into())]) },
                 parent: Some(ParentRef { run: RunId::new("p") }) },

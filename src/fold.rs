@@ -445,7 +445,7 @@ pub(crate) mod tests {
             signal: Signal { value: value.map(Into::into), expired, ..Signal::default() } };
         let failed = |recovery| Event::ModelFailed { turn: 1, class: ErrorClass::Transient, recovery, hook: None };
         let pin = Pin { schema: 1, instructions: String::new(), model: "m".into(), max_turns: 8,
-            max_repairs: 1, max_tokens: None, temperature: None, max_child_depth: None,
+            max_repairs: 1, max_tokens: None, budget_tokens: None, temperature: None, max_child_depth: None,
             max_children: None, tools: BTreeMap::new() };
         let kb = HistoryEdit { from: 0, to: 0, insert: vec![msg(Role::System, "kb")], source: None };
         let (w, c) = (|id: &str| WaitId::new(id), |id: &str| CallId::new(id));
@@ -530,6 +530,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_old_pin_without_budget_tokens_still_folds() {
+        let pin: Pin = serde_json::from_value(json!({
+            "schema": 1,
+            "instructions": "",
+            "model": "m",
+            "max_turns": 4,
+            "max_repairs": 1,
+            "tools": {}
+        }))
+        .unwrap();
+        assert_eq!(pin.budget_tokens, None);
+        assert_eq!(pin.max_tokens, None);
+    }
+
+    #[test]
     fn bad_events_are_errors_not_panics() {
         let (run, (j, _)) = (RunId::new("r1"), journal());
         let illegal = |from, event| HarnessError::IllegalTransition { from, event };
@@ -560,6 +575,7 @@ pub(crate) mod tests {
             max_turns: 8,
             max_repairs: 1,
             max_tokens: None,
+            budget_tokens: None,
             temperature: None,
             max_child_depth: None,
             max_children: None,
@@ -640,6 +656,7 @@ pub(crate) mod tests {
             max_turns: 4,
             max_repairs: 0,
             max_tokens: None,
+            budget_tokens: None,
             temperature: None,
             max_child_depth: None,
             max_children: None,
