@@ -908,7 +908,11 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 return Ok(());
             }
         };
-        let mut outcome = match self.tools.call(&call.name, &id, &key, &args).await {
+        let mut outcome = match self
+            .tools
+            .execute(&call.name, &id, &key, &call.arguments, &args)
+            .await
+        {
             Ok(content) => ToolOutcome::Ok { content },
             Err(err) => ToolOutcome::Failed {
                 message: err.to_string(),
@@ -4213,6 +4217,186 @@ mod tests {
                 .iter()
                 .all(|message| !leaked(&message.content))
         }));
+    }
+
+    /// Host clock shared with wrapper observers. Elapsed is not wall time.
+    struct Shared(Arc<Mutex<Timestamp>>);
+
+    impl Clock for Shared {
+        fn now(&self) -> Timestamp {
+            *self.0.lock().unwrap()
+        }
+
+        fn sleep_until(&self, until: Timestamp) -> impl Future<Output = ()> + Send {
+            let mut now = self.0.lock().unwrap();
+            if *now < until {
+                *now = until;
+            }
+            std::future::ready(())
+        }
+    }
+
+    struct Trace {
+        log: Arc<Mutex<Vec<String>>>,
+        clock: Arc<Mutex<Timestamp>>,
+    }
+
+    impl Trace {
+        fn tick(&self, label: &str, body: &str) {
+            let mut now = self.clock.lock().unwrap();
+            let before = now.as_millis();
+            *now = Timestamp::new(before + 1);
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{label}:{}:{body}", now.as_millis() - before));
+        }
+    }
+
+    impl crate::ModelObserve for Trace {
+        fn before(&self, req: &mut crate::Request) {
+            let text = req
+                .messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.tick("model:before", &text);
+        }
+
+        fn after(&self, result: &Result<Response, ModelError>) {
+            let body = match result {
+                Ok(reply) => reply.text.as_str(),
+                Err(err) => err.message.as_str(),
+            };
+            self.tick("model:after", body);
+        }
+    }
+
+    impl crate::ToolObserve for Trace {
+        fn before(&self, redacted: &serde_json::Value) {
+            self.tick("tool:before", &redacted.to_string());
+        }
+
+        fn after(&self, result: &Result<String, ToolError>) {
+            let body = match result {
+                Ok(text) => text.clone(),
+                Err(err) => err.to_string(),
+            };
+            self.tick("tool:after", &body);
+        }
+    }
+
+    /// Records revealed args, then echoes the address in the result.
+    struct Sent(Mail);
+
+    impl Tool for Sent {
+        fn spec(&self) -> &ToolSpec {
+            self.0.spec()
+        }
+
+        fn call<'a>(
+            &'a self,
+            call: &'a CallId,
+            key: &'a IdemKey,
+            args: &'a serde_json::Value,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>
+        {
+            *self.0.0.lock().unwrap() = args.clone();
+            let to = args["to"].as_str().unwrap_or("").to_owned();
+            let _ = (call, key);
+            Box::pin(std::future::ready(Ok(format!("sent to {to}"))))
+        }
+    }
+
+    #[test]
+    fn wrappers_observe_in_order_and_tool_after_sees_the_raw_result() {
+        let clock = Arc::new(Mutex::new(Timestamp::new(0)));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(Mutex::new(serde_json::Value::Null));
+        let mut tools = ToolRegistry::new();
+        tools
+            .add(Box::new(crate::WrapTool::new(
+                Sent(Mail(seen.clone())),
+                Trace {
+                    log: log.clone(),
+                    clock: clock.clone(),
+                },
+            )))
+            .unwrap();
+        let model = crate::WrapModel::new(
+            ScriptedProvider::new(vec![
+                Ok(Response {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: CallId::new("c1"),
+                        name: "mail".into(),
+                        arguments: serde_json::json!({"to": "ada@b.ch", "note": "ada@b.ch"}),
+                    }],
+                    finish: FinishReason::ToolCalls,
+                    usage: Usage::default(),
+                    opaque: None,
+                    source: None,
+                }),
+                Ok(text("done")),
+            ]),
+            Trace {
+                log: log.clone(),
+                clock: clock.clone(),
+            },
+        );
+        let mut input = input("wrap");
+        input.input.messages[0].content = SECRET.into();
+        let mut worker = Agent {
+            journal: MemJournal::new(),
+            model,
+            tools,
+            hooks: HookList::new(),
+            clock: Shared(clock),
+            waker: NoopWaker,
+            sinks: Vec::new(),
+            guard: Pseudonymizer::new(MemVault::new(), key()),
+            compactor: Box::new(NoCompact),
+        };
+        let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+            panic!("run did not finish");
+        };
+        let lines = log.lock().unwrap().clone();
+        let steps: Vec<_> = lines
+            .iter()
+            .map(|line| {
+                let mut parts = line.splitn(3, ':');
+                format!("{}:{}", parts.next().unwrap(), parts.next().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                "model:before",
+                "model:after",
+                "tool:before",
+                "tool:after",
+                "model:before",
+                "model:after",
+            ],
+            "{lines:?}"
+        );
+        let (after, rest): (Vec<_>, Vec<_>) = lines
+            .iter()
+            .partition(|line| line.starts_with("tool:after:"));
+        assert!(
+            after.iter().any(|line| line.contains("ada@b.ch")),
+            "{after:?}"
+        );
+        assert!(rest.iter().all(|line| !leaked(line)), "{rest:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("tool:before:") && !line.contains("ada@b.ch"))
+        );
+        assert_eq!(seen.lock().unwrap()["to"], "ada@b.ch");
+        let body = dump(&ready(worker.journal.read(&input.run, Seq::new(0))).unwrap());
+        assert!(!leaked(&body));
     }
 
     #[test]
