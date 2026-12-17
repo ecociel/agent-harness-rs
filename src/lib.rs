@@ -1,8 +1,4 @@
-//! A generic agent harness built on a durable journal.
-//!
-//! The journal is the only source of truth. Run state is folded from recorded
-//! events, and the next step is decided from that state and a timestamp.
-
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "anthropic")]
