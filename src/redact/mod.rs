@@ -6,6 +6,7 @@
 
 mod finder;
 mod pseudonym;
+mod ring;
 mod vault;
 
 use std::sync::OnceLock;
@@ -15,6 +16,7 @@ use serde_json::Value;
 
 pub use finder::{Finders, Term};
 pub use pseudonym::{PseudonymError, Pseudonymizer, TenantKey};
+pub use ring::{Piece, Ring};
 pub use vault::{MemVault, Token, Vault, VaultError};
 
 /// `redact` could not compile a rule. The source text is not in this error.
@@ -347,6 +349,8 @@ struct Spec {
     class: Class,
     pattern: &'static str,
     check: fn(&str) -> bool,
+    /// Longest match in bytes. `None` means the match can grow past [`Ring::bound`].
+    max_bytes: Option<usize>,
 }
 
 const PATTERNS: &[Spec] = &[
@@ -354,66 +358,80 @@ const PATTERNS: &[Spec] = &[
         class: Class::Card,
         pattern: r"\b[0-9](?:[ -]?[0-9]){12,15}\b",
         check: card_ok,
+        max_bytes: Some(31),
     },
     Spec {
         class: Class::ApiKey,
         pattern: r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,256}\b",
         check: yes,
+        max_bytes: Some(259),
     },
     Spec {
         class: Class::AwsKey,
         pattern: r"\bAKIA[0-9A-Z]{16}\b",
         check: yes,
+        max_bytes: Some(20),
     },
     Spec {
         class: Class::GithubToken,
         pattern: r"\bgh[pousr]_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b",
         check: yes,
+        max_bytes: None,
     },
     Spec {
         class: Class::SlackToken,
         pattern: r"\bxox[abprs]-[A-Za-z0-9-]{10,}",
         check: yes,
+        max_bytes: None,
     },
     Spec {
         class: Class::Jwt,
         pattern: r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
         check: yes,
+        max_bytes: None,
     },
     Spec {
         class: Class::Bearer,
         pattern: r"(?i)\bBearer [A-Za-z0-9\-._~+/=]{8,}",
         check: yes,
+        max_bytes: None,
     },
     Spec {
         class: Class::PrivateKey,
         pattern: r"(?s)-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----(?:.*?-----END [A-Z ]{0,32}PRIVATE KEY-----|.*)",
         check: yes,
+        max_bytes: None,
     },
     Spec {
         class: Class::Password,
+        // 8*4 keyword, 16*4 spaces, 2*4 separator, 16*4 spaces, 128*4 non-space.
         pattern: r"(?i)\b(?:password|passwort|pwd)\s{0,16}(?:[:=]|\bis\b)\s{0,16}\S{1,128}",
         check: yes,
+        max_bytes: Some(680),
     },
     Spec {
         class: Class::Email,
         pattern: r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,24}",
         check: yes,
+        max_bytes: Some(345),
     },
     Spec {
         class: Class::Iban,
         pattern: r"\b[A-Z]{2}[0-9]{2}(?: ?[A-Z0-9]{4}){3,7}(?: ?[A-Z0-9]{1,3})?\b",
         check: iban_ok,
+        max_bytes: Some(43),
     },
     Spec {
         class: Class::Ahv,
         pattern: r"\b756(?:[ .]?[0-9]{4}){2}[ .]?[0-9]{2}\b",
         check: ahv_ok,
+        max_bytes: Some(16),
     },
     Spec {
         class: Class::Phone,
         pattern: r"(?:\+41|\b0041) ?\(?0?\)?[0-9]{2} ?[0-9]{3} ?[0-9]{2} ?[0-9]{2}\b|\b0[0-9]{2} [0-9]{3} [0-9]{2} [0-9]{2}\b",
         check: yes,
+        max_bytes: Some(20),
     },
 ];
 
