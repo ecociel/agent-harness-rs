@@ -7,6 +7,10 @@ license = "MIT"
 description = "Agent harness with a durable journal and pure fold, next and hooks"
 repository = "https://github.com/ecociel/agent-harness-rs"
 
+[features]
+default = []
+testing = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

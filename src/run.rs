@@ -500,10 +500,11 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::testing::ScriptedProvider;
     use crate::tool::ToolSpec;
     use crate::{
-        Effect, ErrorClass, FinishReason, HarnessError, Hooks, MemJournal, ModelError, Response,
-        Risk, State, Tool, ToolError, Usage,
+        Effect, ErrorClass, FinishReason, HarnessError, Hooks, Journal, MemJournal, ModelError,
+        Response, Risk, State, Tool, ToolError, Usage,
     };
 
     struct Manual(Mutex<Timestamp>);
@@ -519,25 +520,6 @@ mod tests {
                 *now = until;
             }
             std::future::ready(())
-        }
-    }
-
-    struct Script {
-        replies: Mutex<Vec<Result<Response, ModelError>>>,
-        saw: Mutex<Vec<String>>,
-    }
-
-    impl ModelProvider for Script {
-        fn complete(
-            &self,
-            req: Request,
-        ) -> impl Future<Output = Result<Response, ModelError>> + Send {
-            assert_eq!(req.model, "m");
-            self.saw
-                .lock()
-                .unwrap()
-                .extend(req.messages.iter().map(|message| message.content.clone()));
-            std::future::ready(self.replies.lock().unwrap().remove(0))
         }
     }
 
@@ -580,7 +562,7 @@ mod tests {
     /// Awaits once, then allows. Lets an approval signal re-gate and finish.
     struct OnceAwait {
         wait: Wait,
-        used: Mutex<bool>,
+        used: Arc<Mutex<bool>>,
     }
 
     impl Hooks for OnceAwait {
@@ -593,6 +575,84 @@ mod tests {
             Some(Decision::Await {
                 wait: self.wait.clone(),
             })
+        }
+    }
+
+    struct Ping;
+
+    impl Tool for Ping {
+        fn spec(&self) -> &ToolSpec {
+            &PING
+        }
+
+        fn call<'a>(
+            &'a self,
+            _: &'a CallId,
+            _: &'a IdemKey,
+            _: &'a serde_json::Value,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>
+        {
+            Box::pin(std::future::ready(Ok("pong".into())))
+        }
+    }
+
+    static PING: std::sync::LazyLock<ToolSpec> = std::sync::LazyLock::new(|| ToolSpec {
+        name: "ping".into(),
+        description: "pong".into(),
+        parameters: None,
+        risk: Risk::Read,
+        effect: Effect::Read,
+    });
+
+    /// Fails the (k+1)th append. `clear` lets a resume keep writing.
+    struct CrashJournal {
+        inner: MemJournal,
+        left: Mutex<Option<usize>>,
+    }
+
+    impl CrashJournal {
+        fn after(k: usize) -> Self {
+            Self {
+                inner: MemJournal::new(),
+                left: Mutex::new(Some(k)),
+            }
+        }
+
+        fn clear(&self) {
+            *self.left.lock().unwrap() = None;
+        }
+    }
+
+    impl Journal for CrashJournal {
+        fn append(
+            &self,
+            run: &RunId,
+            expected: Seq,
+            epoch: Epoch,
+            idem: &IdemKey,
+            at: Timestamp,
+            events: &[Event],
+        ) -> impl Future<Output = Result<Seq, HarnessError>> + Send {
+            let outcome = (|| {
+                let mut left = self.left.lock().unwrap();
+                if matches!(*left, Some(0)) {
+                    return Err(HarnessError::Unavailable("crash".into()));
+                }
+                let seq = ready(self.inner.append(run, expected, epoch, idem, at, events))?;
+                if let Some(n) = left.as_mut() {
+                    *n -= 1;
+                }
+                Ok(seq)
+            })();
+            std::future::ready(outcome)
+        }
+
+        fn read(
+            &self,
+            run: &RunId,
+            after: Seq,
+        ) -> impl Future<Output = Result<Vec<Recorded>, HarnessError>> + Send {
+            self.inner.read(run, after)
         }
     }
 
@@ -680,13 +740,10 @@ mod tests {
         replies: Vec<Result<Response, ModelError>>,
         tools: ToolRegistry,
         hooks: HookList,
-    ) -> Agent<MemJournal, Script, Manual> {
+    ) -> Agent<MemJournal, ScriptedProvider, Manual> {
         Agent {
             journal: MemJournal::new(),
-            model: Script {
-                replies: Mutex::new(replies),
-                saw: Mutex::new(Vec::new()),
-            },
+            model: ScriptedProvider::new(replies),
             tools,
             hooks,
             clock: Manual(Mutex::new(Timestamp::new(0))),
@@ -752,10 +809,7 @@ mod tests {
             Outcome::Parked(_)
         ));
         assert_eq!(
-            (
-                worker.clock.now(),
-                worker.model.replies.lock().unwrap().len()
-            ),
+            (worker.clock.now(), worker.model.remaining()),
             (Timestamp::new(0), 1)
         );
     }
@@ -814,11 +868,10 @@ mod tests {
         assert!(
             worker
                 .model
-                .saw
-                .lock()
-                .unwrap()
+                .requests()
                 .iter()
-                .any(|content| content == "denied")
+                .flat_map(|request| &request.messages)
+                .any(|message| message.content == "denied")
         );
         assert_eq!(answer(&state).as_deref(), Some("after"));
     }
@@ -837,13 +890,7 @@ mod tests {
             Outcome::Budget(_)
         ));
         let journal = std::mem::replace(&mut worker.journal, MemJournal::new());
-        let model = std::mem::replace(
-            &mut worker.model,
-            Script {
-                replies: Mutex::new(vec![]),
-                saw: Mutex::new(Vec::new()),
-            },
-        );
+        let model = std::mem::replace(&mut worker.model, ScriptedProvider::new(vec![]));
         let mut resumed = Agent {
             journal,
             model,
@@ -881,15 +928,80 @@ mod tests {
     }
 
     fn await_hooks(wait: Wait) -> HookList {
+        await_hooks_used(wait, Arc::new(Mutex::new(false)))
+    }
+
+    fn await_hooks_used(wait: Wait, used: Arc<Mutex<bool>>) -> HookList {
         let mut hooks = HookList::new();
-        hooks.push(
-            "await",
-            OnceAwait {
-                wait,
-                used: Mutex::new(false),
-            },
-        );
+        hooks.push("await", OnceAwait { wait, used });
         hooks
+    }
+
+    fn sweep_tools(hits: &Arc<AtomicUsize>) -> ToolRegistry {
+        let mut tools = grep(hits);
+        tools.add(Box::new(Ping)).unwrap();
+        tools
+    }
+
+    fn sweep_replies() -> Vec<Result<Response, ModelError>> {
+        vec![
+            Ok(call("c1", "grep")),
+            Ok(call("c2", "ping")),
+            Ok(text("done")),
+        ]
+    }
+
+    fn wake_signal(wait: &Wait) -> Signal {
+        match wait {
+            Wait::UnknownOutcome { .. } => Signal {
+                value: Some("42".into()),
+                ..Signal::default()
+            },
+            _ => Signal::default(),
+        }
+    }
+
+    fn run_until_stop<J: Journal>(
+        agent: &mut Agent<J, ScriptedProvider, Manual>,
+        input: &Input,
+    ) -> Result<RunState, HarnessError> {
+        match ready(agent.run(input))? {
+            Outcome::Done(state) => Ok(state),
+            Outcome::Parked(mut state) => {
+                while state.state == State::Suspended && !state.waits.is_empty() {
+                    let wait = state.waits[0].clone();
+                    let signal = wake_signal(&wait);
+                    state = ready(agent.signal(&input.run, wait.id(), signal))?;
+                }
+                Ok(state)
+            }
+            Outcome::Budget(state) => panic!("step budget at {:?}", state.state),
+        }
+    }
+
+    fn model_skip(log: &[Recorded]) -> usize {
+        log.iter()
+            .filter(|rec| {
+                matches!(
+                    rec.event,
+                    Event::ModelDone { .. } | Event::ModelFailed { .. }
+                )
+            })
+            .count()
+    }
+
+    fn approval_used(log: &[Recorded]) -> bool {
+        log.iter().any(|rec| {
+            matches!(
+                &rec.event,
+                Event::ToolGated {
+                    decision: Decision::Await {
+                        wait: Wait::Approval { id, .. }
+                    },
+                    ..
+                } if id.as_str() == "approve"
+            )
+        })
     }
 
     #[test]
@@ -1116,5 +1228,100 @@ mod tests {
                 .any(|message| message.role == Role::System && message.content == "pin-a")
         );
         assert_eq!(answer(&state).as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn a_crash_after_every_append_resumes_to_the_same_end() {
+        let replies = sweep_replies();
+        let wait = Wait::Approval {
+            id: WaitId::new("approve"),
+            call: CallId::new("c1"),
+        };
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut clean = Agent {
+            journal: MemJournal::new(),
+            model: ScriptedProvider::new(replies.clone()),
+            tools: sweep_tools(&hits),
+            hooks: await_hooks(wait.clone()),
+            clock: Manual(Mutex::new(Timestamp::new(0))),
+            sinks: Vec::new(),
+        };
+        let clean_in = input("sweep");
+        let want = run_until_stop(&mut clean, &clean_in).unwrap();
+        let want_log = ready(clean.journal.read(&clean_in.run, Seq::new(0))).unwrap();
+        let n = want_log.len();
+        let once_cut = want_log
+            .iter()
+            .find_map(|rec| match &rec.event {
+                Event::ToolStarted { call, .. } if call.as_str() == "c1" => {
+                    Some(rec.seq.as_u64() as usize)
+                }
+                _ => None,
+            })
+            .expect("once tool started");
+        assert_eq!(
+            (
+                want.state,
+                want.stop,
+                answer(&want).as_deref(),
+                hits.load(Ordering::Relaxed)
+            ),
+            (State::Done, Some(StopReason::Completed), Some("done"), 1)
+        );
+
+        for k in 0..n {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let used = Arc::new(Mutex::new(false));
+            let journal = CrashJournal::after(k);
+            let mut worker = Agent {
+                journal,
+                model: ScriptedProvider::new(replies.clone()),
+                tools: sweep_tools(&hits),
+                hooks: await_hooks_used(wait.clone(), used.clone()),
+                clock: Manual(Mutex::new(Timestamp::new(0))),
+                sinks: Vec::new(),
+            };
+            let case = input("sweep");
+            let first = run_until_stop(&mut worker, &case);
+            let state = match first {
+                Ok(state) => state,
+                Err(HarnessError::Unavailable(_)) => {
+                    let log = ready(worker.journal.read(&case.run, Seq::new(0))).unwrap();
+                    let crashed = fold(&case.run, &log).unwrap();
+                    let epoch = crashed.epoch;
+                    *used.lock().unwrap() = approval_used(&log);
+                    worker.journal.clear();
+                    worker.model = ScriptedProvider::new(replies[model_skip(&log)..].to_vec());
+                    worker.tools = sweep_tools(&hits);
+                    worker.hooks = await_hooks_used(wait.clone(), used);
+                    let state = run_until_stop(&mut worker, &case).expect("resume");
+                    assert!(
+                        state.epoch > epoch,
+                        "k={k}: epoch {:?} then {:?}",
+                        epoch,
+                        state.epoch
+                    );
+                    state
+                }
+                Err(err) => panic!("k={k}: {err}"),
+            };
+            let log = ready(worker.journal.read(&case.run, Seq::new(0))).unwrap();
+            fold(&case.run, &log).expect("fold after resume");
+            assert_eq!(hits.load(Ordering::Relaxed), 1, "k={k}");
+            assert_eq!(
+                (state.state, state.stop, answer(&state).as_deref()),
+                (want.state, want.stop, answer(&want).as_deref()),
+                "k={k}"
+            );
+            if k == once_cut {
+                assert!(
+                    log.iter()
+                        .any(|rec| matches!(rec.event, Event::ToolLost { .. })),
+                    "k={k}: ToolStarted without ToolDone must record ToolLost"
+                );
+            } else {
+                assert_eq!(&state.history, &want.history, "k={k}");
+            }
+        }
     }
 }
