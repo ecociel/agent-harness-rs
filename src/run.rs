@@ -8,10 +8,10 @@
 //! `start_background` is a runner builtin. When the pin lists it, the model
 //! sees its spec. The runner starts the child, then appends `ChildSpawned`
 //! with `ToolDone` in one parent write. The child inherits that pin, so
-//! nesting stays unbounded until the depth and fan-out caps. `steer` records
-//! `ChildSteered` and signals the child's user wait. `cancel_child` records
-//! `ChildCancelRequested` and writes `RunStopping` on the child, including
-//! after the parent has ended.
+//! nesting stays unbounded until the depth and fan-out caps. `steer` resolves
+//! a user wait first, then records `ChildSteered` and signals that wait.
+//! `cancel_child` records `ChildCancelRequested` only when `RunStopping` is
+//! legal on the child, including after the parent has ended.
 //!
 //! A `Conflict` folds the records that won the seq, then retries the same
 //! events and idem key when each one is still legal. An event that is no
@@ -163,6 +163,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
         match self.write(state, epoch, key.clone(), event.clone()).await {
             Ok(state) => Ok(state),
             Err(crate::HarnessError::Idempotency) => self.load(run).await,
+            // An unclaimed child's journal epoch is the parent's claim; fold
+            // keeps state.epoch at 0 until RunClaimed. One retry at the fenced
+            // epoch is enough: the only writer that bumps past that is a claim.
             Err(crate::HarnessError::Fenced(epoch)) => {
                 let state = self.load(run).await?;
                 self.write(state, epoch, key, event).await
@@ -171,38 +174,65 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
         }
     }
 
-    /// Records `ChildSteered` on the parent, then delivers `message` with [`Self::signal`].
+    /// Resolves a user wait on `child`, records `ChildSteered`, then signals.
     ///
-    /// The child must be parked on `Wait::User`, or already hold the same signal.
-    /// Delivering that signal again is `Ok` and does not append a second resolution.
+    /// Writes nothing when `child` is not this parent's child or has no matching
+    /// wait. Re-delivering the same signal is `Ok` and appends no second resolution.
     pub async fn steer(
         &mut self,
         parent: &RunId,
         child: &RunId,
         message: &str,
     ) -> Result<RunState, crate::HarnessError> {
+        self.require_child(parent, child).await?;
+        let wait = self.steer_target(child, message).await?;
         let state = self
             .record_child_fact(
                 parent,
-                IdemKey::new(format!("{parent}:steer:{child}:{message}")),
+                IdemKey::new(format!("{parent}:steer:{child}:{}", wait.as_str())),
                 Event::ChildSteered {
                     child: child.clone(),
                     message: message.to_owned(),
                 },
             )
             .await?;
-        self.deliver_steer(child, message).await?;
+        let signal = Signal {
+            value: Some(message.to_owned()),
+            ..Signal::default()
+        };
+        self.signal(child, &wait, signal).await?;
         Ok(state)
     }
 
-    /// Records `ChildCancelRequested` on the parent and `RunStopping` on the child.
+    /// Records `ChildCancelRequested` then `RunStopping` on a live child of `parent`.
     ///
-    /// A terminal parent stays terminal. The child still receives the cancel.
+    /// A terminal child returns the parent unchanged and writes nothing.
     pub async fn cancel_child(
         &mut self,
         parent: &RunId,
         child: &RunId,
     ) -> Result<RunState, crate::HarnessError> {
+        let child_state = self.require_child(parent, child).await?;
+        let stopping = Event::RunStopping {
+            reason: StopReason::Cancelled,
+            hook: None,
+        };
+        if !legal(child_state.state, &stopping) {
+            return if matches!(
+                child_state.state,
+                crate::State::Done
+                    | crate::State::Stopped
+                    | crate::State::Failed
+                    | crate::State::Closing
+            ) {
+                self.load(parent).await
+            } else {
+                Err(crate::HarnessError::IllegalTransition {
+                    from: child_state.state,
+                    event: stopping.kind().as_str(),
+                })
+            };
+        }
         let state = self
             .record_child_fact(
                 parent,
@@ -214,6 +244,23 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
             .await?;
         self.cancel(child).await?;
         Ok(state)
+    }
+
+    async fn require_child(
+        &self,
+        parent: &RunId,
+        child: &RunId,
+    ) -> Result<RunState, crate::HarnessError> {
+        let state = self.load(child).await?;
+        if state
+            .parent
+            .as_ref()
+            .is_some_and(|link| &link.run == parent)
+        {
+            Ok(state)
+        } else {
+            Err(crate::HarnessError::NotAChild)
+        }
     }
 
     async fn record_child_fact(
@@ -237,11 +284,11 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
         }
     }
 
-    async fn deliver_steer(
-        &mut self,
+    async fn steer_target(
+        &self,
         child: &RunId,
         message: &str,
-    ) -> Result<RunState, crate::HarnessError> {
+    ) -> Result<WaitId, crate::HarnessError> {
         let signal = Signal {
             value: Some(message.to_owned()),
             ..Signal::default()
@@ -251,16 +298,16 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
             Wait::User { id } => Some(id.clone()),
             _ => None,
         }) {
-            return self.signal(child, &id, signal).await;
+            return Ok(id);
         }
         let logged = self.journal.read(child, Seq::new(0)).await?;
-        let Some(id) = logged.iter().find_map(|rec| match &rec.event {
-            Event::WaitResolved { wait, signal: prev } if prev == &signal => Some(wait.clone()),
-            _ => None,
-        }) else {
-            return Err(crate::HarnessError::StaleSignal);
-        };
-        self.signal(child, &id, signal).await
+        logged
+            .iter()
+            .find_map(|rec| match &rec.event {
+                Event::WaitResolved { wait, signal: prev } if prev == &signal => Some(wait.clone()),
+                _ => None,
+            })
+            .ok_or(crate::HarnessError::StaleSignal)
     }
 
     async fn drive(
@@ -2285,6 +2332,24 @@ mod tests {
         }
     }
 
+    struct AwaitSeq {
+        name: &'static str,
+        n: AtomicUsize,
+    }
+
+    impl Hooks for AwaitSeq {
+        fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
+            (call.name == self.name).then(|| {
+                let n = self.n.fetch_add(1, Ordering::Relaxed);
+                Decision::Await {
+                    wait: Wait::User {
+                        id: WaitId::new(format!("user-{n}")),
+                    },
+                }
+            })
+        }
+    }
+
     fn count_kind(log: &[Recorded], kind: EventKind) -> usize {
         log.iter().filter(|rec| rec.event.kind() == kind).count()
     }
@@ -2398,6 +2463,130 @@ mod tests {
                 1,
                 1
             )
+        );
+    }
+
+    #[test]
+    fn steer_writes_nothing_for_a_foreign_or_unready_child() {
+        let mut worker = background_agent(
+            MemJournal::new(),
+            vec![Ok(spawn_call("c1", "look")), Ok(text("parent"))],
+        );
+        let input = input_background("parent");
+        let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+            panic!("parent did not finish");
+        };
+        let child = RunId::new("child:parent:c1");
+        let foreign = ready(worker.steer(&input.run, &RunId::new("child:other:c1"), "x"));
+        let unready = ready(worker.steer(&input.run, &child, "x"));
+        let parent_log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        assert_eq!(
+            (
+                foreign.unwrap_err().to_string(),
+                matches!(unready, Err(HarnessError::StaleSignal)),
+                count_kind(&parent_log, EventKind::ChildSteered),
+            ),
+            ("run is not a child of parent".into(), true, 0)
+        );
+    }
+
+    #[test]
+    fn two_steers_with_the_same_message_on_successive_waits() {
+        let mut tools = ToolRegistry::new();
+        tools
+            .add(Box::new(Once(Arc::new(AtomicUsize::new(0)))))
+            .unwrap();
+        let mut hooks = HookList::new();
+        hooks.push(
+            "await-grep",
+            AwaitSeq {
+                name: "grep",
+                n: AtomicUsize::new(0),
+            },
+        );
+        let mut worker = Agent {
+            journal: MemJournal::new(),
+            model: ScriptedProvider::new(vec![
+                Ok(spawn_call("c1", "look")),
+                Ok(text("parent")),
+                Ok(call("c1", "grep")),
+                Ok(call("c2", "grep")),
+                Ok(text("after")),
+            ]),
+            tools,
+            hooks,
+            clock: Manual(Mutex::new(Timestamp::new(0))),
+            waker: NoopWaker,
+            sinks: Vec::new(),
+        };
+        let input = input_background("parent");
+        let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+            panic!("parent did not finish");
+        };
+        let child = RunId::new("child:parent:c1");
+        assert!(matches!(
+            ready(worker.run_child(&child)).unwrap(),
+            Outcome::Parked(_)
+        ));
+        ready(worker.steer(&input.run, &child, "continue")).unwrap();
+        assert!(matches!(
+            ready(worker.run_child(&child)).unwrap(),
+            Outcome::Parked(_)
+        ));
+        ready(worker.steer(&input.run, &child, "continue")).unwrap();
+        let Outcome::Done(ended) = ready(worker.run_child(&child)).unwrap() else {
+            panic!("child did not finish");
+        };
+        let parent_log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let resolved = ready(worker.journal.read(&child, Seq::new(0)))
+            .unwrap()
+            .iter()
+            .filter(|rec| {
+                matches!(
+                    &rec.event,
+                    Event::WaitResolved { signal, .. }
+                        if signal.value.as_deref() == Some("continue")
+                )
+            })
+            .count();
+        assert_eq!(
+            (
+                count_kind(&parent_log, EventKind::ChildSteered),
+                resolved,
+                ended.state,
+                answer(&ended).as_deref(),
+            ),
+            (2, 2, State::Done, Some("after"))
+        );
+    }
+
+    #[test]
+    fn cancel_of_a_finished_child_writes_nothing_on_the_parent() {
+        let mut worker = background_agent(
+            MemJournal::new(),
+            vec![
+                Ok(spawn_call("c1", "look")),
+                Ok(text("parent")),
+                Ok(text("child")),
+            ],
+        );
+        let input = input_background("parent");
+        let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+            panic!("parent did not finish");
+        };
+        let child = RunId::new("child:parent:c1");
+        let Outcome::Done(_) = ready(worker.run_child(&child)).unwrap() else {
+            panic!("child did not finish");
+        };
+        let parent = ready(worker.cancel_child(&input.run, &child)).unwrap();
+        let parent_log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        assert_eq!(
+            (
+                parent.state,
+                count_kind(&parent_log, EventKind::ChildCancelRequested),
+                completions(&parent_log),
+            ),
+            (State::Done, 0, 1)
         );
     }
 }
