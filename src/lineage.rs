@@ -3,12 +3,15 @@
 //! `call` is the tool [`CallId`]. The same call always names the same child.
 //! The id uses no clock and no randomness. Only the child's journal is written
 //! here. The runner records `ChildSpawned` on the parent.
+//!
+//! [`orphan_children`] is a pure scan over run ids the host already lists. A
+//! child with `RunStarted.parent` set that is not terminal is due for resume.
 
 use std::future::Future;
 
 use crate::{
     CallId, ChildKey, ChildTask, Epoch, Event, HarnessError, IdemKey, Journal, Message, ParentRef,
-    Pin, Role, RunId, RunInput, Seq, Timestamp,
+    Pin, Role, RunId, RunInput, Seq, State, Timestamp, fold,
 };
 
 /// The child run a spawn of `call` under `parent` always reaches.
@@ -82,6 +85,33 @@ pub trait LineageReader: Journal {
         &self,
         parent: &RunId,
     ) -> impl Future<Output = Result<Vec<RunId>, HarnessError>> + Send;
+}
+
+/// Non-terminal runs whose `RunStarted` named a parent.
+///
+/// The host passes every run id it can see (for example [`crate::MemJournal::run_ids`]).
+/// This function does not discover runs. A Postgres journal will plug the same
+/// scan into its own listing later.
+pub async fn orphan_children<J: Journal>(
+    journal: &J,
+    runs: &[RunId],
+) -> Result<Vec<RunId>, HarnessError> {
+    let mut orphans = Vec::new();
+    for run in runs {
+        let log = journal.read(run, Seq::new(0)).await?;
+        let state = fold(run, &log)?;
+        if state.parent.is_none() {
+            continue;
+        }
+        if matches!(
+            state.state,
+            State::Done | State::Stopped | State::Failed | State::Start
+        ) {
+            continue;
+        }
+        orphans.push(run.clone());
+    }
+    Ok(orphans)
 }
 
 #[cfg(test)]
