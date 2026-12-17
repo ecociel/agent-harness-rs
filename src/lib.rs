@@ -43,8 +43,8 @@ pub use model::{
 };
 pub use next::{Step, next};
 pub use redact::{
-    MemVault, PseudonymError, Pseudonymizer, RedactError, Redacted, TenantKey, Token, Vault,
-    VaultError, redact, redact_json,
+    Finders, MemVault, PseudonymError, Pseudonymizer, RedactError, Redacted, TenantKey, Term,
+    Token, Vault, VaultError, redact, redact_json,
 };
 pub use run::{Agent, Clock, Input, Outcome, START_BACKGROUND};
 pub use sink::{EventSink, observe};

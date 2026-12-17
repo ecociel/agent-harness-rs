@@ -4,6 +4,7 @@
 //! number. `redact` returns the rewritten text and the rule names that hit.
 //! A compile error is [`RedactError`] and carries no source text.
 
+mod finder;
 mod pseudonym;
 mod vault;
 
@@ -12,6 +13,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::Value;
 
+pub use finder::{Finders, Term};
 pub use pseudonym::{PseudonymError, Pseudonymizer, TenantKey};
 pub use vault::{MemVault, Token, Vault, VaultError};
 
@@ -24,13 +26,16 @@ pub enum RedactError {
     /// `key` is the redacted form. The source keys are not in this error.
     #[error("redaction failed: duplicate key {key}")]
     DuplicateKey { key: String },
+    /// `class` is the caller-supplied name. The source text is not in this error.
+    #[error("finder class {class} must be 1 to 64 runes with no space or colon")]
+    FinderClass { class: String },
 }
 
 /// One pass of [`redact`]. `rules` lists each replacement, left to right.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Redacted {
     pub text: String,
-    pub rules: Vec<&'static str>,
+    pub rules: Vec<String>,
 }
 
 /// Declaration order is the tie-break. An earlier class wins an equal-length overlap.
@@ -91,18 +96,27 @@ struct Rule {
     check: fn(&str) -> bool,
 }
 
+pub(crate) enum Source {
+    Rule(Class),
+    Term { class: String, canonical: String },
+}
+
 pub(crate) struct Hit {
     pub(crate) start: usize,
     pub(crate) end: usize,
-    pub(crate) class: Class,
+    pub(crate) source: Source,
 }
 
 /// Rewrites credentials and PII in `text`.
 pub fn redact(text: &str) -> Result<Redacted, RedactError> {
-    let hits = select(text)?;
+    apply_text(text, None)
+}
+
+pub(crate) fn apply_text(text: &str, finders: Option<&Finders>) -> Result<Redacted, RedactError> {
+    let hits = select_in(text, finders)?;
     let pieces: Vec<String> = hits
         .iter()
-        .map(|hit| format!("[redacted:{}]", hit.class.name()))
+        .map(|hit| format!("[redacted:{}]", hit.name()))
         .collect();
     Ok(splice(text, &hits, &pieces))
 }
@@ -111,29 +125,33 @@ pub fn redact(text: &str) -> Result<Redacted, RedactError> {
 ///
 /// On error `value` is unchanged, so a failure cannot publish a half-redacted tree.
 pub fn redact_json(value: &mut Value) -> Result<(), RedactError> {
+    apply_json(value, None)
+}
+
+pub(crate) fn apply_json(value: &mut Value, finders: Option<&Finders>) -> Result<(), RedactError> {
     let mut copy = value.clone();
-    walk(&mut copy)?;
+    walk(&mut copy, finders)?;
     *value = copy;
     Ok(())
 }
 
-fn walk(value: &mut Value) -> Result<(), RedactError> {
-    if let Some(text) = matched_number(value)? {
+fn walk(value: &mut Value, finders: Option<&Finders>) -> Result<(), RedactError> {
+    if let Some(text) = matched_number(value, finders)? {
         *value = Value::String(text);
         return Ok(());
     }
     match value {
-        Value::String(text) => *text = redact(text)?.text,
+        Value::String(text) => *text = apply_text(text, finders)?.text,
         Value::Array(items) => {
             for item in items {
-                walk(item)?;
+                walk(item, finders)?;
             }
         }
         Value::Object(map) => {
             let old = std::mem::take(map);
             for (key, mut child) in old {
-                walk(&mut child)?;
-                let key = redact(&key)?.text;
+                walk(&mut child, finders)?;
+                let key = apply_text(&key, finders)?.text;
                 if map.contains_key(&key) {
                     return Err(RedactError::DuplicateKey { key });
                 }
@@ -145,11 +163,11 @@ fn walk(value: &mut Value) -> Result<(), RedactError> {
     Ok(())
 }
 
-fn matched_number(value: &Value) -> Result<Option<String>, RedactError> {
+fn matched_number(value: &Value, finders: Option<&Finders>) -> Result<Option<String>, RedactError> {
     let Some(number) = value.as_number() else {
         return Ok(None);
     };
-    let redacted = redact(&number.to_string())?;
+    let redacted = apply_text(&number.to_string(), finders)?;
     if redacted.rules.is_empty() {
         Ok(None)
     } else {
@@ -183,7 +201,7 @@ fn compile() -> Result<Vec<Rule>, String> {
     Ok(out)
 }
 
-pub(crate) fn select(text: &str) -> Result<Vec<Hit>, RedactError> {
+pub(crate) fn select_in(text: &str, finders: Option<&Finders>) -> Result<Vec<Hit>, RedactError> {
     let mut found = Vec::new();
     for rule in rules()? {
         for hit in rule.pattern.find_iter(text) {
@@ -193,14 +211,17 @@ pub(crate) fn select(text: &str) -> Result<Vec<Hit>, RedactError> {
             found.push(Hit {
                 start: hit.start(),
                 end: hit.end(),
-                class: rule.class,
+                source: Source::Rule(rule.class),
             });
         }
+    }
+    if let Some(finders) = finders {
+        found.extend(finders.hits(text));
     }
     found.sort_by(|a, b| {
         b.len()
             .cmp(&a.len())
-            .then(a.class.cmp(&b.class))
+            .then(cmp_source(a, b))
             .then(a.start.cmp(&b.start))
     });
     let mut chosen = Vec::new();
@@ -224,7 +245,7 @@ pub(crate) fn splice(text: &str, hits: &[Hit], pieces: &[String]) -> Redacted {
     for (hit, piece) in hits.iter().zip(pieces) {
         text_out.push_str(&text[cursor..hit.start]);
         text_out.push_str(piece);
-        rules_hit.push(hit.class.name());
+        rules_hit.push(hit.name().to_owned());
         cursor = hit.end;
     }
     text_out.push_str(&text[cursor..]);
@@ -237,6 +258,22 @@ pub(crate) fn splice(text: &str, hits: &[Hit], pieces: &[String]) -> Redacted {
 impl Hit {
     fn len(&self) -> usize {
         self.end - self.start
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        match &self.source {
+            Source::Rule(class) => class.name(),
+            Source::Term { class, .. } => class,
+        }
+    }
+}
+
+fn cmp_source(a: &Hit, b: &Hit) -> std::cmp::Ordering {
+    match (&a.source, &b.source) {
+        (Source::Rule(left), Source::Rule(right)) => left.cmp(right),
+        (Source::Rule(_), Source::Term { .. }) => std::cmp::Ordering::Less,
+        (Source::Term { .. }, Source::Rule(_)) => std::cmp::Ordering::Greater,
+        (Source::Term { class: left, .. }, Source::Term { class: right, .. }) => left.cmp(right),
     }
 }
 
@@ -460,10 +497,10 @@ mod tests {
     fn two_hits_keep_both_names_in_order() {
         let got = redact("ada@b.ch and sk-1234567890abcdef").unwrap();
         assert_eq!(
-            (got.text.as_str(), got.rules.as_slice()),
+            (got.text.as_str(), got.rules.join(" ")),
             (
                 "[redacted:email] and [redacted:api_key]",
-                ["email", "api_key"].as_slice()
+                "email api_key".to_owned()
             )
         );
     }
