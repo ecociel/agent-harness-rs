@@ -65,6 +65,12 @@ impl MemJournal {
         Self::default()
     }
 
+    /// Run ids present in this journal, sorted. Hosts with durable journals
+    /// supply their own listing; this is the in-memory seam for tests.
+    pub fn run_ids(&self) -> Vec<RunId> {
+        self.lock().keys().cloned().collect()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<RunId, Log>> {
         self.runs.lock().unwrap_or_else(|p| p.into_inner())
     }

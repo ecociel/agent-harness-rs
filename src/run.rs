@@ -4,15 +4,26 @@
 //! returns [`Outcome::Parked`] unless a timer wait is due, in which case the
 //! runner records `WaitResolved`. `signal` and `cancel` append with stable
 //! keys. `ToolStarted` is journaled before the tool runs.
+//!
+//! `start_background` is a runner builtin. When the pin lists it, the model
+//! sees its spec. The runner starts the child, then appends `ChildSpawned`
+//! with `ToolDone` in one parent write. The child inherits that pin, so
+//! nesting stays unbounded until the depth and fan-out caps in slice 17.
 
 use std::future::Future;
 
+use serde_json::json;
+
+use crate::tool::{Effect, Risk, ToolSpec};
 use crate::{
-    CallId, Decision, Epoch, Event, EventKind, EventSink, HookList, IdemKey, Journal, Message,
-    ModelProvider, Pin, Recorded, Recovery, Request, Role, RunId, RunInput, RunState, Seq, Signal,
-    Step, StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Verdict, Wait, WaitId, fold,
-    fold_one, legal, next, observe,
+    CallId, ChildTask, Decision, Epoch, Event, EventKind, EventSink, HookList, IdemKey, Journal,
+    Message, ModelProvider, Pin, Recorded, Recovery, Request, Role, RunId, RunInput, RunState, Seq,
+    Signal, Started, Step, StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Verdict,
+    Wait, WaitId, fold, fold_one, legal, next, observe, start_child,
 };
+
+/// Builtin that starts a durable child. Enabled when `Pin.tools` has this key.
+pub const START_BACKGROUND: &str = "start_background";
 
 /// Time for `Sleep`. The future is ready immediately for a test clock.
 /// `Park` does not call this.
@@ -51,6 +62,21 @@ impl<J: Journal, M: ModelProvider, C: Clock> Agent<J, M, C> {
     /// Runs until the run ends or parks.
     pub async fn run(&mut self, input: &Input) -> Result<Outcome, crate::HarnessError> {
         self.drive(input, u32::MAX).await
+    }
+
+    /// Advances a child by id. The host schedules; this reuses [`Self::run`].
+    pub async fn run_child(&mut self, child: &RunId) -> Result<Outcome, crate::HarnessError> {
+        let state = self.load(child).await?;
+        let pin = state
+            .pin
+            .clone()
+            .ok_or_else(|| crate::HarnessError::Unavailable("child has no pin".into()))?;
+        self.run(&Input {
+            run: child.clone(),
+            input: RunInput::default(),
+            pin,
+        })
+        .await
     }
 
     /// Resolves an open wait and continues the run to its next stop.
@@ -194,14 +220,24 @@ impl<J: Journal, M: ModelProvider, C: Clock> Agent<J, M, C> {
 
     async fn write(
         &mut self,
-        mut state: RunState,
+        state: RunState,
         epoch: Epoch,
         key: IdemKey,
         event: Event,
     ) -> Result<RunState, crate::HarnessError> {
+        self.write_batch(state, epoch, key, &[event]).await
+    }
+
+    async fn write_batch(
+        &mut self,
+        mut state: RunState,
+        epoch: Epoch,
+        key: IdemKey,
+        events: &[Event],
+    ) -> Result<RunState, crate::HarnessError> {
         let expected = state.seq;
         self.journal
-            .append(&state.id, expected, epoch, &key, self.clock.now(), &[event])
+            .append(&state.id, expected, epoch, &key, self.clock.now(), events)
             .await?;
         let fresh = self.journal.read(&state.id, expected).await?;
         emit(&mut self.sinks, &fresh);
@@ -334,7 +370,7 @@ impl<J: Journal, M: ModelProvider, C: Clock> Agent<J, M, C> {
         // have is a deny the model can see. An allowed name is `Allow`.
         let event = match self.hooks.before_tool(&state, &call) {
             Some(event) => event,
-            None if self.tools.get(&call.name).is_none() => Event::ToolGated {
+            None if !self.knows_tool(&state, &call.name) => Event::ToolGated {
                 call: id,
                 decision: Decision::Deny {
                     reason: format!("unknown tool: {}", call.name),
@@ -361,6 +397,9 @@ impl<J: Journal, M: ModelProvider, C: Clock> Agent<J, M, C> {
     ) -> Result<(), crate::HarnessError> {
         let id = required(calls)?;
         let call = find_call(&state, &id)?;
+        if call.name == START_BACKGROUND {
+            return self.execute_background(state, epoch, &id, &call).await;
+        }
         let effect = self
             .tools
             .get(&call.name)
@@ -391,6 +430,75 @@ impl<J: Journal, M: ModelProvider, C: Clock> Agent<J, M, C> {
         Ok(())
     }
 
+    async fn execute_background(
+        &mut self,
+        state: RunState,
+        epoch: Epoch,
+        id: &CallId,
+        call: &ToolCall,
+    ) -> Result<(), crate::HarnessError> {
+        let pin = state
+            .pin
+            .clone()
+            .ok_or_else(|| crate::HarnessError::Unavailable("run has no pin".into()))?;
+        if !pin.tools.contains_key(START_BACKGROUND) {
+            return Err(crate::HarnessError::Unavailable(
+                "start_background is not pinned".into(),
+            ));
+        }
+        let Some(task) = child_task(&call.arguments) else {
+            let mut outcome = ToolOutcome::Failed {
+                message: "start_background requires prompt".into(),
+            };
+            self.hooks.after_tool(&state, call, &mut outcome);
+            self.record(
+                state,
+                epoch,
+                Event::ToolDone {
+                    call: id.clone(),
+                    outcome,
+                },
+            )
+            .await?;
+            return Ok(());
+        };
+        let key = tool_key(&state.id, id);
+        let started = Event::ToolStarted {
+            call: id.clone(),
+            effect: Effect::Idempotent,
+            key: key.clone(),
+        };
+        let state = self.record(state, epoch, started).await?;
+        let Started { child, spawned } = start_child(
+            &self.journal,
+            &state.id,
+            epoch,
+            id,
+            &task,
+            &pin,
+            self.clock.now(),
+        )
+        .await?;
+        let mut outcome = ToolOutcome::Ok {
+            content: child.as_str().to_owned(),
+        };
+        self.hooks.after_tool(&state, call, &mut outcome);
+        let done = Event::ToolDone {
+            call: id.clone(),
+            outcome,
+        };
+        self.write_batch(state, epoch, key, &[spawned, done])
+            .await?;
+        Ok(())
+    }
+
+    fn knows_tool(&self, state: &RunState, name: &str) -> bool {
+        if name == START_BACKGROUND {
+            return background_enabled(state);
+        }
+        self.tools.get(name).is_some()
+    }
+
     fn request(&self, state: &RunState, model: &str) -> Request {
         let mut messages = Vec::new();
         if let Some(pin) = state
@@ -401,14 +509,46 @@ impl<J: Journal, M: ModelProvider, C: Clock> Agent<J, M, C> {
             messages.push(message(Role::System, pin.instructions.clone()));
         }
         messages.extend(state.history.iter().cloned());
+        let mut tools: Vec<_> = self.tools.specs().map(|spec| spec.model_spec()).collect();
+        if background_enabled(state) {
+            tools.push(background_spec().model_spec());
+        }
         Request {
             model: model.to_owned(),
             messages,
-            tools: self.tools.specs().map(|spec| spec.model_spec()).collect(),
+            tools,
             max_tokens: state.pin.as_ref().and_then(|pin| pin.max_tokens),
             temperature: state.pin.as_ref().and_then(|pin| pin.temperature),
         }
     }
+}
+
+fn background_enabled(state: &RunState) -> bool {
+    state
+        .pin
+        .as_ref()
+        .is_some_and(|pin| pin.tools.contains_key(START_BACKGROUND))
+}
+
+fn background_spec() -> ToolSpec {
+    ToolSpec {
+        name: START_BACKGROUND.into(),
+        description: "Start a background child run.".into(),
+        parameters: Some(json!({
+            "type": "object",
+            "properties": { "prompt": { "type": "string" } },
+            "required": ["prompt"]
+        })),
+        risk: Risk::Write,
+        effect: Effect::Idempotent,
+    }
+}
+
+fn child_task(args: &serde_json::Value) -> Option<ChildTask> {
+    let prompt = args.get("prompt").and_then(|value| value.as_str())?;
+    Some(ChildTask {
+        prompt: prompt.to_owned(),
+    })
 }
 
 fn emit<'a>(sinks: &'a mut [Box<dyn EventSink>], recorded: &[Recorded]) {
@@ -1312,5 +1452,299 @@ mod tests {
                 assert_eq!(&state.history, &want.history, "k={k}");
             }
         }
+    }
+
+    fn pin_background() -> Pin {
+        let mut pin = pin();
+        pin.tools.insert(START_BACKGROUND.into(), "builtin".into());
+        pin
+    }
+
+    fn input_background(run: &str) -> Input {
+        Input {
+            run: RunId::new(run),
+            input: RunInput {
+                messages: vec![message(Role::User, "hi".into())],
+            },
+            pin: pin_background(),
+        }
+    }
+
+    fn spawn_call(id: &str, prompt: &str) -> Response {
+        Response {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: CallId::new(id),
+                name: START_BACKGROUND.into(),
+                arguments: serde_json::json!({ "prompt": prompt }),
+            }],
+            finish: FinishReason::ToolCalls,
+            usage: Usage::default(),
+            opaque: None,
+            source: None,
+        }
+    }
+
+    fn background_agent(
+        journal: MemJournal,
+        replies: Vec<Result<Response, ModelError>>,
+    ) -> Agent<MemJournal, ScriptedProvider, Manual> {
+        Agent {
+            journal,
+            model: ScriptedProvider::new(replies),
+            tools: ToolRegistry::new(),
+            hooks: HookList::new(),
+            clock: Manual(Mutex::new(Timestamp::new(0))),
+            sinks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn start_background_spawns_and_the_parent_finishes() {
+        let mut worker = background_agent(
+            MemJournal::new(),
+            vec![Ok(spawn_call("c1", "look")), Ok(text("done"))],
+        );
+        let input = input_background("parent");
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("parent did not finish");
+        };
+        assert_eq!(state.state, State::Done);
+        let child = RunId::new("child:parent:c1");
+        assert!(state.children.contains_key(&child));
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let spawned = log
+            .iter()
+            .filter(|rec| matches!(rec.event, Event::ChildSpawned { .. }))
+            .count();
+        let done = log.iter().any(|rec| {
+            matches!(
+                &rec.event,
+                Event::ToolDone {
+                    call,
+                    outcome: ToolOutcome::Ok { content }
+                } if call.as_str() == "c1" && content == child.as_str()
+            )
+        });
+        assert_eq!((spawned, done), (1, true));
+        let batch = log.windows(2).any(|pair| {
+            matches!(pair[0].event, Event::ChildSpawned { .. })
+                && matches!(pair[1].event, Event::ToolDone { .. })
+                && pair[0].seq.as_u64() + 1 == pair[1].seq.as_u64()
+        });
+        assert!(batch, "ChildSpawned and ToolDone must share one append");
+        let child_log = ready(worker.journal.read(&child, Seq::new(0))).unwrap();
+        assert_eq!(child_log.len(), 1);
+        assert!(matches!(
+            &child_log[0].event,
+            Event::RunStarted { parent: Some(p), .. } if p.run == input.run
+        ));
+    }
+
+    #[test]
+    fn a_killed_child_resumes_to_the_same_end() {
+        let mut clean = background_agent(
+            MemJournal::new(),
+            vec![
+                Ok(spawn_call("c1", "look")),
+                Ok(text("parent-done")),
+                Ok(text("child-done")),
+            ],
+        );
+        let parent = input_background("parent");
+        ready(clean.run(&parent)).unwrap();
+        let child = RunId::new("child:parent:c1");
+        let Outcome::Done(want) = ready(clean.run_child(&child)).unwrap() else {
+            panic!("clean child did not finish");
+        };
+        assert_eq!(answer(&want).as_deref(), Some("child-done"));
+
+        struct CrashOn {
+            inner: MemJournal,
+            target: RunId,
+            left: Mutex<Option<usize>>,
+        }
+
+        impl Journal for CrashOn {
+            fn append(
+                &self,
+                run: &RunId,
+                expected: Seq,
+                epoch: Epoch,
+                idem: &IdemKey,
+                at: Timestamp,
+                events: &[Event],
+            ) -> impl Future<Output = Result<Seq, HarnessError>> + Send {
+                let outcome = (|| {
+                    if run == &self.target {
+                        let started = !ready(self.inner.read(run, Seq::new(0)))?.is_empty();
+                        if started {
+                            let mut left = self.left.lock().unwrap();
+                            if matches!(*left, Some(0)) {
+                                return Err(HarnessError::Unavailable("crash".into()));
+                            }
+                            let seq =
+                                ready(self.inner.append(run, expected, epoch, idem, at, events))?;
+                            if let Some(n) = left.as_mut() {
+                                *n -= 1;
+                            }
+                            return Ok(seq);
+                        }
+                    }
+                    ready(self.inner.append(run, expected, epoch, idem, at, events))
+                })();
+                std::future::ready(outcome)
+            }
+
+            fn read(
+                &self,
+                run: &RunId,
+                after: Seq,
+            ) -> impl Future<Output = Result<Vec<Recorded>, HarnessError>> + Send {
+                self.inner.read(run, after)
+            }
+        }
+
+        let want_log = ready(clean.journal.read(&child, Seq::new(0))).unwrap();
+        // Crash after the durable start, on each later child append.
+        let n = want_log.len().saturating_sub(1);
+        for k in 0..n {
+            let journal = CrashOn {
+                inner: MemJournal::new(),
+                target: child.clone(),
+                left: Mutex::new(Some(k)),
+            };
+            let mut child_replies = vec![Ok(spawn_call("c1", "look")), Ok(text("parent-done"))];
+            child_replies.extend((0..8).map(|_| Ok(text("child-done"))));
+            let mut worker = Agent {
+                journal,
+                model: ScriptedProvider::new(child_replies),
+                tools: ToolRegistry::new(),
+                hooks: HookList::new(),
+                clock: Manual(Mutex::new(Timestamp::new(0))),
+                sinks: Vec::new(),
+            };
+            ready(worker.run(&parent)).unwrap();
+            let first = ready(worker.run_child(&child));
+            assert!(first.is_err(), "k={k}");
+            *worker.journal.left.lock().unwrap() = None;
+            let Outcome::Done(state) = ready(worker.run_child(&child)).unwrap() else {
+                panic!("k={k}: resume did not finish");
+            };
+            assert_eq!(
+                (state.state, answer(&state).as_deref()),
+                (want.state, answer(&want).as_deref()),
+                "k={k}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_crash_before_the_parent_spawn_record_retries() {
+        // Appends before the [ChildSpawned, ToolDone] batch: claim, start,
+        // model start/done, gate, tool start, then the child RunStarted.
+        let journal = CrashJournal::after(7);
+        let mut worker = Agent {
+            journal,
+            model: ScriptedProvider::new(vec![Ok(spawn_call("c1", "look")), Ok(text("done"))]),
+            tools: ToolRegistry::new(),
+            hooks: HookList::new(),
+            clock: Manual(Mutex::new(Timestamp::new(0))),
+            sinks: Vec::new(),
+        };
+        let input = input_background("parent");
+        assert!(ready(worker.run(&input)).is_err());
+        let child = RunId::new("child:parent:c1");
+        assert_eq!(
+            ready(worker.journal.read(&child, Seq::new(0)))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            ready(worker.journal.read(&input.run, Seq::new(0)))
+                .unwrap()
+                .iter()
+                .all(|rec| !matches!(rec.event, Event::ChildSpawned { .. }))
+        );
+        worker.journal.clear();
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("resume did not finish");
+        };
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let spawned = log
+            .iter()
+            .filter(|rec| matches!(rec.event, Event::ChildSpawned { .. }))
+            .count();
+        let child_starts = ready(worker.journal.read(&child, Seq::new(0)))
+            .unwrap()
+            .iter()
+            .filter(|rec| matches!(rec.event, Event::RunStarted { .. }))
+            .count();
+        assert_eq!((spawned, child_starts, state.children.len()), (1, 1, 1));
+    }
+
+    #[test]
+    fn a_call_without_a_prompt_fails_the_tool_and_starts_no_child() {
+        let bad = Response {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: CallId::new("c1"),
+                name: START_BACKGROUND.into(),
+                arguments: serde_json::json!({}),
+            }],
+            finish: FinishReason::ToolCalls,
+            usage: Usage::default(),
+            opaque: None,
+            source: None,
+        };
+        let mut worker = background_agent(MemJournal::new(), vec![Ok(bad), Ok(text("done"))]);
+        let input = input_background("parent");
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("parent did not finish");
+        };
+        assert_eq!(state.state, State::Done);
+        assert!(state.children.is_empty());
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        assert!(
+            log.iter()
+                .all(|rec| !matches!(rec.event, Event::ToolStarted { .. }))
+        );
+        assert!(log.iter().any(|rec| matches!(
+            &rec.event,
+            Event::ToolDone {
+                outcome: ToolOutcome::Failed { message },
+                ..
+            } if message == "start_background requires prompt"
+        )));
+        assert_eq!(worker.journal.run_ids(), vec![input.run]);
+    }
+
+    #[test]
+    fn the_sweep_finds_an_unfinished_child() {
+        let mut worker = background_agent(
+            MemJournal::new(),
+            vec![
+                Ok(spawn_call("c1", "look")),
+                Ok(text("done")),
+                Ok(text("child-done")),
+            ],
+        );
+        let input = input_background("parent");
+        ready(worker.run(&input)).unwrap();
+        let child = RunId::new("child:parent:c1");
+        let unfinished = ready(crate::unfinished_children(
+            &worker.journal,
+            &worker.journal.run_ids(),
+        ))
+        .unwrap();
+        assert_eq!(unfinished, vec![child.clone()]);
+        ready(worker.run_child(&child)).unwrap();
+        let after = ready(crate::unfinished_children(
+            &worker.journal,
+            &worker.journal.run_ids(),
+        ))
+        .unwrap();
+        assert!(after.is_empty());
     }
 }
