@@ -128,6 +128,8 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Compose, E::ModelStarted, &[S::Model]),
     (S::Compose, E::ChildSpawned, &[S::Compose]),
     (S::Compose, E::ChildCompleted, &[S::Compose]),
+    (S::Compose, E::ChildSteered, &[S::Compose]),
+    (S::Compose, E::ChildCancelRequested, &[S::Compose]),
     (S::Compose, E::RunClaimed, &[S::Compose]),
     (S::Compose, E::RunStopping, &[S::Closing]),
 
@@ -135,11 +137,15 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Model, E::ModelFailed, &[S::Compose, S::Suspended, S::Closing]),
     (S::Model, E::ModelLost, &[S::Compose]),
     (S::Model, E::ChildCompleted, &[S::Model]),
+    (S::Model, E::ChildSteered, &[S::Model]),
+    (S::Model, E::ChildCancelRequested, &[S::Model]),
     (S::Model, E::RunClaimed, &[S::Model]),
     (S::Model, E::RunStopping, &[S::Closing]),
 
     (S::Gate, E::ToolGated, &[S::Gate, S::Tools, S::Suspended, S::Compose, S::Closing]),
     (S::Gate, E::ChildCompleted, &[S::Gate]),
+    (S::Gate, E::ChildSteered, &[S::Gate]),
+    (S::Gate, E::ChildCancelRequested, &[S::Gate]),
     (S::Gate, E::RunClaimed, &[S::Gate, S::Compose]),
     (S::Gate, E::RunStopping, &[S::Closing]),
 
@@ -148,26 +154,40 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Tools, E::ToolLost, &[S::Tools, S::Gate, S::Compose, S::Suspended]),
     (S::Tools, E::ChildSpawned, &[S::Tools]),
     (S::Tools, E::ChildCompleted, &[S::Tools]),
+    (S::Tools, E::ChildSteered, &[S::Tools]),
+    (S::Tools, E::ChildCancelRequested, &[S::Tools]),
     (S::Tools, E::RunClaimed, &[S::Tools, S::Gate, S::Compose]),
     (S::Tools, E::RunStopping, &[S::Closing]),
 
     (S::Verify, E::OutputChecked, &[S::Compose, S::Closing]),
     (S::Verify, E::ChildCompleted, &[S::Verify]),
+    (S::Verify, E::ChildSteered, &[S::Verify]),
+    (S::Verify, E::ChildCancelRequested, &[S::Verify]),
     (S::Verify, E::RunClaimed, &[S::Verify]),
     (S::Verify, E::RunStopping, &[S::Closing]),
 
     (S::Suspended, E::WaitResolved, &[S::Suspended, S::Gate, S::Tools, S::Compose]),
     (S::Suspended, E::ChildCompleted, &[S::Suspended, S::Gate, S::Tools, S::Compose]),
+    (S::Suspended, E::ChildSteered, &[S::Suspended]),
+    (S::Suspended, E::ChildCancelRequested, &[S::Suspended]),
     (S::Suspended, E::RunClaimed, &[S::Suspended]),
     (S::Suspended, E::RunStopping, &[S::Closing]),
 
     (S::Closing, E::RunEnded, &[S::Done, S::Stopped, S::Failed]),
     (S::Closing, E::ChildCompleted, &[S::Closing]),
+    (S::Closing, E::ChildSteered, &[S::Closing]),
+    (S::Closing, E::ChildCancelRequested, &[S::Closing]),
     (S::Closing, E::RunClaimed, &[S::Closing]),
 
     (S::Done, E::ChildCompleted, &[S::Done]),
+    (S::Done, E::ChildSteered, &[S::Done]),
+    (S::Done, E::ChildCancelRequested, &[S::Done]),
     (S::Stopped, E::ChildCompleted, &[S::Stopped]),
+    (S::Stopped, E::ChildSteered, &[S::Stopped]),
+    (S::Stopped, E::ChildCancelRequested, &[S::Stopped]),
     (S::Failed, E::ChildCompleted, &[S::Failed]),
+    (S::Failed, E::ChildSteered, &[S::Failed]),
+    (S::Failed, E::ChildCancelRequested, &[S::Failed]),
 ];
 
 /// True when `event` may be recorded in `from`. The destination is chosen later by fold.
@@ -215,13 +235,15 @@ mod tests {
             | E::RunStopping
             | E::RunEnded
             | E::ChildSpawned
+            | E::ChildSteered
+            | E::ChildCancelRequested
             | E::ChildCompleted => true,
-            E::ChildSteered | E::ChildCancelRequested | E::CompletionDelivered => false,
+            E::CompletionDelivered => false,
         }
     }
 
     #[test]
-    fn child_events_are_not_yet_legal_anywhere() {
+    fn child_steer_and_cancel_are_legal_after_start() {
         let kid = RunId::new("kid");
         let completion = Completion {
             child: kid.clone(),
@@ -246,27 +268,31 @@ mod tests {
                 from.as_str()
             );
         }
-        let children = [
+        for event in [
             Event::ChildSteered {
                 child: kid.clone(),
                 message: "m".into(),
             },
             Event::ChildCancelRequested { child: kid.clone() },
-            Event::CompletionDelivered {
-                child: kid,
-                completion: Seq::new(1),
-            },
-        ];
-        for event in &children {
-            assert!(!in_table(event.kind()), "{}", event.kind().as_str());
+        ] {
+            assert!(in_table(event.kind()), "{}", event.kind().as_str());
             for from in STATES {
-                assert!(
-                    !legal(from, event),
+                assert_eq!(
+                    legal(from, &event),
+                    from != S::Start,
                     "{} from {}",
                     event.kind().as_str(),
                     from.as_str()
                 );
             }
+        }
+        let delivered = Event::CompletionDelivered {
+            child: kid,
+            completion: Seq::new(1),
+        };
+        assert!(!in_table(delivered.kind()));
+        for from in STATES {
+            assert!(!legal(from, &delivered), "{}", from.as_str());
         }
         for &(_, kind, _) in EDGES {
             assert!(in_table(kind), "{}", kind.as_str());
