@@ -647,8 +647,7 @@ pub(crate) mod tests {
             started: Some(Effect::Read),
             outcome: None,
         });
-        let folded = fold_one(state, &rec(1, event)).unwrap();
-        assert!(!folded.tainted);
+        assert!(!fold_one(state, &rec(1, event)).unwrap().tainted);
     }
 
     #[test]

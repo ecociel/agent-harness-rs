@@ -858,7 +858,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             GateNow::Refuse(reason) => {
                 return self.reject_tool(state, epoch, &call, &id, &reason).await;
             }
-            GateNow::Ask => {
+            GateNow::Ask | GateNow::Halt => {
                 let Some(event) = fresh else {
                     return Ok(());
                 };
@@ -1222,6 +1222,7 @@ enum GateNow {
     Run,
     Refuse(String),
     Ask,
+    Halt,
 }
 
 /// The journaled `Allow` still runs when the hook abstains, allows, or repeats
@@ -1233,7 +1234,7 @@ fn gate_now(state: &RunState, call: &CallId, event: Option<&Event>) -> GateNow {
     match decision {
         Decision::Allow => GateNow::Run,
         Decision::Deny { reason } => GateNow::Refuse(reason.clone()),
-        Decision::Halt { .. } => GateNow::Refuse("halted".into()),
+        Decision::Halt { .. } => GateNow::Halt,
         Decision::Await { wait } => {
             let same = state
                 .calls
@@ -1836,10 +1837,18 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Allow,
+        Deny,
+        Ask,
+        Again,
+        Halt,
+    }
+
     struct TaintPolicy {
         seen: Arc<AtomicUsize>,
-        ask: bool,
-        again: bool,
+        mode: Mode,
     }
 
     impl Hooks for TaintPolicy {
@@ -1848,28 +1857,26 @@ mod tests {
             if call.name != "shell" {
                 return Some(Decision::Allow);
             }
-            if state.tainted && self.again {
-                return Some(Decision::Await {
+            let ask = || Wait::Approval {
+                id: WaitId::new("approve"),
+                call: call.id.clone(),
+            };
+            Some(match (state.tainted, self.mode) {
+                (true, Mode::Halt) => Decision::Halt {
+                    reason: StopReason::Policy,
+                },
+                (true, Mode::Again) => Decision::Await {
                     wait: Wait::Approval {
                         id: WaitId::new("again"),
                         call: call.id.clone(),
                     },
-                });
-            }
-            if state.tainted {
-                return Some(Decision::Deny {
+                },
+                (true, Mode::Deny | Mode::Ask) => Decision::Deny {
                     reason: "tainted run".into(),
-                });
-            }
-            if self.ask {
-                return Some(Decision::Await {
-                    wait: Wait::Approval {
-                        id: WaitId::new("approve"),
-                        call: call.id.clone(),
-                    },
-                });
-            }
-            Some(Decision::Allow)
+                },
+                (false, Mode::Ask | Mode::Again | Mode::Halt) => Decision::Await { wait: ask() },
+                _ => Decision::Allow,
+            })
         }
     }
 
@@ -1880,12 +1887,9 @@ mod tests {
         Arc<AtomicUsize>,
     );
 
-    fn taint_agent(replies: Vec<Result<Response, ModelError>>, ask: bool, again: bool) -> TaintRun {
-        let (fetch_hits, shell_hits, seen) = (
-            Arc::new(AtomicUsize::new(0)),
-            Arc::new(AtomicUsize::new(0)),
-            Arc::new(AtomicUsize::new(0)),
-        );
+    fn taint_agent(replies: Vec<Result<Response, ModelError>>, mode: Mode) -> TaintRun {
+        let hits = || Arc::new(AtomicUsize::new(0));
+        let (fetch_hits, shell_hits, seen) = (hits(), hits(), hits());
         let mut tools = ToolRegistry::new();
         tools
             .add(Box::new(named("fetch", Risk::Read, true, &fetch_hits)))
@@ -1903,8 +1907,7 @@ mod tests {
             "policy",
             TaintPolicy {
                 seen: seen.clone(),
-                ask,
-                again,
+                mode,
             },
         );
         (agent(replies, tools, hooks), fetch_hits, shell_hits, seen)
@@ -1932,6 +1935,18 @@ mod tests {
         }
     }
 
+    fn park_then(
+        worker: &mut Agent<MemJournal, ScriptedProvider, Manual>,
+        input: &Input,
+        signal: Signal,
+    ) -> RunState {
+        assert!(matches!(
+            ready(worker.run(input)).unwrap(),
+            Outcome::Parked(_)
+        ));
+        ready(worker.signal(&input.run, &WaitId::new("approve"), signal)).unwrap()
+    }
+
     #[test]
     fn an_untrusted_result_taints_and_a_later_shell_is_denied() {
         let input = input("taint");
@@ -1941,8 +1956,7 @@ mod tests {
                 Ok(call("c2", "shell")),
                 Ok(text("done")),
             ],
-            false,
-            false,
+            Mode::Deny,
         );
         let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
             panic!("taint run did not finish");
@@ -1951,10 +1965,8 @@ mod tests {
         let denied = log.iter().any(|rec| {
             matches!(
                 &rec.event,
-                Event::ToolGated {
-                    decision: Decision::Deny { reason },
-                    ..
-                } if reason == "tainted run"
+                Event::ToolGated { decision: Decision::Deny { reason }, .. }
+                    if reason == "tainted run"
             )
         });
         assert_eq!(
@@ -1964,19 +1976,21 @@ mod tests {
                 fetch_hits.load(Ordering::Relaxed),
                 shell_hits.load(Ordering::Relaxed),
                 denied,
+                log.iter().any(|rec| matches!(
+                    rec.event,
+                    Event::ToolDone {
+                        untrusted: true,
+                        ..
+                    }
+                )),
             ),
-            (true, Some(StopReason::Completed), 1, 0, true)
+            (true, Some(StopReason::Completed), 1, 0, true, true)
         );
-        assert!(log.iter().any(|rec| matches!(
-            rec.event,
-            Event::ToolDone {
-                untrusted: true,
-                ..
-            }
-        )));
         let replay = fold(&input.run, &log).unwrap();
-        assert_eq!(replay.tainted, state.tainted);
-        assert_eq!(replay.history, state.history);
+        assert_eq!(
+            (replay.tainted, &replay.history),
+            (state.tainted, &state.history)
+        );
         let calls = seen.load(Ordering::Relaxed);
         ready(worker.run(&input)).unwrap();
         assert_eq!(seen.load(Ordering::Relaxed), calls);
@@ -1986,13 +2000,8 @@ mod tests {
     fn an_approval_granted_before_taint_is_refused_at_execution() {
         let input = input("recheck");
         let (mut worker, fetch_hits, shell_hits, _) =
-            taint_agent(vec![Ok(pair("c1", "c2")), Ok(text("done"))], true, false);
-        assert!(matches!(
-            ready(worker.run(&input)).unwrap(),
-            Outcome::Parked(_)
-        ));
-        let state =
-            ready(worker.signal(&input.run, &WaitId::new("approve"), Signal::default())).unwrap();
+            taint_agent(vec![Ok(pair("c1", "c2")), Ok(text("done"))], Mode::Ask);
+        let state = park_then(&mut worker, &input, Signal::default());
         let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
         let refused = log.iter().any(|rec| {
             matches!(
@@ -2023,28 +2032,20 @@ mod tests {
     fn an_expired_approval_does_not_run_the_tool() {
         let input = input("expired");
         let (mut worker, _, shell_hits, _) =
-            taint_agent(vec![Ok(call("c1", "shell")), Ok(text("done"))], true, false);
-        assert!(matches!(
-            ready(worker.run(&input)).unwrap(),
-            Outcome::Parked(_)
-        ));
-        let state = ready(worker.signal(
-            &input.run,
-            &WaitId::new("approve"),
+            taint_agent(vec![Ok(call("c1", "shell")), Ok(text("done"))], Mode::Ask);
+        let state = park_then(
+            &mut worker,
+            &input,
             Signal {
                 expired: true,
                 ..Signal::default()
             },
-        ))
-        .unwrap();
+        );
         assert_eq!(
             (
                 shell_hits.load(Ordering::Relaxed),
                 state.stop,
-                state
-                    .history
-                    .iter()
-                    .any(|message| message.content == "denied"),
+                state.history.iter().any(|m| m.content == "denied"),
             ),
             (0, Some(StopReason::Completed), true)
         );
@@ -2053,11 +2054,8 @@ mod tests {
     #[test]
     fn an_untainted_shell_still_runs() {
         let input = input("clean");
-        let (mut worker, _, shell_hits, _) = taint_agent(
-            vec![Ok(call("c1", "shell")), Ok(text("done"))],
-            false,
-            false,
-        );
+        let (mut worker, _, shell_hits, _) =
+            taint_agent(vec![Ok(call("c1", "shell")), Ok(text("done"))], Mode::Allow);
         let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
             panic!("clean run did not finish");
         };
@@ -2075,22 +2073,62 @@ mod tests {
     fn a_tainted_recheck_can_ask_again_without_running() {
         let input = input("ask-again");
         let (mut worker, _, shell_hits, _) =
-            taint_agent(vec![Ok(pair("c1", "c2")), Ok(text("done"))], true, true);
-        assert!(matches!(
-            ready(worker.run(&input)).unwrap(),
-            Outcome::Parked(_)
-        ));
-        let state =
-            ready(worker.signal(&input.run, &WaitId::new("approve"), Signal::default())).unwrap();
+            taint_agent(vec![Ok(pair("c1", "c2")), Ok(text("done"))], Mode::Again);
+        let state = park_then(&mut worker, &input, Signal::default());
         assert_eq!(
             (
                 state.state,
                 state.tainted,
                 shell_hits.load(Ordering::Relaxed),
-                state.waits.first().map(|wait| wait.id().as_str()),
+                state.waits.first().map(|w| w.id().as_str()),
             ),
             (State::Suspended, true, 0, Some("again"))
         );
+    }
+
+    #[test]
+    fn a_tainted_recheck_halt_stops_the_run_without_calling_the_tool() {
+        let input = input("halt");
+        let (mut worker, _, shell_hits, seen) =
+            taint_agent(vec![Ok(pair("c1", "c2")), Ok(text("done"))], Mode::Halt);
+        let state = park_then(&mut worker, &input, Signal::default());
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let halted = log.iter().any(|rec| {
+            matches!(
+                &rec.event,
+                Event::ToolGated {
+                    call,
+                    decision: Decision::Halt { reason: StopReason::Policy },
+                    ..
+                } if call.as_str() == "c2"
+            )
+        });
+        let started = log.iter().any(
+            |rec| matches!(&rec.event, Event::ToolStarted { call, .. } if call.as_str() == "c2"),
+        );
+        assert_eq!(
+            (
+                state.state,
+                state.stop,
+                state.tainted,
+                shell_hits.load(Ordering::Relaxed),
+                halted,
+                started,
+            ),
+            (
+                State::Stopped,
+                Some(StopReason::Policy),
+                true,
+                0,
+                true,
+                false
+            )
+        );
+        let replay = fold(&input.run, &log).unwrap();
+        assert_eq!((replay.state, replay.stop), (state.state, state.stop));
+        let calls = seen.load(Ordering::Relaxed);
+        ready(worker.run(&input)).unwrap();
+        assert_eq!(seen.load(Ordering::Relaxed), calls);
     }
 
     #[test]
