@@ -21,6 +21,7 @@ mod state;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod tool;
+mod wake;
 
 pub use error::HarnessError;
 pub use event::{
@@ -46,3 +47,4 @@ pub use state::{EDGES, EventKind, State, legal};
 #[cfg(any(test, feature = "testing"))]
 pub use testing::ScriptedProvider;
 pub use tool::{Effect, Risk, Tool, ToolError, ToolOutcome, ToolRegistry};
+pub use wake::{NoopWaker, Waker, undelivered_parents};

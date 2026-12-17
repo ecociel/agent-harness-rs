@@ -9,17 +9,22 @@
 //! sees its spec. The runner starts the child, then appends `ChildSpawned`
 //! with `ToolDone` in one parent write. The child inherits that pin, so
 //! nesting stays unbounded until the depth and fan-out caps in slice 17.
+//!
+//! A `Conflict` reloads the journal and asks `next` again. A child that ends,
+//! or parks on an approval or unknown outcome, appends `ChildCompleted` to
+//! its parent at the parent's epoch, with no claim.
 
 use std::future::Future;
 
 use serde_json::json;
 
 use crate::tool::{Effect, Risk, ToolSpec};
+use crate::wake::{NoopWaker, Waker};
 use crate::{
-    CallId, ChildTask, Decision, Epoch, Event, EventKind, EventSink, HookList, IdemKey, Journal,
-    Message, ModelProvider, Pin, Recorded, Recovery, Request, Role, RunId, RunInput, RunState, Seq,
-    Signal, Started, Step, StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Verdict,
-    Wait, WaitId, fold, fold_one, legal, next, observe, start_child,
+    CallId, ChildTask, Completion, Decision, Epoch, Event, EventKind, EventSink, HookList, IdemKey,
+    Journal, Message, ModelProvider, Pin, Recorded, Recovery, Request, Role, RunId, RunInput,
+    RunState, Seq, Signal, Started, Step, StopReason, Timestamp, ToolCall, ToolOutcome,
+    ToolRegistry, Verdict, Wait, WaitId, fold, fold_one, legal, next, observe, start_child,
 };
 
 /// Builtin that starts a durable child. Enabled when `Pin.tools` has this key.
@@ -48,17 +53,18 @@ pub enum Outcome {
     Budget(RunState),
 }
 
-/// Journal, model, tools, hooks, clock, and sinks for one worker.
-pub struct Agent<J, M, C> {
+/// Journal, model, tools, hooks, clock, sinks, and completion hint for one worker.
+pub struct Agent<J, M, C, W = NoopWaker> {
     pub journal: J,
     pub model: M,
     pub tools: ToolRegistry,
     pub hooks: HookList,
     pub clock: C,
+    pub waker: W,
     pub sinks: Vec<Box<dyn EventSink>>,
 }
 
-impl<J: Journal, M: ModelProvider, C: Clock> Agent<J, M, C> {
+impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
     /// Runs until the run ends or parks.
     pub async fn run(&mut self, input: &Input) -> Result<Outcome, crate::HarnessError> {
         self.drive(input, u32::MAX).await
@@ -166,11 +172,16 @@ impl<J: Journal, M: ModelProvider, C: Clock> Agent<J, M, C> {
             let state = self.load(&input.run).await?;
             let claim = Event::RunClaimed { epoch };
             if state.epoch < epoch && legal(state.state, &claim) {
-                self.record(state, epoch, claim).await?;
-                continue;
+                match self.record(state, epoch, claim).await {
+                    Ok(_) | Err(crate::HarnessError::Conflict(_)) => continue,
+                    Err(err) => return Err(err),
+                }
             }
             match next(&state, self.clock.now()) {
-                Step::End => return Ok(Outcome::Done(state)),
+                Step::End => {
+                    self.complete_parent(&state, false).await?;
+                    return Ok(Outcome::Done(state));
+                }
                 Step::Park => {
                     if let Some(wait) = due_timer(&state, self.clock.now()) {
                         let key = wait_key(&state.id, &wait);
@@ -182,14 +193,21 @@ impl<J: Journal, M: ModelProvider, C: Clock> Agent<J, M, C> {
                             },
                         };
                         match self.write(state, epoch, key, event).await {
-                            Ok(_) | Err(crate::HarnessError::Idempotency) => continue,
+                            Ok(_)
+                            | Err(crate::HarnessError::Idempotency)
+                            | Err(crate::HarnessError::Conflict(_)) => continue,
                             Err(err) => return Err(err),
                         }
                     }
+                    self.complete_parent(&state, true).await?;
                     return Ok(Outcome::Parked(state));
                 }
                 Step::Sleep { until } => self.clock.sleep_until(until).await,
-                step => self.act(state, step, epoch, input).await?,
+                step => match self.act(state, step, epoch, input).await {
+                    Ok(()) => {}
+                    Err(crate::HarnessError::Conflict(_)) => {}
+                    Err(err) => return Err(err),
+                },
             }
         }
         Ok(Outcome::Budget(self.load(&input.run).await?))
@@ -216,6 +234,84 @@ impl<J: Journal, M: ModelProvider, C: Clock> Agent<J, M, C> {
         match self.run(&input).await? {
             Outcome::Done(state) | Outcome::Parked(state) | Outcome::Budget(state) => Ok(state),
         }
+    }
+
+    /// Appends `ChildCompleted` to the parent at the parent's epoch. No claim.
+    /// A seq race retries the same idem key. A terminal parent is not woken.
+    async fn complete_parent(
+        &mut self,
+        state: &RunState,
+        parked: bool,
+    ) -> Result<(), crate::HarnessError> {
+        let Some(parent) = state.parent.as_ref().map(|parent| parent.run.clone()) else {
+            return Ok(());
+        };
+        let report = if parked {
+            state
+                .waits
+                .iter()
+                .any(|wait| matches!(wait, Wait::Approval { .. } | Wait::UnknownOutcome { .. }))
+        } else {
+            matches!(
+                state.state,
+                crate::State::Done | crate::State::Stopped | crate::State::Failed
+            )
+        };
+        if !report {
+            return Ok(());
+        }
+        let completion = Completion {
+            child: state.id.clone(),
+            end_seq: state.seq,
+            reason: state.stop.unwrap_or(StopReason::Suspended),
+            output: answer(state),
+        };
+        let event = Event::ChildCompleted {
+            completion: completion.clone(),
+        };
+        let key = IdemKey::new(format!(
+            "{parent}:child:{}:{}",
+            state.id,
+            completion.end_seq.as_u64()
+        ));
+        for _ in 0..32 {
+            let parent_state = self.load(&parent).await?;
+            if !legal(parent_state.state, &event) {
+                return Err(crate::HarnessError::IllegalTransition {
+                    from: parent_state.state,
+                    event: "child_completed",
+                });
+            }
+            let terminal = matches!(
+                parent_state.state,
+                crate::State::Done | crate::State::Stopped | crate::State::Failed
+            );
+            let batch = [event.clone()];
+            match self
+                .journal
+                .append(
+                    &parent,
+                    parent_state.seq,
+                    parent_state.epoch,
+                    &key,
+                    self.clock.now(),
+                    &batch,
+                )
+                .await
+            {
+                Ok(_) => {
+                    if !terminal {
+                        self.waker.wake(&parent, &completion).await;
+                    }
+                    return Ok(());
+                }
+                Err(crate::HarnessError::Conflict(_)) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(crate::HarnessError::Unavailable(
+            "parent completion conflict".into(),
+        ))
     }
 
     async fn write(
@@ -885,6 +981,7 @@ mod tests {
             tools,
             hooks,
             clock: Manual(Mutex::new(Timestamp::new(0))),
+            waker: NoopWaker,
             sinks: Vec::new(),
         }
     }
@@ -1035,6 +1132,7 @@ mod tests {
             tools: grep(&hits),
             hooks: HookList::new(),
             clock: Manual(Mutex::new(Timestamp::new(0))),
+            waker: NoopWaker,
             sinks: Vec::new(),
         };
         let Outcome::Done(state) = ready(resumed.run(&input)).unwrap() else {
@@ -1375,6 +1473,7 @@ mod tests {
             tools: sweep_tools(&hits),
             hooks: await_hooks(wait.clone()),
             clock: Manual(Mutex::new(Timestamp::new(0))),
+            waker: NoopWaker,
             sinks: Vec::new(),
         };
         let clean_in = input("sweep");
@@ -1409,6 +1508,7 @@ mod tests {
                 tools: sweep_tools(&hits),
                 hooks: await_hooks(wait.clone()),
                 clock: Manual(Mutex::new(Timestamp::new(0))),
+                waker: NoopWaker,
                 sinks: Vec::new(),
             };
             let case = input("sweep");
@@ -1495,6 +1595,7 @@ mod tests {
             tools: ToolRegistry::new(),
             hooks: HookList::new(),
             clock: Manual(Mutex::new(Timestamp::new(0))),
+            waker: NoopWaker,
             sinks: Vec::new(),
         }
     }
@@ -1622,6 +1723,7 @@ mod tests {
                 tools: ToolRegistry::new(),
                 hooks: HookList::new(),
                 clock: Manual(Mutex::new(Timestamp::new(0))),
+                waker: NoopWaker,
                 sinks: Vec::new(),
             };
             ready(worker.run(&parent)).unwrap();
@@ -1650,6 +1752,7 @@ mod tests {
             tools: ToolRegistry::new(),
             hooks: HookList::new(),
             clock: Manual(Mutex::new(Timestamp::new(0))),
+            waker: NoopWaker,
             sinks: Vec::new(),
         };
         let input = input_background("parent");
@@ -1746,5 +1849,227 @@ mod tests {
         ))
         .unwrap();
         assert!(after.is_empty());
+    }
+
+    struct AwaitChild(Wait);
+
+    impl Hooks for AwaitChild {
+        fn before_tool(&self, _: &RunState, _: &ToolCall) -> Option<Decision> {
+            Some(Decision::Await {
+                wait: self.0.clone(),
+            })
+        }
+    }
+
+    struct CountWake(Arc<AtomicUsize>);
+
+    impl Waker for CountWake {
+        fn wake(&self, _: &RunId, _: &Completion) -> impl Future<Output = ()> + Send {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(())
+        }
+    }
+
+    fn child_of(parent: &RunId) -> RunId {
+        crate::child_id(parent, &CallId::new("c1"))
+    }
+
+    fn completions(log: &[Recorded]) -> usize {
+        log.iter()
+            .filter(|rec| matches!(rec.event, Event::ChildCompleted { .. }))
+            .count()
+    }
+
+    #[test]
+    fn a_finished_child_records_one_completion() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut worker = Agent {
+            journal: MemJournal::new(),
+            model: ScriptedProvider::new(vec![Ok(text("parent")), Ok(text("child"))]),
+            tools: ToolRegistry::new(),
+            hooks: HookList::new(),
+            clock: Manual(Mutex::new(Timestamp::new(0))),
+            waker: CountWake(hits.clone()),
+            sinks: Vec::new(),
+        };
+        let parent = input("parent");
+        let Outcome::Done(done) = ready(worker.run(&parent)).unwrap() else {
+            panic!("parent did not finish");
+        };
+        assert_eq!(done.state, State::Done);
+        ready(start_child(
+            &worker.journal,
+            &parent.run,
+            Epoch::new(1),
+            &CallId::new("c1"),
+            &crate::ChildTask {
+                prompt: "look".into(),
+            },
+            &pin(),
+            Timestamp::new(1),
+        ))
+        .unwrap();
+        let child = child_of(&parent.run);
+        let Outcome::Done(_) = ready(worker.run_child(&child)).unwrap() else {
+            panic!("child did not finish");
+        };
+        let again = ready(worker.run_child(&child)).unwrap();
+        assert!(matches!(again, Outcome::Done(_)));
+        let log = ready(worker.journal.read(&parent.run, Seq::new(0))).unwrap();
+        assert_eq!(completions(&log), 1);
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        let parent_state = crate::fold(&parent.run, &log).unwrap();
+        assert_eq!(
+            (parent_state.state, parent_state.undelivered.len()),
+            (State::Done, 1)
+        );
+        let found = ready(crate::undelivered_parents(
+            &worker.journal,
+            &worker.journal.run_ids(),
+        ))
+        .unwrap();
+        assert_eq!(found, vec![parent.run]);
+    }
+
+    #[test]
+    fn a_parked_parent_resumes_when_the_child_completes() {
+        let parent = input("parent");
+        let child = child_of(&parent.run);
+        let mut hooks = HookList::new();
+        hooks.push(
+            "child",
+            AwaitChild(Wait::Child {
+                id: WaitId::new("kid"),
+                child: child.clone(),
+            }),
+        );
+        let mut tools = ToolRegistry::new();
+        tools.add(Box::new(Ping)).unwrap();
+        let mut worker = agent(
+            vec![
+                Ok(call("c1", "ping")),
+                Ok(text("child-done")),
+                Ok(text("done")),
+            ],
+            tools,
+            hooks,
+        );
+        ready(start_child(
+            &worker.journal,
+            &parent.run,
+            Epoch::new(1),
+            &CallId::new("c1"),
+            &crate::ChildTask {
+                prompt: "look".into(),
+            },
+            &pin(),
+            Timestamp::new(1),
+        ))
+        .unwrap();
+        let Outcome::Parked(parked) = ready(worker.run(&parent)).unwrap() else {
+            panic!("parent did not park");
+        };
+        assert!(
+            parked
+                .waits
+                .iter()
+                .any(|wait| matches!(wait, Wait::Child { .. }))
+        );
+        let Outcome::Done(_) = ready(worker.run_child(&child)).unwrap() else {
+            panic!("child did not finish");
+        };
+        let log = ready(worker.journal.read(&parent.run, Seq::new(0))).unwrap();
+        assert_eq!(completions(&log), 1);
+        let found = ready(crate::undelivered_parents(
+            &worker.journal,
+            &worker.journal.run_ids(),
+        ))
+        .unwrap();
+        assert_eq!(found, vec![parent.run.clone()]);
+        let Outcome::Done(done) = ready(worker.run(&parent)).unwrap() else {
+            panic!("parent did not resume");
+        };
+        assert_eq!(done.state, State::Done);
+        assert!(done.waits.is_empty());
+    }
+
+    #[test]
+    fn a_completion_between_read_and_append_still_finishes() {
+        struct RaceJournal {
+            inner: MemJournal,
+            parent: RunId,
+            injected: Mutex<bool>,
+        }
+
+        impl Journal for RaceJournal {
+            fn append(
+                &self,
+                run: &RunId,
+                expected: Seq,
+                epoch: Epoch,
+                idem: &IdemKey,
+                at: Timestamp,
+                events: &[Event],
+            ) -> impl Future<Output = Result<Seq, HarnessError>> + Send {
+                let outcome = (|| {
+                    let started = !ready(self.inner.read(run, Seq::new(0)))?.is_empty();
+                    if run == &self.parent && started && !*self.injected.lock().unwrap() {
+                        *self.injected.lock().unwrap() = true;
+                        let last = ready(self.inner.read(run, Seq::new(0)))?
+                            .last()
+                            .map(|rec| rec.seq)
+                            .unwrap_or(Seq::new(0));
+                        let completion = Completion {
+                            child: RunId::new("child:parent:c1"),
+                            end_seq: Seq::new(1),
+                            reason: StopReason::Completed,
+                            output: Some("x".into()),
+                        };
+                        ready(self.inner.append(
+                            run,
+                            last,
+                            epoch,
+                            &IdemKey::new(format!("{run}:child:child:parent:c1:1")),
+                            at,
+                            &[Event::ChildCompleted { completion }],
+                        ))?;
+                    }
+                    ready(self.inner.append(run, expected, epoch, idem, at, events))
+                })();
+                std::future::ready(outcome)
+            }
+
+            fn read(
+                &self,
+                run: &RunId,
+                after: Seq,
+            ) -> impl Future<Output = Result<Vec<Recorded>, HarnessError>> + Send {
+                self.inner.read(run, after)
+            }
+        }
+
+        let parent = input("parent");
+        let journal = RaceJournal {
+            inner: MemJournal::new(),
+            parent: parent.run.clone(),
+            injected: Mutex::new(false),
+        };
+        let mut worker = Agent {
+            journal,
+            model: ScriptedProvider::new(vec![Ok(text("done"))]),
+            tools: ToolRegistry::new(),
+            hooks: HookList::new(),
+            clock: Manual(Mutex::new(Timestamp::new(0))),
+            waker: NoopWaker,
+            sinks: Vec::new(),
+        };
+        let Outcome::Done(state) = ready(worker.run(&parent)).unwrap() else {
+            panic!("parent did not finish");
+        };
+        let log = ready(worker.journal.read(&parent.run, Seq::new(0))).unwrap();
+        assert_eq!(
+            (state.state, completions(&log), state.undelivered.len()),
+            (State::Done, 1, 1)
+        );
     }
 }
