@@ -69,6 +69,13 @@ fn remaining(budget: Option<u64>, spent: u64) -> Option<u64> {
     budget.map(|cap| cap.saturating_sub(spent))
 }
 
+/// Pin and taint written on the child's `RunStarted`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChildPin {
+    pub pin: Pin,
+    pub tainted: bool,
+}
+
 /// The child run a spawn of `call` under `parent` always reaches.
 pub fn child_id(parent: &RunId, call: &CallId) -> RunId {
     RunId::new(format!("child:{parent}:{}", call.as_str()))
@@ -92,7 +99,7 @@ pub async fn start_child<J: Journal>(
     epoch: Epoch,
     call: &CallId,
     task: &ChildTask,
-    pin: &Pin,
+    child_pin: &ChildPin,
     at: Timestamp,
 ) -> Result<Started, HarnessError> {
     let child = child_id(parent, call);
@@ -114,10 +121,11 @@ pub async fn start_child<J: Journal>(
                 opaque: None,
             }],
         },
-        pin: pin.clone(),
+        pin: child_pin.pin.clone(),
         parent: Some(ParentRef {
             run: parent.clone(),
         }),
+        tainted: child_pin.tainted,
     };
     let child_log = journal.read(&child, Seq::new(0)).await?;
     let expected = child_log.last().map(|rec| rec.seq).unwrap_or(Seq::new(0));
@@ -229,6 +237,7 @@ mod tests {
             input: RunInput::default(),
             pin: pin(),
             parent: None,
+            tainted: false,
         };
         ready(journal.append(
             parent,
@@ -256,7 +265,10 @@ mod tests {
             Epoch::new(1),
             &call,
             &task,
-            &pin(),
+            &ChildPin {
+                pin: pin(),
+                tainted: false,
+            },
             Timestamp::new(2),
         ))
         .unwrap();
@@ -266,7 +278,10 @@ mod tests {
             Epoch::new(1),
             &call,
             &task,
-            &pin(),
+            &ChildPin {
+                pin: pin(),
+                tainted: false,
+            },
             Timestamp::new(2),
         ))
         .unwrap();
@@ -302,7 +317,10 @@ mod tests {
             Epoch::new(1),
             &call,
             &task,
-            &pin(),
+            &ChildPin {
+                pin: pin(),
+                tainted: false,
+            },
             Timestamp::new(2),
         ))
         .unwrap();
@@ -313,7 +331,10 @@ mod tests {
             Epoch::new(1),
             &call,
             &task,
-            &pin(),
+            &ChildPin {
+                pin: pin(),
+                tainted: false,
+            },
             Timestamp::new(2),
         ))
         .unwrap();
@@ -356,7 +377,10 @@ mod tests {
                 Epoch::new(1),
                 &CallId::new(name),
                 &task,
-                &pin(),
+                &ChildPin {
+                    pin: pin(),
+                    tainted: false,
+                },
                 Timestamp::new(2),
             ))
             .unwrap();
@@ -470,7 +494,10 @@ mod tests {
             Epoch::new(1),
             &call,
             &task,
-            &narrowed,
+            &ChildPin {
+                pin: narrowed.clone(),
+                tainted: false,
+            },
             Timestamp::new(2),
         ))
         .unwrap();
@@ -483,7 +510,10 @@ mod tests {
             Epoch::new(1),
             &call,
             &task,
-            &loose,
+            &ChildPin {
+                pin: loose,
+                tainted: false,
+            },
             Timestamp::new(2),
         ));
         assert!(matches!(clash, Err(HarnessError::Idempotency)));

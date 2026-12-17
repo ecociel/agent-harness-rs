@@ -28,7 +28,7 @@ use std::future::Future;
 
 use serde_json::json;
 
-use crate::lineage::{ChildLimits, narrow_pin};
+use crate::lineage::{ChildLimits, ChildPin, narrow_pin};
 use crate::scrub::{self, Engine, Rules};
 use crate::tool::{Effect, Risk, ToolSpec};
 use crate::wake::{NoopWaker, Waker};
@@ -85,6 +85,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     }
 
     /// Advances a child by id. The host schedules; this reuses [`Self::run`].
+    ///
+    /// The child uses this agent's hooks. There is no per-child hook list,
+    /// so a child cannot drop the parent's gate, recover, or other hooks.
     ///
     /// A panic inside the child run is caught here. The child ends `Failed`
     /// and still appends `ChildCompleted` to its parent.
@@ -484,6 +487,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             end_seq: state.seq,
             reason: state.stop.unwrap_or(StopReason::Suspended),
             output: answer(state),
+            usage: state.usage,
+            untrusted: state.tainted,
         };
         let event = Event::ChildCompleted {
             completion: completion.clone(),
@@ -647,6 +652,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     input: input.input.clone(),
                     pin: input.pin.clone(),
                     parent: None,
+                    tainted: false,
                 };
                 self.record(state, epoch, event).await?;
             }
@@ -972,7 +978,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             effect: Effect::Idempotent,
             key: key.clone(),
         };
-        let child_pin = narrow_pin(&pin, state.usage.total(), &child_limits(&call.arguments));
+        let child_pin = ChildPin {
+            pin: narrow_pin(&pin, state.usage.total(), &child_limits(&call.arguments)),
+            tainted: state.tainted,
+        };
         let state = self.record(state, epoch, started).await?;
         let Started { child, spawned } = start_child(
             &self.journal,
@@ -991,7 +1000,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         let done = Event::ToolDone {
             call: id.clone(),
             outcome,
-            untrusted: false,
+            untrusted: child_pin.tainted,
         };
         self.write_batch(state, epoch, key, &[spawned, done])
             .await?;
@@ -1185,7 +1194,13 @@ fn still_legal(state: &RunState, events: &[Event], at: Timestamp) -> bool {
 fn failure_batch(state: &RunState, failed: &[Event]) -> Vec<Event> {
     let mut batch = Vec::new();
     if state.state == crate::State::Start {
-        let Some(Event::RunStarted { pin, parent, .. }) = failed.first() else {
+        let Some(Event::RunStarted {
+            pin,
+            parent,
+            tainted,
+            ..
+        }) = failed.first()
+        else {
             return batch;
         };
         let mut pin = pin.clone();
@@ -1194,6 +1209,7 @@ fn failure_batch(state: &RunState, failed: &[Event]) -> Vec<Event> {
             input: RunInput::default(),
             pin,
             parent: parent.clone(),
+            tainted: *tainted,
         });
     }
     let stopping = Event::RunStopping {
@@ -3387,7 +3403,10 @@ mod tests {
             &crate::ChildTask {
                 prompt: "look".into(),
             },
-            &pin(),
+            &ChildPin {
+                pin: pin(),
+                tainted: false,
+            },
             Timestamp::new(1),
         ))
         .unwrap();
@@ -3444,7 +3463,10 @@ mod tests {
             &crate::ChildTask {
                 prompt: "look".into(),
             },
-            &pin(),
+            &ChildPin {
+                pin: pin(),
+                tainted: false,
+            },
             Timestamp::new(1),
         ))
         .unwrap();
@@ -3505,6 +3527,8 @@ mod tests {
                         end_seq: Seq::new(1),
                         reason: StopReason::Completed,
                         output: Some("x".into()),
+                        usage: Usage::default(),
+                        untrusted: false,
                     };
                     ready(self.inner.append(
                         run,
@@ -4493,6 +4517,16 @@ mod tests {
         }
     }
 
+    struct Deny(&'static str);
+
+    impl Hooks for Deny {
+        fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
+            (call.name == self.0).then(|| Decision::Deny {
+                reason: "no".into(),
+            })
+        }
+    }
+
     #[test]
     fn a_spawn_journals_the_narrowed_pin() {
         let mut input = input_background("clip");
@@ -4520,7 +4554,7 @@ mod tests {
         };
         let child = child_of(&input.run);
         let log = ready(worker.journal.read(&child, Seq::new(0))).unwrap();
-        let Event::RunStarted { pin, .. } = &log[0].event else {
+        let Event::RunStarted { pin, tainted, .. } = &log[0].event else {
             panic!("child start");
         };
         assert_eq!(
@@ -4529,8 +4563,9 @@ mod tests {
                 pin.budget_tokens,
                 pin.max_repeat_calls,
                 pin.fallback_models.clone(),
+                *tainted,
             ),
-            (4, Some(10), Some(2), vec!["b".into(), "a".into()])
+            (4, Some(10), Some(2), vec!["b".into(), "a".into()], false)
         );
         let folded = fold(&child, &log).unwrap();
         assert_eq!(folded.pin.as_ref(), Some(pin));
@@ -4544,7 +4579,10 @@ mod tests {
             &crate::ChildTask {
                 prompt: "look".into(),
             },
-            &loose,
+            &ChildPin {
+                pin: loose,
+                tainted: false,
+            },
             Timestamp::new(1),
         ));
         assert!(matches!(clash, Err(HarnessError::Idempotency)));
@@ -4554,5 +4592,160 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn child_usage_is_added_to_the_parent() {
+        let mut input = input_background("spend");
+        input.pin.budget_tokens = Some(30);
+        let spawn = spawn_limits(
+            json!({}),
+            Usage {
+                input: 10,
+                output: 0,
+                cached: 0,
+                reasoning: 0,
+            },
+        );
+        let mut child_done = text("child");
+        child_done.usage = Usage {
+            input: 25,
+            output: 0,
+            cached: 0,
+            reasoning: 0,
+        };
+        let mut worker = background_agent(
+            MemJournal::new(),
+            vec![Ok(spawn), Ok(text("done")), Ok(child_done)],
+        );
+        let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+            panic!("parent did not finish");
+        };
+        let child = child_of(&input.run);
+        let Outcome::Done(_) = ready(worker.run_child(&child)).unwrap() else {
+            panic!("child did not finish");
+        };
+        let parent = fold(
+            &input.run,
+            &ready(worker.journal.read(&input.run, Seq::new(0))).unwrap(),
+        )
+        .unwrap();
+        let completion = parent
+            .undelivered
+            .iter()
+            .find(|item| item.child == child)
+            .unwrap();
+        assert_eq!(
+            (
+                completion.usage.total(),
+                parent.usage.total(),
+                parent.tainted
+            ),
+            (25, 35, false)
+        );
+    }
+
+    #[test]
+    fn a_tainted_parent_starts_a_tainted_child() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolRegistry::new();
+        tools
+            .add(Box::new(named("fetch", Risk::Read, true, &hits)))
+            .unwrap();
+        let mut input = input_background("tainted-parent");
+        input.pin.tools.insert("fetch".into(), "fp".into());
+        let mut worker = background_agent(
+            MemJournal::new(),
+            vec![
+                Ok(call("c0", "fetch")),
+                Ok(spawn_call("c1", "look")),
+                Ok(text("done")),
+            ],
+        );
+        worker.tools = tools;
+        let Outcome::Done(parent) = ready(worker.run(&input)).unwrap() else {
+            panic!("parent did not finish");
+        };
+        assert!(parent.tainted);
+        let child = child_of(&input.run);
+        let log = ready(worker.journal.read(&child, Seq::new(0))).unwrap();
+        let Event::RunStarted { tainted: true, .. } = &log[0].event else {
+            panic!("child start was clean");
+        };
+        assert!(fold(&child, &log).unwrap().tainted);
+    }
+
+    #[test]
+    fn a_tainted_child_result_taints_the_parent() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolRegistry::new();
+        tools
+            .add(Box::new(named("fetch", Risk::Read, true, &hits)))
+            .unwrap();
+        let mut input = input_background("tainted-child");
+        input.pin.tools.insert("fetch".into(), "fp".into());
+        let mut worker = background_agent(
+            MemJournal::new(),
+            vec![
+                Ok(spawn_call("c1", "look")),
+                Ok(text("done")),
+                Ok(call("c1", "fetch")),
+                Ok(text("child")),
+            ],
+        );
+        worker.tools = tools;
+        let Outcome::Done(parent) = ready(worker.run(&input)).unwrap() else {
+            panic!("parent did not finish");
+        };
+        assert!(!parent.tainted);
+        let child = child_of(&input.run);
+        let Outcome::Done(done) = ready(worker.run_child(&child)).unwrap() else {
+            panic!("child did not finish");
+        };
+        assert!(done.tainted);
+        let parent = fold(
+            &input.run,
+            &ready(worker.journal.read(&input.run, Seq::new(0))).unwrap(),
+        )
+        .unwrap();
+        assert!(parent.tainted);
+        assert!(parent.undelivered.iter().any(|item| item.untrusted));
+    }
+
+    #[test]
+    fn a_child_keeps_the_parent_hooks() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolRegistry::new();
+        tools
+            .add(Box::new(named("ping", Risk::Read, false, &hits)))
+            .unwrap();
+        let mut hooks = HookList::new();
+        hooks.push("deny", Deny("ping"));
+        let input = input_background("hooks");
+        let mut worker = background_agent(
+            MemJournal::new(),
+            vec![
+                Ok(spawn_call("c1", "look")),
+                Ok(text("done")),
+                Ok(call("c1", "ping")),
+                Ok(text("child")),
+            ],
+        );
+        worker.tools = tools;
+        worker.hooks = hooks;
+        ready(worker.run(&input)).unwrap();
+        let child = child_of(&input.run);
+        let Outcome::Done(_) = ready(worker.run_child(&child)).unwrap() else {
+            panic!("child did not finish");
+        };
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        let log = ready(worker.journal.read(&child, Seq::new(0))).unwrap();
+        assert!(log.iter().any(|rec| matches!(
+            &rec.event,
+            Event::ToolGated {
+                decision: Decision::Deny { .. },
+                ..
+            }
+        )));
     }
 }

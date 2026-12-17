@@ -251,6 +251,8 @@ mod tests {
             end_seq: Seq::new(1),
             reason: StopReason::Completed,
             output: None,
+            usage: crate::Usage::default(),
+            untrusted: false,
         };
         let spawned = Event::ChildSpawned {
             child: kid.clone(),
@@ -322,6 +324,7 @@ mod tests {
                 tools: Default::default(),
             },
             parent: None,
+            tainted: false,
         };
         let model_started = Event::ModelStarted {
             turn: 1,

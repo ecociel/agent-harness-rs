@@ -245,6 +245,12 @@ pub struct Completion {
     pub reason: StopReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    /// Child spend. Fold adds it to the parent. Omitted usage is zero.
+    #[serde(default, skip_serializing_if = "usage_empty")]
+    pub usage: crate::Usage,
+    /// The child was tainted, so this result sticks taint on the parent.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub untrusted: bool,
 }
 
 /// One fact in a run's journal.
@@ -257,6 +263,9 @@ pub enum Event {
         pin: Pin,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent: Option<ParentRef>,
+        /// Sticky when the parent was tainted at spawn. Old starts stay clean.
+        #[serde(default, skip_serializing_if = "is_false")]
+        tainted: bool,
     },
     /// Fences writes from the previous worker.
     RunClaimed {
@@ -410,7 +419,7 @@ mod tests {
                     fallback_models: Vec::new(),
                     compact_tokens: None,
                     tools: BTreeMap::from([("grep".into(), "fp1".into())]) },
-                parent: Some(ParentRef { run: RunId::new("p") }) },
+                parent: Some(ParentRef { run: RunId::new("p") }), tainted: false },
              json!({"kind": "run_started", "input": {"messages": [hi_json]},
                 "pin": {"schema": 1, "instructions": "be brief", "model": "m1", "max_turns": 8,
                     "max_repairs": 2, "max_tokens": 512, "tools": {"grep": "fp1"}},
@@ -460,7 +469,8 @@ mod tests {
             (Event::ChildCancelRequested { child: kid.clone() },
              json!({"kind": "child_cancel_requested", "child": "kid"})),
             (Event::ChildCompleted { completion: Completion { child: kid.clone(), end_seq: Seq::new(9),
-                reason: StopReason::Completed, output: Some("done".into()) } },
+                reason: StopReason::Completed, output: Some("done".into()),
+                usage: Usage::default(), untrusted: false } },
              json!({"kind": "child_completed",
                 "completion": {"child": "kid", "end_seq": 9, "reason": "completed", "output": "done"}})),
             (Event::CompletionDelivered { child: kid, completion: Seq::new(4) },

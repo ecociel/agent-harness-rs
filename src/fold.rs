@@ -134,10 +134,18 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
     }
 
     let to = match &rec.event {
-        Event::RunStarted { input, pin, parent } => {
+        Event::RunStarted {
+            input,
+            pin,
+            parent,
+            tainted,
+        } => {
             s.pin = Some(pin.clone());
             s.parent = parent.clone();
             s.history = input.messages.clone();
+            if *tainted {
+                s.tainted = true;
+            }
             State::Compose
         }
         Event::RunClaimed { epoch } => {
@@ -399,6 +407,10 @@ fn note_completion(s: &mut RunState, from: State, completion: &Completion) -> St
     };
     if !seen(&s.undelivered) && !seen(&s.delivered) {
         s.undelivered.push(completion.clone());
+        s.usage = s.usage.add(&completion.usage);
+        if completion.untrusted {
+            s.tainted = true;
+        }
     }
     if from != State::Suspended {
         return from;
@@ -528,7 +540,7 @@ pub(crate) mod tests {
         let kb = HistoryEdit { from: 0, to: 0, insert: vec![msg(Role::System, "kb")], source: None, usage: Usage::default() };
         let (w, c) = (|id: &str| WaitId::new(id), |id: &str| CallId::new(id));
         let script = vec![
-            (Event::RunStarted { input: RunInput { messages: vec![msg(Role::User, "hi")] }, pin, parent: None }, S::Compose),
+            (Event::RunStarted { input: RunInput { messages: vec![msg(Role::User, "hi")] }, pin, parent: None, tainted: false }, S::Compose),
             (Event::HistoryEdited { hook: "memory".into(), edit: kb }, S::Compose),
             (model(0), S::Model),
             (reply(&["c1"]), S::Gate),
@@ -779,6 +791,7 @@ pub(crate) mod tests {
                 },
                 pin,
                 parent: None,
+                tainted: false,
             },
             Event::ModelStarted {
                 turn: 1,
@@ -862,6 +875,13 @@ pub(crate) mod tests {
             end_seq: Seq::new(4),
             reason: StopReason::Completed,
             output: Some("ok".into()),
+            usage: Usage {
+                input: 4,
+                output: 0,
+                cached: 0,
+                reasoning: 0,
+            },
+            untrusted: false,
         };
         let started = rec(
             1,
@@ -871,6 +891,7 @@ pub(crate) mod tests {
                 },
                 pin,
                 parent: None,
+                tainted: false,
             },
         );
         let first = rec(
@@ -890,5 +911,99 @@ pub(crate) mod tests {
         assert_eq!(once.undelivered, vec![completion]);
         assert_eq!(twice.undelivered, once.undelivered);
         assert_eq!(twice.state, State::Compose);
+        assert_eq!(twice.usage.total(), 4);
+    }
+
+    #[test]
+    fn child_usage_stops_the_parent_at_the_next_turn() {
+        let parent = RunId::new("parent");
+        let pin = Pin {
+            schema: 1,
+            instructions: String::new(),
+            model: "m".into(),
+            max_turns: 4,
+            max_repairs: 0,
+            max_tokens: None,
+            budget_tokens: Some(15),
+            temperature: None,
+            max_child_depth: None,
+            max_children: None,
+            max_repeat_calls: None,
+            max_model_attempts: None,
+            fallback_models: Vec::new(),
+            compact_tokens: None,
+            tools: BTreeMap::new(),
+        };
+        let started = rec(
+            1,
+            Event::RunStarted {
+                input: RunInput::default(),
+                pin,
+                parent: None,
+                tainted: false,
+            },
+        );
+        let done = rec(
+            2,
+            Event::ChildCompleted {
+                completion: Completion {
+                    child: RunId::new("kid"),
+                    end_seq: Seq::new(3),
+                    reason: StopReason::Completed,
+                    output: None,
+                    usage: Usage {
+                        input: 9,
+                        output: 6,
+                        cached: 0,
+                        reasoning: 0,
+                    },
+                    untrusted: false,
+                },
+            },
+        );
+        let state = fold(&parent, &[started, done]).unwrap();
+        assert_eq!(state.usage.total(), 15);
+        assert!(matches!(
+            crate::next(&state, Timestamp::new(0)),
+            crate::Step::Limit {
+                reason: StopReason::BudgetExhausted
+            }
+        ));
+    }
+
+    #[test]
+    fn an_old_child_completed_without_usage_folds() {
+        let parent = RunId::new("parent");
+        let pin = Pin {
+            schema: 1,
+            instructions: String::new(),
+            model: "m".into(),
+            max_turns: 4,
+            max_repairs: 0,
+            max_tokens: None,
+            budget_tokens: Some(15),
+            temperature: None,
+            max_child_depth: None,
+            max_children: None,
+            max_repeat_calls: None,
+            max_model_attempts: None,
+            fallback_models: Vec::new(),
+            compact_tokens: None,
+            tools: BTreeMap::new(),
+        };
+        let started = rec(
+            1,
+            Event::RunStarted {
+                input: RunInput::default(),
+                pin,
+                parent: None,
+                tainted: false,
+            },
+        );
+        let raw = r#"{"schema":1,"seq":2,"at":1,"kind":"child_completed","completion":{"child":"kid","end_seq":1,"reason":"completed","output":"ok"}}"#;
+        let done: Recorded = serde_json::from_str(raw).unwrap();
+        let state = fold(&parent, &[started, done]).unwrap();
+        assert_eq!((state.usage.total(), state.tainted), (0, false));
+        assert_eq!(state.undelivered[0].output.as_deref(), Some("ok"));
     }
 }
