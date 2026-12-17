@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "anthropic")]
+pub mod anthropic;
 mod compact;
 mod error;
 mod event;
