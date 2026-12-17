@@ -74,6 +74,7 @@ pub struct Agent<J, M, C, W = NoopWaker, G = Rules> {
     pub waker: W,
     pub sinks: Vec<Box<dyn EventSink>>,
     pub guard: G,
+    pub compactor: Box<dyn crate::Compactor>,
 }
 
 impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
@@ -680,6 +681,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 self.record(state, epoch, Event::RunStopping { reason, hook: None })
                     .await?;
             }
+            Step::Compact => self.compact(state, epoch).await?,
             Step::Sleep { .. } | Step::Park | Step::End => {}
         }
         Ok(())
@@ -736,6 +738,78 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 }),
         };
         self.record(state, epoch, event).await?;
+        Ok(())
+    }
+
+    async fn compact(&mut self, state: RunState, epoch: Epoch) -> Result<(), crate::HarnessError> {
+        let Some((from, to)) = crate::compact::cut(&state.history) else {
+            return Ok(());
+        };
+        let mut request = Request {
+            model: state
+                .pin
+                .as_ref()
+                .map(|pin| pin.model.clone())
+                .unwrap_or_default(),
+            messages: vec![
+                message(
+                    Role::System,
+                    "Summarise the earlier conversation. Keep facts, decisions and open questions."
+                        .into(),
+                ),
+                message(
+                    Role::User,
+                    crate::compact::transcript(&state.history[from..to]),
+                ),
+            ],
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+        };
+        if scrub::scrub_request(&self.guard, &mut request)
+            .await
+            .is_err()
+        {
+            return Err(self.fail_redaction(state, epoch).await);
+        }
+        let response = match self.compactor.summarize(request).await {
+            Ok(response) => response,
+            Err(_) => {
+                self.record(
+                    state,
+                    epoch,
+                    Event::RunStopping {
+                        reason: StopReason::Failed,
+                        hook: None,
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        let mut summary = message(
+            Role::User,
+            format!("[Summary of the earlier conversation]\n{}", response.text),
+        );
+        summary.source = Some("compact".into());
+        let edit = crate::HistoryEdit {
+            from: span(from)?,
+            to: span(to)?,
+            insert: vec![summary],
+            source: Some("compact".into()),
+            usage: response.usage,
+        };
+        let key = compact_key(&state.id, state.turn);
+        self.write(
+            state,
+            epoch,
+            key,
+            Event::HistoryEdited {
+                hook: "compact".into(),
+                edit,
+            },
+        )
+        .await?;
         Ok(())
     }
 
@@ -1075,6 +1149,14 @@ fn emit<'a>(sinks: &'a mut [Box<dyn EventSink>], recorded: &[Recorded]) {
     }
 }
 
+fn span(n: usize) -> Result<u32, crate::HarnessError> {
+    u32::try_from(n).map_err(|_| crate::HarnessError::Unavailable("history too long".into()))
+}
+
+fn compact_key(run: &RunId, turn: u32) -> IdemKey {
+    IdemKey::new(format!("{run}:compact:{turn}"))
+}
+
 fn step_key(run: &RunId, seq: Seq, kind: EventKind) -> IdemKey {
     IdemKey::new(format!("{run}:{}:{}", seq.as_u64(), kind.as_str()))
 }
@@ -1157,9 +1239,9 @@ mod tests {
     use crate::testing::ScriptedProvider;
     use crate::tool::ToolSpec;
     use crate::{
-        Effect, ErrorClass, FinishReason, HarnessError, Hooks, Journal, MemJournal, MemVault,
-        ModelError, Pseudonymizer, Recovery, Response, Risk, State, TenantKey, Token, Tool,
-        ToolError, Usage, Vault, VaultError,
+        Compactor, Effect, ErrorClass, FinishReason, HarnessError, Hooks, Journal, MemJournal,
+        MemVault, ModelError, NoCompact, Pseudonymizer, Recovery, Response, Risk, State, TenantKey,
+        Token, Tool, ToolError, Usage, Vault, VaultError,
     };
 
     struct Manual(Mutex<Timestamp>);
@@ -1348,6 +1430,7 @@ mod tests {
             max_repeat_calls: None,
             max_model_attempts: None,
             fallback_models: Vec::new(),
+            compact_tokens: None,
             tools: std::collections::BTreeMap::new(),
         }
     }
@@ -1411,6 +1494,7 @@ mod tests {
             waker: NoopWaker,
             sinks: Vec::new(),
             guard: Rules::new(),
+            compactor: Box::new(NoCompact),
         }
     }
 
@@ -1427,6 +1511,225 @@ mod tests {
             usage: Usage::default(),
             message: "down".into(),
         }
+    }
+
+    struct Memo {
+        n: Arc<AtomicUsize>,
+        seen: Arc<Mutex<String>>,
+    }
+
+    impl Compactor for Memo {
+        fn summarize<'a>(
+            &'a self,
+            req: Request,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<Response, ModelError>> + Send + 'a>>
+        {
+            self.n.fetch_add(1, Ordering::Relaxed);
+            *self.seen.lock().unwrap() = req
+                .messages
+                .iter()
+                .map(|m| m.content.clone())
+                .collect::<Vec<_>>()
+                .join("\n");
+            Box::pin(std::future::ready(Ok(Response {
+                text: "gist".into(),
+                tool_calls: Vec::new(),
+                finish: FinishReason::Stop,
+                usage: Usage {
+                    input: 4,
+                    output: 1,
+                    ..Usage::default()
+                },
+                opaque: None,
+                source: None,
+            })))
+        }
+    }
+
+    type MemoRun = (
+        Agent<MemJournal, ScriptedProvider, Manual>,
+        Arc<AtomicUsize>,
+        Arc<Mutex<String>>,
+    );
+
+    fn with_memo(replies: Vec<Result<Response, ModelError>>) -> MemoRun {
+        let (n, seen) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Mutex::new(String::new())),
+        );
+        let mut worker = agent(replies, ToolRegistry::new(), HookList::new());
+        worker.compactor = Box::new(Memo {
+            n: n.clone(),
+            seen: seen.clone(),
+        });
+        (worker, n, seen)
+    }
+
+    fn long_chat(run: &str, limit: u64) -> Input {
+        let mut input = input(run);
+        input.pin.compact_tokens = Some(limit);
+        input.input.messages = (0..10)
+            .map(|i| message(Role::User, format!("m{i} {}", "x".repeat(40))))
+            .collect();
+        input.input.messages[0].content = "m0 ada@b.ch".into();
+        input
+    }
+
+    fn compact_edit(log: &[Recorded]) -> &crate::HistoryEdit {
+        log.iter()
+            .find_map(|rec| match &rec.event {
+                Event::HistoryEdited { hook, edit } if hook == "compact" => Some(edit),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_long_history_compacts_once_at_the_turn_boundary() {
+        let input = long_chat("compact", 8);
+        let (mut worker, n, seen) = with_memo(vec![Ok(text("done"))]);
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("compact run did not finish");
+        };
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let edit = compact_edit(&log);
+        let edits = log
+            .iter()
+            .filter(|rec| matches!(rec.event, Event::HistoryEdited { .. }))
+            .count();
+        assert_eq!(
+            (
+                n.load(Ordering::Relaxed),
+                state.stop,
+                state.usage.total(),
+                edit.from,
+                edits
+            ),
+            (1, Some(StopReason::Completed), 5, 0, 1)
+        );
+        assert!(
+            state.history[0]
+                .content
+                .starts_with("[Summary of the earlier conversation]")
+        );
+        assert!(
+            state
+                .history
+                .iter()
+                .all(|message| !message.content.contains("m0"))
+        );
+        assert!(!seen.lock().unwrap().contains("ada@b.ch"));
+        assert!(
+            worker.model.requests()[0]
+                .messages
+                .iter()
+                .all(|message| !message.content.contains("m0"))
+        );
+        let rec = log
+            .iter()
+            .find(|rec| matches!(rec.event, Event::HistoryEdited { .. }))
+            .unwrap();
+        let again = ready(worker.journal.append(
+            &input.run,
+            Seq::new(99),
+            Epoch::new(0),
+            &compact_key(&input.run, 0),
+            Timestamp::new(0),
+            std::slice::from_ref(&rec.event),
+        ))
+        .unwrap();
+        assert_eq!(
+            (again, fold(&input.run, &log).unwrap().history),
+            (rec.seq, state.history.clone())
+        );
+        ready(worker.run(&input)).unwrap();
+        assert_eq!(n.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn below_the_threshold_nothing_compacts() {
+        let input = long_chat("short", u64::MAX);
+        let (mut worker, n, _) = with_memo(vec![Ok(text("done"))]);
+        ready(worker.run(&input)).unwrap();
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        assert_eq!(n.load(Ordering::Relaxed), 0);
+        assert!(
+            log.iter()
+                .all(|rec| !matches!(rec.event, Event::HistoryEdited { .. }))
+        );
+    }
+
+    #[test]
+    fn context_length_compacts_once_and_a_second_gives_up() {
+        let mut input = long_chat("ctx-ok", u64::MAX);
+        let (mut worker, n, _) = with_memo(vec![
+            Err(fail(ErrorClass::ContextLength, None)),
+            Ok(text("fits")),
+        ]);
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("context-length run did not finish");
+        };
+        assert_eq!(
+            (
+                state.stop,
+                answer(&state).as_deref(),
+                n.load(Ordering::Relaxed)
+            ),
+            (Some(StopReason::Completed), Some("fits"), 1)
+        );
+        input.run = RunId::new("ctx-stop");
+        let (mut worker, n, _) = with_memo(vec![
+            Err(fail(ErrorClass::ContextLength, None)),
+            Err(fail(ErrorClass::ContextLength, None)),
+        ]);
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("second context-length did not finish");
+        };
+        assert_eq!(
+            (state.stop, n.load(Ordering::Relaxed)),
+            (Some(StopReason::Failed), 1)
+        );
+    }
+
+    #[test]
+    fn compaction_keeps_a_tool_call_with_its_result() {
+        let mut input = input("pairs");
+        input.pin.compact_tokens = Some(1);
+        let mut call = message(Role::Assistant, "look".into());
+        call.tool_calls = vec![ToolCall {
+            id: CallId::new("c1"),
+            name: "grep".into(),
+            arguments: serde_json::json!({}),
+        }];
+        let mut result = message(Role::Tool, "hit".into());
+        result.tool_call_id = Some(CallId::new("c1"));
+        result.name = Some("grep".into());
+        input.input.messages = vec![
+            message(Role::User, "old-a".into()),
+            message(Role::User, "old-b".into()),
+            message(Role::User, "old-c".into()),
+            call,
+            result,
+            message(Role::User, "keep-a".into()),
+            message(Role::User, "keep-b".into()),
+            message(Role::User, "keep-c".into()),
+            message(Role::User, "keep-d".into()),
+            message(Role::User, "keep-e".into()),
+        ];
+        let (mut worker, _, _) = with_memo(vec![Ok(text("done"))]);
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("pair run did not finish");
+        };
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        assert_eq!(compact_edit(&log).to, 3);
+        assert_eq!(
+            (
+                state.history[1].role,
+                state.history[1].tool_calls.is_empty(),
+                state.history[2].role
+            ),
+            (Role::Assistant, false, Role::Tool)
+        );
     }
 
     #[test]
@@ -1859,6 +2162,7 @@ mod tests {
             waker: NoopWaker,
             sinks: Vec::new(),
             guard: Rules::new(),
+            compactor: Box::new(NoCompact),
         };
         let Outcome::Done(state) = ready(resumed.run(&input)).unwrap() else {
             panic!("resume did not finish");
@@ -2201,6 +2505,7 @@ mod tests {
             waker: NoopWaker,
             sinks: Vec::new(),
             guard: Rules::new(),
+            compactor: Box::new(NoCompact),
         };
         let clean_in = input("sweep");
         let want = run_until_stop(&mut clean, &clean_in).unwrap();
@@ -2237,6 +2542,7 @@ mod tests {
                 waker: NoopWaker,
                 sinks: Vec::new(),
                 guard: Rules::new(),
+                compactor: Box::new(NoCompact),
             };
             let case = input("sweep");
             let first = run_until_stop(&mut worker, &case);
@@ -2325,6 +2631,7 @@ mod tests {
             waker: NoopWaker,
             sinks: Vec::new(),
             guard: Rules::new(),
+            compactor: Box::new(NoCompact),
         }
     }
 
@@ -2454,6 +2761,7 @@ mod tests {
                 waker: NoopWaker,
                 sinks: Vec::new(),
                 guard: Rules::new(),
+                compactor: Box::new(NoCompact),
             };
             ready(worker.run(&parent)).unwrap();
             let first = ready(worker.run_child(&child));
@@ -2484,6 +2792,7 @@ mod tests {
             waker: NoopWaker,
             sinks: Vec::new(),
             guard: Rules::new(),
+            compactor: Box::new(NoCompact),
         };
         let input = input_background("parent");
         assert!(ready(worker.run(&input)).is_err());
@@ -2622,6 +2931,7 @@ mod tests {
             waker: CountWake(hits.clone()),
             sinks: Vec::new(),
             guard: Rules::new(),
+            compactor: Box::new(NoCompact),
         };
         let parent = input("parent");
         let Outcome::Done(done) = ready(worker.run(&parent)).unwrap() else {
@@ -2799,6 +3109,7 @@ mod tests {
             waker: NoopWaker,
             sinks: Vec::new(),
             guard: Rules::new(),
+            compactor: Box::new(NoCompact),
         };
         let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
             panic!("parent did not finish");
@@ -2843,6 +3154,7 @@ mod tests {
             waker: NoopWaker,
             sinks: Vec::new(),
             guard: Rules::new(),
+            compactor: Box::new(NoCompact),
         };
         let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
             panic!("parent did not finish");
@@ -2935,6 +3247,7 @@ mod tests {
             waker: NoopWaker,
             sinks: Vec::new(),
             guard: Rules::new(),
+            compactor: Box::new(NoCompact),
         };
         let input = input_background("parent");
         let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
@@ -3073,6 +3386,7 @@ mod tests {
             waker: NoopWaker,
             sinks: Vec::new(),
             guard: Rules::new(),
+            compactor: Box::new(NoCompact),
         };
         let input = input_background("parent");
         let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
@@ -3162,6 +3476,7 @@ mod tests {
             waker: NoopWaker,
             sinks: Vec::new(),
             guard: Rules::new(),
+            compactor: Box::new(NoCompact),
         };
         let input = input_background("parent");
         let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
@@ -3323,6 +3638,7 @@ mod tests {
                     waker: NoopWaker,
                     sinks: Vec::new(),
                     guard,
+                    compactor: Box::new(NoCompact),
                 },
             )
         }
@@ -3397,6 +3713,7 @@ mod tests {
                 waker: NoopWaker,
                 sinks: Vec::new(),
                 guard: Pseudonymizer::new(MemVault::new(), key()),
+                compactor: Box::new(NoCompact),
             };
             let input = input("sig-pii");
             ready(worker.run(&input)).unwrap();
@@ -3478,6 +3795,7 @@ mod tests {
             waker: NoopWaker,
             sinks: Vec::new(),
             guard: Pseudonymizer::new(MemVault::new(), key()),
+            compactor: Box::new(NoCompact),
         };
         let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
             panic!("run did not finish");
@@ -3524,6 +3842,7 @@ mod tests {
             waker: NoopWaker,
             sinks: Vec::new(),
             guard: Pseudonymizer::new(MemVault::new(), key()),
+            compactor: Box::new(NoCompact),
         };
         ready(worker.run(&input)).unwrap();
         assert!(seen.lock().unwrap().is_null());

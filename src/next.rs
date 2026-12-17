@@ -39,6 +39,8 @@ pub enum Step {
     Limit {
         reason: StopReason,
     },
+    /// Summarise old history and record a `HistoryEdit`.
+    Compact,
 }
 
 impl Step {
@@ -54,6 +56,7 @@ impl Step {
             Step::Verify { .. } => EventKind::OutputChecked,
             Step::Close => EventKind::RunEnded,
             Step::Limit { .. } => EventKind::RunStopping,
+            Step::Compact => EventKind::HistoryEdited,
             Step::Sleep { .. } | Step::Park | Step::End => return None,
         })
     }
@@ -131,6 +134,9 @@ fn compose(s: &RunState, now: Timestamp) -> Step {
     {
         return Step::Limit { reason };
     }
+    if compact_due(s) {
+        return Step::Compact;
+    }
     Step::Compose {
         model: s
             .model_override
@@ -153,6 +159,17 @@ fn turn_limit(s: &RunState) -> Option<StopReason> {
         return Some(StopReason::BudgetExhausted);
     }
     None
+}
+
+/// Threshold on a new turn, or one context-length retry, and not twice in a turn.
+fn compact_due(s: &RunState) -> bool {
+    let Some(limit) = s.pin.as_ref().and_then(|pin| pin.compact_tokens) else {
+        return false;
+    };
+    if s.block_through == Some(s.turn) || crate::compact::cut(&s.history).is_none() {
+        return false;
+    }
+    s.compact_now || (opens_turn(s) && crate::compact::estimate(&s.history) >= limit)
 }
 
 /// True when the folded streak is past the pin's consecutive-call cap.

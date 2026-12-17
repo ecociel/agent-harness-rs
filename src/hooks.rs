@@ -171,6 +171,7 @@ mod tests {
                 to: 0,
                 insert: Vec::new(),
                 source: None,
+                usage: crate::Usage::default(),
             })
         }
 

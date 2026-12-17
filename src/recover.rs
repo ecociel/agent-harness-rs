@@ -15,6 +15,9 @@ const MAX_MS: u64 = 20_000;
 
 /// Chooses a recovery from the pin and the folded attempt count.
 pub fn default_recover(state: &RunState, err: &ModelError) -> Recovery {
+    if err.class == ErrorClass::ContextLength {
+        return context_length(state);
+    }
     if !retryable(err.class) {
         return Recovery::GiveUp;
     }
@@ -40,6 +43,22 @@ pub fn default_recover(state: &RunState, err: &ModelError) -> Recovery {
         },
         None => Recovery::GiveUp,
     }
+}
+
+/// One retry so the runner can compact, and only when the pin turned that on
+/// and this turn has not already compacted. A second context-length gives up.
+fn context_length(state: &RunState) -> Recovery {
+    let on = state
+        .pin
+        .as_ref()
+        .is_some_and(|pin| pin.compact_tokens.is_some());
+    let blocked = state.block_through == Some(state.turn);
+    if on && !blocked && crate::compact::cut(&state.history).is_some() {
+        return Recovery::Retry {
+            after: Duration::ZERO,
+        };
+    }
+    Recovery::GiveUp
 }
 
 fn retryable(class: ErrorClass) -> bool {
@@ -114,6 +133,7 @@ mod tests {
             max_repeat_calls: None,
             max_model_attempts: Some(2),
             fallback_models: vec!["backup".into()],
+            compact_tokens: None,
         });
         s
     }
