@@ -325,9 +325,8 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             from
         }
         Event::ChildCompleted { completion } => note_completion(&mut s, from, completion),
-        Event::ChildSteered { .. }
-        | Event::ChildCancelRequested { .. }
-        | Event::CompletionDelivered { .. } => return Err(illegal()),
+        Event::ChildSteered { .. } | Event::ChildCancelRequested { .. } => from,
+        Event::CompletionDelivered { .. } => return Err(illegal()),
     };
 
     if !row.contains(&to) {

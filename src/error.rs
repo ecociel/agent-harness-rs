@@ -17,6 +17,8 @@ pub enum HarnessError {
     NoSuchRun,
     #[error("stale signal")]
     StaleSignal,
+    #[error("run is not a child of parent")]
+    NotAChild,
     #[error("illegal transition from {from:?} on {event}")]
     IllegalTransition { from: State, event: &'static str },
     #[error("journal decode failed: {0}")]
@@ -42,6 +44,7 @@ mod tests {
             (HarnessError::Fenced(Epoch::new(3)), "run fenced by epoch 3"),
             (HarnessError::NoSuchRun, "no such run"),
             (HarnessError::StaleSignal, "stale signal"),
+            (HarnessError::NotAChild, "run is not a child of parent"),
             (
                 HarnessError::IllegalTransition {
                     from: State::Gate,
