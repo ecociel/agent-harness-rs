@@ -1,4 +1,8 @@
-//! One text turn: run, fold the journal, and check `next` ends.
+//! One model reply, then the journal folded back to the same state.
+//!
+//! `Agent::run` records the turn. `fold` rebuilds that state from the journal alone. `next` then returns end, so a resume has nothing left to do.
+//!
+//! Run `cargo run --example one_turn`.
 
 use ecociel_agent_harness::{
     Agent, Clock, FinishReason, HookList, Input, Journal, MemJournal, Message, ModelError,
@@ -101,6 +105,7 @@ fn main() {
     };
     let log = poll(agent.journal.read(&run, Seq::new(0))).unwrap();
     let folded = fold(&run, &log).unwrap();
+    println!("state {}", done.state.as_str());
     assert_eq!(folded, done);
     assert!(matches!(next(&folded, Timestamp::new(0)), Step::End));
 }
