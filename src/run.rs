@@ -2983,16 +2983,22 @@ mod tests {
         TenantKey::new([7; 32])
     }
 
-    #[rustfmt::skip]
     mod redact_proof {
         use super::*;
 
         struct Down;
         impl Vault for Down {
-            fn put(&self, _: &Token, _: &str) -> impl Future<Output = Result<(), VaultError>> + Send {
+            fn put(
+                &self,
+                _: &Token,
+                _: &str,
+            ) -> impl Future<Output = Result<(), VaultError>> + Send {
                 std::future::ready(Err(VaultError::Unavailable("down".into())))
             }
-            fn get(&self, _: &Token) -> impl Future<Output = Result<Option<String>, VaultError>> + Send {
+            fn get(
+                &self,
+                _: &Token,
+            ) -> impl Future<Output = Result<Option<String>, VaultError>> + Send {
                 std::future::ready(Err(VaultError::Unavailable("down".into())))
             }
         }
@@ -3000,19 +3006,25 @@ mod tests {
         fn secret_worker<G: Engine>(
             run: &str,
             guard: G,
-        ) -> (Input, Agent<MemJournal, ScriptedProvider, Manual, NoopWaker, G>) {
+        ) -> (
+            Input,
+            Agent<MemJournal, ScriptedProvider, Manual, NoopWaker, G>,
+        ) {
             let mut input = input(run);
             input.input.messages[0].content = SECRET.into();
-            (input, Agent {
-                journal: MemJournal::new(),
-                model: ScriptedProvider::new(vec![Ok(text("done"))]),
-                tools: ToolRegistry::new(),
-                hooks: HookList::new(),
-                clock: Manual(Mutex::new(Timestamp::new(0))),
-                waker: NoopWaker,
-                sinks: Vec::new(),
-                guard,
-            })
+            (
+                input,
+                Agent {
+                    journal: MemJournal::new(),
+                    model: ScriptedProvider::new(vec![Ok(text("done"))]),
+                    tools: ToolRegistry::new(),
+                    hooks: HookList::new(),
+                    clock: Manual(Mutex::new(Timestamp::new(0))),
+                    waker: NoopWaker,
+                    sinks: Vec::new(),
+                    guard,
+                },
+            )
         }
 
         #[test]
@@ -3022,16 +3034,33 @@ mod tests {
             ready(worker.run(&input)).unwrap();
             let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
             let body = dump(&log);
-            assert!(!leaked(&body) && body.contains("[redacted:api_key]") && body.contains("⟦email:"));
-            assert!(worker.model.requests()[0].messages.iter()
-                .all(|m| !leaked(&m.content) && m.content.contains("⟦email:")));
+            assert!(
+                !leaked(&body) && body.contains("[redacted:api_key]") && body.contains("⟦email:")
+            );
+            assert!(
+                worker.model.requests()[0]
+                    .messages
+                    .iter()
+                    .all(|m| !leaked(&m.content) && m.content.contains("⟦email:"))
+            );
             let n = log.len();
             let first = log[0].event.clone();
             let idem = step_key(&input.run, Seq::new(0), first.kind());
             ready(worker.journal.append(
-                &input.run, Seq::new(0), Epoch::new(1), &idem, Timestamp::new(0), &[first],
-            )).unwrap();
-            assert_eq!(ready(worker.journal.read(&input.run, Seq::new(0))).unwrap().len(), n);
+                &input.run,
+                Seq::new(0),
+                Epoch::new(1),
+                &idem,
+                Timestamp::new(0),
+                &[first],
+            ))
+            .unwrap();
+            assert_eq!(
+                ready(worker.journal.read(&input.run, Seq::new(0)))
+                    .unwrap()
+                    .len(),
+                n
+            );
             let (other, mut again) =
                 secret_worker("redact-b", Pseudonymizer::new(MemVault::new(), key()));
             ready(again.run(&other)).unwrap();
@@ -3045,8 +3074,7 @@ mod tests {
 
         #[test]
         fn a_failing_vault_ends_failed_with_nothing_raw() {
-            let (input, mut worker) =
-                secret_worker("redact-fail", Pseudonymizer::new(Down, key()));
+            let (input, mut worker) = secret_worker("redact-fail", Pseudonymizer::new(Down, key()));
             let err = ready(worker.run(&input)).unwrap_err();
             assert_eq!(err.to_string(), "redaction failed");
             let body = dump(&ready(worker.journal.read(&input.run, Seq::new(0))).unwrap());
@@ -3072,13 +3100,22 @@ mod tests {
             };
             let input = input("sig-pii");
             ready(worker.run(&input)).unwrap();
-            let signal = Signal { value: Some("ok ada@b.ch".into()), ..Signal::default() };
+            let signal = Signal {
+                value: Some("ok ada@b.ch".into()),
+                ..Signal::default()
+            };
             ready(worker.signal(&input.run, &WaitId::new("approve"), signal.clone())).unwrap();
             ready(worker.signal(&input.run, &WaitId::new("approve"), signal)).unwrap();
             let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
             let body = dump(&log);
-            let n = log.iter().filter(|r| matches!(r.event, Event::WaitResolved { .. })).count();
-            assert_eq!((n, leaked(&body), body.contains("⟦email:")), (1, false, true));
+            let n = log
+                .iter()
+                .filter(|r| matches!(r.event, Event::WaitResolved { .. }))
+                .count();
+            assert_eq!(
+                (n, leaked(&body), body.contains("⟦email:")),
+                (1, false, true)
+            );
         }
     }
 
