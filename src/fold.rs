@@ -29,6 +29,8 @@ pub struct PendingRetry {
 pub struct CallState {
     pub call: ToolCall,
     pub decision: Option<Decision>,
+    /// The approval wait that set `decision` to `Allow`, when one did.
+    pub granted: Option<WaitId>,
     pub started: Option<Effect>,
     pub outcome: Option<ToolOutcome>,
 }
@@ -76,6 +78,8 @@ pub struct RunState {
     pub compact_now: bool,
     /// Compaction already ran for this turn number.
     pub block_through: Option<u32>,
+    /// An untrusted tool has returned content. Sticky for the rest of the run.
+    pub tainted: bool,
 }
 
 impl RunState {
@@ -104,6 +108,7 @@ impl RunState {
             model_attempts: 0,
             compact_now: false,
             block_through: None,
+            tainted: false,
         }
     }
 }
@@ -205,6 +210,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     .map(|call| CallState {
                         call: call.clone(),
                         decision: None,
+                        granted: None,
                         started: None,
                         outcome: None,
                     })
@@ -267,7 +273,14 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             call_mut(&mut s.calls, call).ok_or_else(illegal)?.started = Some(*effect);
             State::Tools
         }
-        Event::ToolDone { call, outcome } => {
+        Event::ToolDone {
+            call,
+            outcome,
+            untrusted,
+        } => {
+            if *untrusted {
+                s.tainted = true;
+            }
             call_mut(&mut s.calls, call).ok_or_else(illegal)?.outcome = Some(outcome.clone());
             settle(&mut s)
         }
@@ -306,9 +319,10 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                         c.outcome = Some(ToolOutcome::Denied { reason });
                     }
                 }
-                Wait::Approval { call, .. } => {
+                Wait::Approval { id, call } => {
                     if let Some(c) = call_mut(&mut s.calls, &call) {
                         c.decision = Some(Decision::Allow);
+                        c.granted = Some(id.clone());
                     }
                 }
                 Wait::Connector { call, .. } | Wait::UnknownOutcome { call, .. } => {
@@ -520,7 +534,7 @@ pub(crate) mod tests {
             (reply(&["c1"]), S::Gate),
             (gate("c1", Decision::Allow), S::Tools),
             (start("c1", Effect::Read), S::Tools),
-            (Event::ToolDone { call: c("c1"), outcome: ToolOutcome::Ok { content: "42".into() } }, S::Compose),
+            (Event::ToolDone { call: c("c1"), outcome: ToolOutcome::Ok { content: "42".into() }, untrusted: false }, S::Compose),
             (model(0), S::Model),
             (Event::ModelLost { turn: 2 }, S::Compose),
             (model(1), S::Model),
@@ -610,6 +624,30 @@ pub(crate) mod tests {
         assert_eq!(pin.max_model_attempts, None);
         assert!(pin.fallback_models.is_empty());
         assert_eq!(pin.compact_tokens, None);
+    }
+
+    #[test]
+    fn an_old_tool_done_does_not_taint() {
+        let event: Event = serde_json::from_value(json!({
+            "kind": "tool_done",
+            "call": "c1",
+            "outcome": {"kind": "ok", "content": "42"}
+        }))
+        .unwrap();
+        let mut state = RunState::new(RunId::new("r1"));
+        state.state = State::Tools;
+        state.calls.push(CallState {
+            call: ToolCall {
+                id: CallId::new("c1"),
+                name: "grep".into(),
+                arguments: json!({}),
+            },
+            decision: Some(Decision::Allow),
+            granted: None,
+            started: Some(Effect::Read),
+            outcome: None,
+        });
+        assert!(!fold_one(state, &rec(1, event)).unwrap().tainted);
     }
 
     #[test]

@@ -134,7 +134,8 @@ impl HookList {
     }
 }
 
-/// Phase 3 points. Nothing in this slice calls them.
+/// Phase 3 points. Redaction wraps record. Approval is re-checked in
+/// `execute`. Taint is a folded fact the gate hook can read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Phase3 {
@@ -338,6 +339,7 @@ mod tests {
         let open = vec![CallState {
             call: call.clone(),
             decision: None,
+            granted: None,
             started: None,
             outcome: None,
         }];

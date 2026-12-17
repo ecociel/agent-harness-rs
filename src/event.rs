@@ -303,6 +303,9 @@ pub enum Event {
     ToolDone {
         call: CallId,
         outcome: crate::tool::ToolOutcome,
+        /// Set when an untrusted tool returned content. Fold turns this into taint.
+        #[serde(default, skip_serializing_if = "is_false")]
+        untrusted: bool,
     },
     ToolLost {
         call: CallId,
@@ -437,7 +440,7 @@ mod tests {
                 "by": "policy", "tags": [{"key": "risk", "value": "write"}]})),
             (Event::ToolStarted { call: c1.clone(), effect: Effect::Once, key: IdemKey::new("k1") },
              json!({"kind": "tool_started", "call": "c1", "effect": "once", "key": "k1"})),
-            (Event::ToolDone { call: c1.clone(), outcome: ToolOutcome::Ok { content: "42".into() } },
+            (Event::ToolDone { call: c1.clone(), outcome: ToolOutcome::Ok { content: "42".into() }, untrusted: false },
              json!({"kind": "tool_done", "call": "c1", "outcome": {"kind": "ok", "content": "42"}})),
             (Event::ToolLost { call: c1 }, json!({"kind": "tool_lost", "call": "c1"})),
             (Event::WaitResolved { wait: WaitId::new("w1"),

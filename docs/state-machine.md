@@ -29,6 +29,7 @@ and `closing`. The terminal states `done`, `stopped` and `failed` accept
 | `gate` | `child_completed` | `gate` |
 | `gate` | `child_steered` | `gate` |
 | `gate` | `child_cancel_requested` | `gate` |
+| `tools` | `tool_gated` | `tools`, `gate`, `suspended`, `compose`, `closing` |
 | `tools` | `tool_started` | `tools` |
 | `tools` | `tool_done` | `tools`, `compose`, `suspended`, `closing` |
 | `tools` | `tool_lost` | `tools`, `gate`, `compose`, `suspended` |
