@@ -7,7 +7,8 @@
 //!
 //! `start_background` is a runner builtin. When the pin lists it, the model
 //! sees its spec. The runner starts the child, then appends `ChildSpawned`
-//! with `ToolDone` in one parent write.
+//! with `ToolDone` in one parent write. The child inherits that pin, so
+//! nesting stays unbounded until the depth and fan-out caps in slice 17.
 
 use std::future::Future;
 
@@ -445,6 +446,22 @@ impl<J: Journal, M: ModelProvider, C: Clock> Agent<J, M, C> {
                 "start_background is not pinned".into(),
             ));
         }
+        let Some(task) = child_task(&call.arguments) else {
+            let mut outcome = ToolOutcome::Failed {
+                message: "start_background requires prompt".into(),
+            };
+            self.hooks.after_tool(&state, call, &mut outcome);
+            self.record(
+                state,
+                epoch,
+                Event::ToolDone {
+                    call: id.clone(),
+                    outcome,
+                },
+            )
+            .await?;
+            return Ok(());
+        };
         let key = tool_key(&state.id, id);
         let started = Event::ToolStarted {
             call: id.clone(),
@@ -452,7 +469,6 @@ impl<J: Journal, M: ModelProvider, C: Clock> Agent<J, M, C> {
             key: key.clone(),
         };
         let state = self.record(state, epoch, started).await?;
-        let task = child_task(&call.arguments)?;
         let Started { child, spawned } = start_child(
             &self.journal,
             &state.id,
@@ -528,14 +544,9 @@ fn background_spec() -> ToolSpec {
     }
 }
 
-fn child_task(args: &serde_json::Value) -> Result<ChildTask, crate::HarnessError> {
-    let prompt = args
-        .get("prompt")
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| {
-            crate::HarnessError::Unavailable("start_background requires prompt".into())
-        })?;
-    Ok(ChildTask {
+fn child_task(args: &serde_json::Value) -> Option<ChildTask> {
+    let prompt = args.get("prompt").and_then(|value| value.as_str())?;
+    Some(ChildTask {
         prompt: prompt.to_owned(),
     })
 }
@@ -1674,7 +1685,43 @@ mod tests {
     }
 
     #[test]
-    fn the_orphan_sweep_finds_an_unfinished_child() {
+    fn a_call_without_a_prompt_fails_the_tool_and_starts_no_child() {
+        let bad = Response {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: CallId::new("c1"),
+                name: START_BACKGROUND.into(),
+                arguments: serde_json::json!({}),
+            }],
+            finish: FinishReason::ToolCalls,
+            usage: Usage::default(),
+            opaque: None,
+            source: None,
+        };
+        let mut worker = background_agent(MemJournal::new(), vec![Ok(bad), Ok(text("done"))]);
+        let input = input_background("parent");
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("parent did not finish");
+        };
+        assert_eq!(state.state, State::Done);
+        assert!(state.children.is_empty());
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        assert!(
+            log.iter()
+                .all(|rec| !matches!(rec.event, Event::ToolStarted { .. }))
+        );
+        assert!(log.iter().any(|rec| matches!(
+            &rec.event,
+            Event::ToolDone {
+                outcome: ToolOutcome::Failed { message },
+                ..
+            } if message == "start_background requires prompt"
+        )));
+        assert_eq!(worker.journal.run_ids(), vec![input.run]);
+    }
+
+    #[test]
+    fn the_sweep_finds_an_unfinished_child() {
         let mut worker = background_agent(
             MemJournal::new(),
             vec![
@@ -1686,14 +1733,14 @@ mod tests {
         let input = input_background("parent");
         ready(worker.run(&input)).unwrap();
         let child = RunId::new("child:parent:c1");
-        let orphans = ready(crate::orphan_children(
+        let unfinished = ready(crate::unfinished_children(
             &worker.journal,
             &worker.journal.run_ids(),
         ))
         .unwrap();
-        assert_eq!(orphans, vec![child.clone()]);
+        assert_eq!(unfinished, vec![child.clone()]);
         ready(worker.run_child(&child)).unwrap();
-        let after = ready(crate::orphan_children(
+        let after = ready(crate::unfinished_children(
             &worker.journal,
             &worker.journal.run_ids(),
         ))

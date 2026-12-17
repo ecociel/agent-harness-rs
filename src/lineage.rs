@@ -4,8 +4,8 @@
 //! The id uses no clock and no randomness. Only the child's journal is written
 //! here. The runner records `ChildSpawned` on the parent.
 //!
-//! [`orphan_children`] is a pure scan over run ids the host already lists. A
-//! child with `RunStarted.parent` set that is not terminal is due for resume.
+//! [`unfinished_children`] returns every non-terminal run whose `RunStarted`
+//! named a parent. The host supplies the run list.
 
 use std::future::Future;
 
@@ -92,11 +92,11 @@ pub trait LineageReader: Journal {
 /// The host passes every run id it can see (for example [`crate::MemJournal::run_ids`]).
 /// This function does not discover runs. A Postgres journal will plug the same
 /// scan into its own listing later.
-pub async fn orphan_children<J: Journal>(
+pub async fn unfinished_children<J: Journal>(
     journal: &J,
     runs: &[RunId],
 ) -> Result<Vec<RunId>, HarnessError> {
-    let mut orphans = Vec::new();
+    let mut unfinished = Vec::new();
     for run in runs {
         let log = journal.read(run, Seq::new(0)).await?;
         let state = fold(run, &log)?;
@@ -109,9 +109,9 @@ pub async fn orphan_children<J: Journal>(
         ) {
             continue;
         }
-        orphans.push(run.clone());
+        unfinished.push(run.clone());
     }
-    Ok(orphans)
+    Ok(unfinished)
 }
 
 #[cfg(test)]
