@@ -21,11 +21,14 @@
 //! conflict reloads. A child that ends, or parks on an approval or unknown
 //! outcome, appends `ChildCompleted` to its parent at the parent's epoch,
 //! with no claim.
+//!
+//! [`crate::Engine`] redacts payloads before append and before the model call.
 
 use std::future::Future;
 
 use serde_json::json;
 
+use crate::scrub::{self, Engine, Rules};
 use crate::tool::{Effect, Risk, ToolSpec};
 use crate::wake::{NoopWaker, Waker};
 use crate::{
@@ -61,8 +64,8 @@ pub enum Outcome {
     Budget(RunState),
 }
 
-/// Journal, model, tools, hooks, clock, sinks, and completion hint for one worker.
-pub struct Agent<J, M, C, W = NoopWaker> {
+/// Journal, model, tools, hooks, clock, sinks, and always-on redaction `guard`.
+pub struct Agent<J, M, C, W = NoopWaker, G = Rules> {
     pub journal: J,
     pub model: M,
     pub tools: ToolRegistry,
@@ -70,9 +73,10 @@ pub struct Agent<J, M, C, W = NoopWaker> {
     pub clock: C,
     pub waker: W,
     pub sinks: Vec<Box<dyn EventSink>>,
+    pub guard: G,
 }
 
-impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
+impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
     /// Runs until the run ends or parks.
     pub async fn run(&mut self, input: &Input) -> Result<Outcome, crate::HarnessError> {
         self.drive(input, u32::MAX).await
@@ -158,6 +162,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
         signal: Signal,
     ) -> Result<RunState, crate::HarnessError> {
         let state = self.load(run).await?;
+        let signal = scrub::scrub_signal(&self.guard, signal).await?;
         let event = Event::WaitResolved {
             wait: wait.clone(),
             signal: signal.clone(),
@@ -348,10 +353,14 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
         child: &RunId,
         message: &str,
     ) -> Result<WaitId, crate::HarnessError> {
-        let signal = Signal {
-            value: Some(message.to_owned()),
-            ..Signal::default()
-        };
+        let signal = scrub::scrub_signal(
+            &self.guard,
+            Signal {
+                value: Some(message.to_owned()),
+                ..Signal::default()
+            },
+        )
+        .await?;
         let state = self.load(child).await?;
         if let Some(id) = state.waits.iter().find_map(|wait| match wait {
             Wait::User { id } => Some(id.clone()),
@@ -477,6 +486,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
         let event = Event::ChildCompleted {
             completion: completion.clone(),
         };
+        let event = scrub::scrub_event(&self.guard, &event).await?;
         let key = IdemKey::new(format!(
             "{parent}:child:{}:{}",
             state.id,
@@ -533,6 +543,45 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
     }
 
     async fn write_batch(
+        &mut self,
+        state: RunState,
+        epoch: Epoch,
+        key: IdemKey,
+        events: &[Event],
+    ) -> Result<RunState, crate::HarnessError> {
+        let clean = match scrub::scrub_events(&self.guard, events).await {
+            Ok(clean) => clean,
+            Err(crate::HarnessError::Redaction) => {
+                return self.stop_for_redaction(state, epoch, key, events).await;
+            }
+            Err(err) => return Err(err),
+        };
+        self.append_plain(state, epoch, key, &clean).await
+    }
+
+    async fn stop_for_redaction(
+        &mut self,
+        state: RunState,
+        epoch: Epoch,
+        key: IdemKey,
+        failed: &[Event],
+    ) -> Result<RunState, crate::HarnessError> {
+        let batch = failure_batch(&state, failed);
+        if !batch.is_empty() {
+            self.append_plain(state, epoch, key, &batch).await?;
+        }
+        Err(crate::HarnessError::Redaction)
+    }
+
+    async fn fail_redaction(&mut self, state: RunState, epoch: Epoch) -> crate::HarnessError {
+        let key = step_key(&state.id, state.seq, EventKind::RunStopping);
+        match self.stop_for_redaction(state, epoch, key, &[]).await {
+            Ok(_) => crate::HarnessError::Redaction,
+            Err(err) => err,
+        }
+    }
+
+    async fn append_plain(
         &mut self,
         mut state: RunState,
         epoch: Epoch,
@@ -653,6 +702,12 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
         }
         let mut request = self.request(&state, model);
         self.hooks.before_model(&state, &mut request);
+        if scrub::scrub_request(&self.guard, &mut request)
+            .await
+            .is_err()
+        {
+            return Err(self.fail_redaction(state, epoch).await);
+        }
         let (turn, attempt) = turn_attempt(&state);
         let started = Event::ModelStarted {
             turn,
@@ -772,7 +827,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
                 "start_background is not pinned".into(),
             ));
         }
-        let Some(task) = child_task(&call.arguments) else {
+        let Some(mut task) = child_task(&call.arguments) else {
             return self
                 .reject_tool(state, epoch, call, id, "start_background requires prompt")
                 .await;
@@ -780,6 +835,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
         if let Some(message) = self.child_cap(&state, &pin).await? {
             return self.reject_tool(state, epoch, call, id, message).await;
         }
+        task.prompt = match self.guard.text(&task.prompt).await {
+            Ok(prompt) => prompt,
+            Err(_) => return Err(self.fail_redaction(state, epoch).await),
+        };
         let key = tool_key(&state.id, id);
         let started = Event::ToolStarted {
             call: id.clone(),
@@ -956,6 +1015,42 @@ fn still_legal(state: &RunState, events: &[Event], at: Timestamp) -> bool {
     true
 }
 
+fn failure_batch(state: &RunState, failed: &[Event]) -> Vec<Event> {
+    let mut batch = Vec::new();
+    if state.state == crate::State::Start {
+        let Some(Event::RunStarted { pin, parent, .. }) = failed.first() else {
+            return batch;
+        };
+        let mut pin = pin.clone();
+        pin.instructions.clear();
+        batch.push(Event::RunStarted {
+            input: RunInput::default(),
+            pin,
+            parent: parent.clone(),
+        });
+    }
+    let stopping = Event::RunStopping {
+        reason: StopReason::Failed,
+        hook: None,
+    };
+    let ended = Event::RunEnded {
+        reason: StopReason::Failed,
+        output: Some("redaction failed".into()),
+    };
+    let cursor = if batch.is_empty() {
+        state.state
+    } else {
+        crate::State::Compose
+    };
+    if legal(cursor, &stopping) {
+        batch.push(stopping);
+        batch.push(ended);
+    } else if legal(cursor, &ended) {
+        batch.push(ended);
+    }
+    batch
+}
+
 fn emit<'a>(sinks: &'a mut [Box<dyn EventSink>], recorded: &[Recorded]) {
     let mut refs: Vec<&'a mut dyn EventSink> = Vec::with_capacity(sinks.len());
     for sink in sinks {
@@ -1048,8 +1143,9 @@ mod tests {
     use crate::testing::ScriptedProvider;
     use crate::tool::ToolSpec;
     use crate::{
-        Effect, ErrorClass, FinishReason, HarnessError, Hooks, Journal, MemJournal, ModelError,
-        Response, Risk, State, Tool, ToolError, Usage,
+        Effect, ErrorClass, FinishReason, HarnessError, Hooks, Journal, MemJournal, MemVault,
+        ModelError, Pseudonymizer, Response, Risk, State, TenantKey, Token, Tool, ToolError, Usage,
+        Vault, VaultError,
     };
 
     struct Manual(Mutex<Timestamp>);
@@ -1294,6 +1390,7 @@ mod tests {
             clock: Manual(Mutex::new(Timestamp::new(0))),
             waker: NoopWaker,
             sinks: Vec::new(),
+            guard: Rules::new(),
         }
     }
 
@@ -1445,6 +1542,7 @@ mod tests {
             clock: Manual(Mutex::new(Timestamp::new(0))),
             waker: NoopWaker,
             sinks: Vec::new(),
+            guard: Rules::new(),
         };
         let Outcome::Done(state) = ready(resumed.run(&input)).unwrap() else {
             panic!("resume did not finish");
@@ -1786,6 +1884,7 @@ mod tests {
             clock: Manual(Mutex::new(Timestamp::new(0))),
             waker: NoopWaker,
             sinks: Vec::new(),
+            guard: Rules::new(),
         };
         let clean_in = input("sweep");
         let want = run_until_stop(&mut clean, &clean_in).unwrap();
@@ -1821,6 +1920,7 @@ mod tests {
                 clock: Manual(Mutex::new(Timestamp::new(0))),
                 waker: NoopWaker,
                 sinks: Vec::new(),
+                guard: Rules::new(),
             };
             let case = input("sweep");
             let first = run_until_stop(&mut worker, &case);
@@ -1908,6 +2008,7 @@ mod tests {
             clock: Manual(Mutex::new(Timestamp::new(0))),
             waker: NoopWaker,
             sinks: Vec::new(),
+            guard: Rules::new(),
         }
     }
 
@@ -2036,6 +2137,7 @@ mod tests {
                 clock: Manual(Mutex::new(Timestamp::new(0))),
                 waker: NoopWaker,
                 sinks: Vec::new(),
+                guard: Rules::new(),
             };
             ready(worker.run(&parent)).unwrap();
             let first = ready(worker.run_child(&child));
@@ -2065,6 +2167,7 @@ mod tests {
             clock: Manual(Mutex::new(Timestamp::new(0))),
             waker: NoopWaker,
             sinks: Vec::new(),
+            guard: Rules::new(),
         };
         let input = input_background("parent");
         assert!(ready(worker.run(&input)).is_err());
@@ -2202,6 +2305,7 @@ mod tests {
             clock: Manual(Mutex::new(Timestamp::new(0))),
             waker: CountWake(hits.clone()),
             sinks: Vec::new(),
+            guard: Rules::new(),
         };
         let parent = input("parent");
         let Outcome::Done(done) = ready(worker.run(&parent)).unwrap() else {
@@ -2378,6 +2482,7 @@ mod tests {
             clock: Manual(Mutex::new(Timestamp::new(0))),
             waker: NoopWaker,
             sinks: Vec::new(),
+            guard: Rules::new(),
         };
         let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
             panic!("parent did not finish");
@@ -2421,6 +2526,7 @@ mod tests {
             clock: Manual(Mutex::new(Timestamp::new(0))),
             waker: NoopWaker,
             sinks: Vec::new(),
+            guard: Rules::new(),
         };
         let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
             panic!("parent did not finish");
@@ -2511,6 +2617,7 @@ mod tests {
             clock: Manual(Mutex::new(Timestamp::new(0))),
             waker: NoopWaker,
             sinks: Vec::new(),
+            guard: Rules::new(),
         };
         let input = input_background("parent");
         let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
@@ -2648,6 +2755,7 @@ mod tests {
             clock: Manual(Mutex::new(Timestamp::new(0))),
             waker: NoopWaker,
             sinks: Vec::new(),
+            guard: Rules::new(),
         };
         let input = input_background("parent");
         let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
@@ -2736,6 +2844,7 @@ mod tests {
             clock: Manual(Mutex::new(Timestamp::new(0))),
             waker: NoopWaker,
             sinks: Vec::new(),
+            guard: Rules::new(),
         };
         let input = input_background("parent");
         let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
@@ -2839,5 +2948,117 @@ mod tests {
             (ended.state, ended.children.len(), failed, empty),
             (State::Done, 0, true, true)
         );
+    }
+
+    #[rustfmt::skip]
+    mod redact_proof {
+        use super::*;
+
+        const SECRET: &str =
+            "mail ada@b.ch iban CH93 0076 2011 6238 5295 7 key sk-1234567890abcdef";
+
+        fn leaked(text: &str) -> bool {
+            text.contains("ada@b.ch") || text.contains("CH93") || text.contains("sk-1234567890abcdef")
+        }
+
+        fn dump(log: &[Recorded]) -> String {
+            log.iter().map(|rec| serde_json::to_string(&rec.event).unwrap()).collect()
+        }
+
+        fn key() -> TenantKey { TenantKey::new([7; 32]) }
+
+        struct Down;
+        impl Vault for Down {
+            fn put(&self, _: &Token, _: &str) -> impl Future<Output = Result<(), VaultError>> + Send {
+                std::future::ready(Err(VaultError::Unavailable("down".into())))
+            }
+            fn get(&self, _: &Token) -> impl Future<Output = Result<Option<String>, VaultError>> + Send {
+                std::future::ready(Err(VaultError::Unavailable("down".into())))
+            }
+        }
+
+        fn secret_worker<G: Engine>(
+            run: &str,
+            guard: G,
+        ) -> (Input, Agent<MemJournal, ScriptedProvider, Manual, NoopWaker, G>) {
+            let mut input = input(run);
+            input.input.messages[0].content = SECRET.into();
+            (input, Agent {
+                journal: MemJournal::new(),
+                model: ScriptedProvider::new(vec![Ok(text("done"))]),
+                tools: ToolRegistry::new(),
+                hooks: HookList::new(),
+                clock: Manual(Mutex::new(Timestamp::new(0))),
+                waker: NoopWaker,
+                sinks: Vec::new(),
+                guard,
+            })
+        }
+
+        #[test]
+        fn a_run_journals_tokens_and_a_replay_is_the_same_bytes() {
+            let (input, mut worker) =
+                secret_worker("redact-a", Pseudonymizer::new(MemVault::new(), key()));
+            ready(worker.run(&input)).unwrap();
+            let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+            let body = dump(&log);
+            assert!(!leaked(&body) && body.contains("[redacted:api_key]") && body.contains("⟦email:"));
+            assert!(worker.model.requests()[0].messages.iter()
+                .all(|m| !leaked(&m.content) && m.content.contains("⟦email:")));
+            let n = log.len();
+            let first = log[0].event.clone();
+            let idem = step_key(&input.run, Seq::new(0), first.kind());
+            ready(worker.journal.append(
+                &input.run, Seq::new(0), Epoch::new(1), &idem, Timestamp::new(0), &[first],
+            )).unwrap();
+            assert_eq!(ready(worker.journal.read(&input.run, Seq::new(0))).unwrap().len(), n);
+            let (other, mut again) =
+                secret_worker("redact-b", Pseudonymizer::new(MemVault::new(), key()));
+            ready(again.run(&other)).unwrap();
+            let second = ready(again.journal.read(&other.run, Seq::new(0))).unwrap();
+            let start = |log: &[Recorded]| match &log[0].event {
+                Event::RunStarted { input, .. } => input.messages[0].content.clone(),
+                _ => panic!("want run_started"),
+            };
+            assert_eq!(start(&log), start(&second));
+        }
+
+        #[test]
+        fn a_failing_vault_ends_failed_with_nothing_raw() {
+            let (input, mut worker) =
+                secret_worker("redact-fail", Pseudonymizer::new(Down, key()));
+            let err = ready(worker.run(&input)).unwrap_err();
+            assert_eq!(err.to_string(), "redaction failed");
+            let body = dump(&ready(worker.journal.read(&input.run, Seq::new(0))).unwrap());
+            assert!(!leaked(&body) && body.contains("\"output\":\"redaction failed\""));
+            assert_eq!(worker.model.requests().len(), 0);
+        }
+
+        #[test]
+        fn a_pii_signal_redelivers_as_a_noop() {
+            let wait = Wait::Approval {
+                id: WaitId::new("approve"),
+                call: CallId::new("c1"),
+            };
+            let mut worker = Agent {
+                journal: MemJournal::new(),
+                model: ScriptedProvider::new(vec![Ok(call("c1", "grep")), Ok(text("done"))]),
+                tools: grep(&Arc::new(AtomicUsize::new(0))),
+                hooks: await_hooks(wait),
+                clock: Manual(Mutex::new(Timestamp::new(0))),
+                waker: NoopWaker,
+                sinks: Vec::new(),
+                guard: Pseudonymizer::new(MemVault::new(), key()),
+            };
+            let input = input("sig-pii");
+            ready(worker.run(&input)).unwrap();
+            let signal = Signal { value: Some("ok ada@b.ch".into()), ..Signal::default() };
+            ready(worker.signal(&input.run, &WaitId::new("approve"), signal.clone())).unwrap();
+            ready(worker.signal(&input.run, &WaitId::new("approve"), signal)).unwrap();
+            let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+            let body = dump(&log);
+            let n = log.iter().filter(|r| matches!(r.event, Event::WaitResolved { .. })).count();
+            assert_eq!((n, leaked(&body), body.contains("⟦email:")), (1, false, true));
+        }
     }
 }
