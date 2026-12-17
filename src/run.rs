@@ -4287,7 +4287,7 @@ mod tests {
         }
     }
 
-    /// Records revealed args like [`Mail`], then returns a constant.
+    /// Records revealed args, then echoes the address in the result.
     struct Sent(Mail);
 
     impl Tool for Sent {
@@ -4303,13 +4303,14 @@ mod tests {
         ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>
         {
             *self.0.0.lock().unwrap() = args.clone();
+            let to = args["to"].as_str().unwrap_or("").to_owned();
             let _ = (call, key);
-            Box::pin(std::future::ready(Ok("sent".into())))
+            Box::pin(std::future::ready(Ok(format!("sent to {to}"))))
         }
     }
 
     #[test]
-    fn wrappers_observe_calls_in_order_and_see_no_raw_secrets() {
+    fn wrappers_observe_in_order_and_tool_after_sees_the_raw_result() {
         let clock = Arc::new(Mutex::new(Timestamp::new(0)));
         let log = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::new(Mutex::new(serde_json::Value::Null));
@@ -4380,8 +4381,19 @@ mod tests {
             ],
             "{lines:?}"
         );
-        assert!(lines.iter().all(|line| !leaked(line)), "{lines:?}");
-        assert!(lines.iter().any(|line| line.ends_with(":sent")));
+        let (after, rest): (Vec<_>, Vec<_>) = lines
+            .iter()
+            .partition(|line| line.starts_with("tool:after:"));
+        assert!(
+            after.iter().any(|line| line.contains("ada@b.ch")),
+            "{after:?}"
+        );
+        assert!(rest.iter().all(|line| !leaked(line)), "{rest:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("tool:before:") && !line.contains("ada@b.ch"))
+        );
         assert_eq!(seen.lock().unwrap()["to"], "ada@b.ch");
         let body = dump(&ready(worker.journal.read(&input.run, Seq::new(0))).unwrap());
         assert!(!leaked(&body));

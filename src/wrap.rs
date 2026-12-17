@@ -1,5 +1,5 @@
-//! Middleware around a model or a tool. Wrappers see redacted input and never
-//! append to the journal.
+//! Middleware around a model or a tool. `before` sees redacted input.
+//! [`ToolObserve::after`] sees the leaf's raw result. Wrappers never append.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -17,6 +17,11 @@ pub trait ModelObserve: Send + Sync {
 }
 
 /// Observes a tool call. Defaults do nothing.
+///
+/// `before` receives the journaled, redacted arguments. `after` receives the
+/// leaf's raw result, before the runner redacts it for the journal. The
+/// observer is trusted host code, with the same trust as the tool. It must
+/// not log or export that content. Metrics use the outcome's kind and length.
 pub trait ToolObserve: Send + Sync {
     fn before(&self, _redacted: &Value) {}
     fn after(&self, _result: &Result<String, ToolError>) {}
