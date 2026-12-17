@@ -2332,20 +2332,14 @@ mod tests {
         }
     }
 
-    struct AwaitSeq {
-        name: &'static str,
-        n: AtomicUsize,
-    }
+    struct AwaitSeq(&'static str);
 
     impl Hooks for AwaitSeq {
         fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
-            (call.name == self.name).then(|| {
-                let n = self.n.fetch_add(1, Ordering::Relaxed);
-                Decision::Await {
-                    wait: Wait::User {
-                        id: WaitId::new(format!("user-{n}")),
-                    },
-                }
+            (call.name == self.0).then(|| Decision::Await {
+                wait: Wait::User {
+                    id: WaitId::new(format!("user-{}", call.id)),
+                },
             })
         }
     }
@@ -2497,13 +2491,7 @@ mod tests {
             .add(Box::new(Once(Arc::new(AtomicUsize::new(0)))))
             .unwrap();
         let mut hooks = HookList::new();
-        hooks.push(
-            "await-grep",
-            AwaitSeq {
-                name: "grep",
-                n: AtomicUsize::new(0),
-            },
-        );
+        hooks.push("await-grep", AwaitSeq("grep"));
         let mut worker = Agent {
             journal: MemJournal::new(),
             model: ScriptedProvider::new(vec![
