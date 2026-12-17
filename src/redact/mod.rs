@@ -19,6 +19,9 @@ pub use vault::{MemVault, Token, Vault, VaultError};
 pub enum RedactError {
     #[error("redaction rule {name} failed: {detail}")]
     Rule { name: &'static str, detail: String },
+    /// `key` is the redacted form. The source keys are not in this error.
+    #[error("redaction failed: duplicate key {key}")]
+    DuplicateKey { key: String },
 }
 
 /// One pass of [`redact`]. `rules` lists each replacement, left to right.
@@ -73,7 +76,7 @@ pub fn redact(text: &str) -> Result<Redacted, RedactError> {
     Ok(apply(rules()?, text))
 }
 
-/// Rewrites string values in `value`. Object keys stay as they are.
+/// Rewrites strings, object keys, and the decimal text of numbers in `value`.
 ///
 /// On error `value` is unchanged, so a failure cannot publish a half-redacted tree.
 pub fn redact_json(value: &mut Value) -> Result<(), RedactError> {
@@ -84,6 +87,10 @@ pub fn redact_json(value: &mut Value) -> Result<(), RedactError> {
 }
 
 fn walk(value: &mut Value) -> Result<(), RedactError> {
+    if let Some(text) = matched_number(value)? {
+        *value = Value::String(text);
+        return Ok(());
+    }
     match value {
         Value::String(text) => *text = redact(text)?.text,
         Value::Array(items) => {
@@ -92,13 +99,31 @@ fn walk(value: &mut Value) -> Result<(), RedactError> {
             }
         }
         Value::Object(map) => {
-            for child in map.values_mut() {
-                walk(child)?;
+            let old = std::mem::take(map);
+            for (key, mut child) in old {
+                walk(&mut child)?;
+                let key = redact(&key)?.text;
+                if map.contains_key(&key) {
+                    return Err(RedactError::DuplicateKey { key });
+                }
+                map.insert(key, child);
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
     Ok(())
+}
+
+fn matched_number(value: &Value) -> Result<Option<String>, RedactError> {
+    let Some(number) = value.as_number() else {
+        return Ok(None);
+    };
+    let redacted = redact(&number.to_string())?;
+    if redacted.rules.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(redacted.text))
+    }
 }
 
 fn rules() -> Result<&'static [Rule], RedactError> {
@@ -226,13 +251,14 @@ fn iban_ok(raw: &str) -> bool {
     if !(15..=34).contains(&compact.len()) || !compact.chars().all(|c| c.is_ascii_alphanumeric()) {
         return false;
     }
-    let (head, tail) = compact.split_at(4);
+    let bytes = compact.as_bytes();
+    let (head, tail) = bytes.split_at(4);
     let mut acc = 0u32;
-    for ch in tail.chars().chain(head.chars()) {
-        let expanded = if ch.is_ascii_digit() {
-            u32::from(ch as u8 - b'0')
+    for &byte in tail.iter().chain(head) {
+        let expanded = if byte.is_ascii_digit() {
+            u32::from(byte - b'0')
         } else {
-            u32::from(ch.to_ascii_uppercase() as u8 - b'A') + 10
+            u32::from(byte.to_ascii_uppercase() - b'A') + 10
         };
         acc = if expanded < 10 {
             (acc * 10 + expanded) % 97
@@ -266,7 +292,7 @@ const PATTERNS: &[Spec] = &[
     },
     Spec {
         class: Class::PrivateKey,
-        pattern: r"-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----",
+        pattern: r"(?s)-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----(?:.*?-----END [A-Z ]{0,32}PRIVATE KEY-----|.*)",
         check: yes,
     },
     Spec {
@@ -286,7 +312,7 @@ const PATTERNS: &[Spec] = &[
     },
     Spec {
         class: Class::Ahv,
-        pattern: r"\b756\.[0-9]{4}\.[0-9]{4}\.[0-9]{2}\b",
+        pattern: r"\b756(?:[ .]?[0-9]{4}){2}[ .]?[0-9]{2}\b",
         check: ahv_ok,
     },
     Spec {
@@ -326,6 +352,8 @@ mod tests {
             ("card 4111 1111 1111 1111 ok", "card [redacted:card] ok"),
             ("iban CH93 0076 2011 6238 5295 7", "iban [redacted:iban]"),
             ("ahv 756.1234.5678.97", "ahv [redacted:ahv]"),
+            ("ahv 7561234567897", "ahv [redacted:ahv]"),
+            ("ahv 756 1234 5678 97", "ahv [redacted:ahv]"),
             ("key sk-1234567890abcdef", "key [redacted:api_key]"),
             ("-----BEGIN RSA PRIVATE KEY-----", "[redacted:private_key]"),
             ("my password: hunter2", "my [redacted:password]"),
@@ -340,6 +368,8 @@ mod tests {
         let cases = [
             ("card 4111 1111 1111 1112 ok", "card 4111 1111 1111 1112 ok"),
             ("ahv 756.1234.5678.98", "ahv 756.1234.5678.98"),
+            ("ahv 7561234567898", "ahv 7561234567898"),
+            ("ahv 756 1234 5678 98", "ahv 756 1234 5678 98"),
             (
                 "iban CH00 0076 2011 6238 5295 7",
                 "iban CH00 0076 2011 6238 5295 7",
@@ -363,22 +393,47 @@ mod tests {
     }
 
     #[test]
-    fn json_redacts_nested_strings_and_keeps_keys_and_numbers() {
+    fn private_key_covers_the_body_or_the_rest_of_the_text() {
+        let closed =
+            "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----\nafter";
+        let open = "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIB still secret";
+        let pair = "-----BEGIN RSA PRIVATE KEY-----\na\n-----END RSA PRIVATE KEY-----\n-----BEGIN EC PRIVATE KEY-----\nb\n-----END EC PRIVATE KEY-----";
+        assert_eq!(text(closed), "before\n[redacted:private_key]\nafter");
+        assert_eq!(text(open), "before\n[redacted:private_key]");
+        assert_eq!(text(pair), "[redacted:private_key]\n[redacted:private_key]");
+    }
+
+    #[test]
+    fn json_redacts_keys_strings_and_matching_numbers() {
         let mut value = serde_json::json!({
             "a@b.ch": "ok",
             "note": "line\na@b.ch",
             "nested": ["sk-1234567890abcdef"],
-            "n": 4111111111111111u64
+            "n": 4111111111111111u64,
+            "plain": 42
         });
         redact_json(&mut value).unwrap();
         assert_eq!(
             value,
             serde_json::json!({
-                "a@b.ch": "ok",
+                "[redacted:email]": "ok",
                 "note": "line\n[redacted:email]",
                 "nested": ["[redacted:api_key]"],
-                "n": 4111111111111111u64
+                "n": "[redacted:card]",
+                "plain": 42
             })
+        );
+    }
+
+    #[test]
+    fn duplicate_redacted_keys_fail_closed() {
+        let mut value = serde_json::json!({"a@b.ch": "one", "c@d.ch": "two"});
+        let before = value.clone();
+        let err = redact_json(&mut value).unwrap_err();
+        assert_eq!(value, before);
+        assert_eq!(
+            err.to_string(),
+            "redaction failed: duplicate key [redacted:email]"
         );
     }
 
