@@ -35,6 +35,11 @@ pub struct Redacted {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Class {
     ApiKey,
+    AwsKey,
+    GithubToken,
+    SlackToken,
+    Jwt,
+    Bearer,
     PrivateKey,
     Password,
     Email,
@@ -48,6 +53,11 @@ impl Class {
     const fn name(self) -> &'static str {
         match self {
             Class::ApiKey => "api_key",
+            Class::AwsKey => "aws_key",
+            Class::GithubToken => "github_token",
+            Class::SlackToken => "slack_token",
+            Class::Jwt => "jwt",
+            Class::Bearer => "bearer",
             Class::PrivateKey => "private_key",
             Class::Password => "password",
             Class::Email => "email",
@@ -291,6 +301,31 @@ const PATTERNS: &[Spec] = &[
         check: yes,
     },
     Spec {
+        class: Class::AwsKey,
+        pattern: r"\bAKIA[0-9A-Z]{16}\b",
+        check: yes,
+    },
+    Spec {
+        class: Class::GithubToken,
+        pattern: r"\bgh[pousr]_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b",
+        check: yes,
+    },
+    Spec {
+        class: Class::SlackToken,
+        pattern: r"\bxox[abprs]-[A-Za-z0-9-]{10,}",
+        check: yes,
+    },
+    Spec {
+        class: Class::Jwt,
+        pattern: r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
+        check: yes,
+    },
+    Spec {
+        class: Class::Bearer,
+        pattern: r"(?i)\bBearer [A-Za-z0-9\-._~+/=]{8,}",
+        check: yes,
+    },
+    Spec {
         class: Class::PrivateKey,
         pattern: r"(?s)-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----(?:.*?-----END [A-Z ]{0,32}PRIVATE KEY-----|.*)",
         check: yes,
@@ -357,6 +392,24 @@ mod tests {
             ("key sk-1234567890abcdef", "key [redacted:api_key]"),
             ("-----BEGIN RSA PRIVATE KEY-----", "[redacted:private_key]"),
             ("my password: hunter2", "my [redacted:password]"),
+            ("id AKIAIOSFODNN7EXAMPLE", "id [redacted:aws_key]"),
+            (
+                "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "[redacted:github_token]",
+            ),
+            (
+                "github_pat_11AAAAAAAAAAAAAAAAAAAA",
+                "[redacted:github_token]",
+            ),
+            ("bot xoxb-123456789012-abcdef", "bot [redacted:slack_token]"),
+            (
+                "tok eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.s1g",
+                "tok [redacted:jwt]",
+            ),
+            (
+                "Authorization: Bearer abcdefghijklmnop",
+                "Authorization: [redacted:bearer]",
+            ),
         ];
         for (input, want) in cases {
             assert_eq!(text(input), want, "{input}");
