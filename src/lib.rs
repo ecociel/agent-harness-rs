@@ -17,6 +17,8 @@ mod next;
 mod run;
 mod sink;
 mod state;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod tool;
 
 pub use error::HarnessError;
@@ -39,4 +41,6 @@ pub use next::{Step, next};
 pub use run::{Agent, Clock, Input, Outcome};
 pub use sink::{EventSink, observe};
 pub use state::{EDGES, EventKind, State, legal};
+#[cfg(any(test, feature = "testing"))]
+pub use testing::ScriptedProvider;
 pub use tool::{Effect, Risk, Tool, ToolError, ToolOutcome, ToolRegistry};

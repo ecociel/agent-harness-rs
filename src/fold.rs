@@ -119,11 +119,13 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             }
             s.epoch = *epoch;
             if matches!(from, State::Gate | State::Tools) {
-                for c in s
-                    .calls
-                    .iter_mut()
-                    .filter(|c| c.outcome.is_none() && c.started.is_none())
-                {
+                // A granted approval is `Allow` from WaitResolved. Keep it so a
+                // fresh claim cannot send the call back through the gate.
+                for c in s.calls.iter_mut().filter(|c| {
+                    c.outcome.is_none()
+                        && c.started.is_none()
+                        && !matches!(c.decision, Some(Decision::Allow))
+                }) {
                     c.decision = None;
                 }
                 settle(&mut s)
@@ -260,9 +262,12 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                         c.outcome = Some(ToolOutcome::Denied { reason });
                     }
                 }
-                Wait::Approval { call, .. }
-                | Wait::Connector { call, .. }
-                | Wait::UnknownOutcome { call, .. } => {
+                Wait::Approval { call, .. } => {
+                    if let Some(c) = call_mut(&mut s.calls, &call) {
+                        c.decision = Some(Decision::Allow);
+                    }
+                }
+                Wait::Connector { call, .. } | Wait::UnknownOutcome { call, .. } => {
                     if let Some(c) = call_mut(&mut s.calls, &call) {
                         c.decision = None;
                     }
@@ -506,5 +511,84 @@ pub(crate) mod tests {
             let err = fold(&run, &j[..n]).and_then(|s| fold_one(s, &bad));
             assert_eq!(format!("{:?}", err.unwrap_err()), format!("{want:?}"));
         }
+    }
+
+    #[test]
+    fn an_approved_wait_allows_the_call_without_reopening_a_wait() {
+        let run = RunId::new("r1");
+        let call = CallId::new("c1");
+        let wait = WaitId::new("approve");
+        let pin = Pin {
+            schema: 1,
+            instructions: String::new(),
+            model: "m".into(),
+            max_turns: 8,
+            max_repairs: 1,
+            max_tokens: None,
+            temperature: None,
+            tools: BTreeMap::new(),
+        };
+        let events = [
+            Event::RunStarted {
+                input: RunInput {
+                    messages: vec![message(Role::User, "hi".into())],
+                },
+                pin,
+                parent: None,
+            },
+            Event::ModelStarted {
+                turn: 1,
+                attempt: 0,
+                request: Request {
+                    model: "m".into(),
+                    messages: vec![],
+                    tools: vec![],
+                    max_tokens: None,
+                    temperature: None,
+                },
+            },
+            Event::ModelDone {
+                turn: 1,
+                usage: Usage {
+                    input: 1,
+                    output: 1,
+                    ..Usage::default()
+                },
+                reply: Message {
+                    tool_calls: vec![ToolCall {
+                        id: call.clone(),
+                        name: "grep".into(),
+                        arguments: json!({}),
+                    }],
+                    ..message(Role::Assistant, "ok".into())
+                },
+            },
+            Event::ToolGated {
+                call: call.clone(),
+                decision: Decision::Await {
+                    wait: Wait::Approval {
+                        id: wait.clone(),
+                        call: call.clone(),
+                    },
+                },
+                by: None,
+                tags: vec![],
+            },
+            Event::WaitResolved {
+                wait,
+                signal: Signal::default(),
+            },
+        ];
+        let log: Vec<_> = events
+            .into_iter()
+            .enumerate()
+            .map(|(i, event)| rec(i as u64 + 1, event))
+            .collect();
+        let s = fold(&run, &log).unwrap();
+        assert_eq!(s.state, State::Tools);
+        assert!(s.waits.is_empty());
+        assert_eq!(s.calls.len(), 1);
+        assert_eq!(s.calls[0].decision, Some(Decision::Allow));
+        assert_eq!(s.calls[0].outcome, None);
     }
 }
