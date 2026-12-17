@@ -98,6 +98,13 @@ pub struct ToolSpec {
     pub effect: Effect,
     #[serde(default, skip_serializing_if = "RevealPaths::is_empty")]
     pub reveal: RevealPaths,
+    /// Output from this tool taints the run. Old specs stay clean.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub untrusted: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl ToolSpec {
@@ -226,6 +233,7 @@ mod tests {
             risk: Risk::Read,
             effect: Effect::Read,
             reveal: RevealPaths::default(),
+            untrusted: false,
         }
     }
 
@@ -293,6 +301,18 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, ToolError::Unknown("delete".into()));
         assert_eq!(err.to_string(), "unknown tool: delete");
+    }
+
+    #[test]
+    fn an_old_tool_spec_is_trusted() {
+        let spec: ToolSpec = serde_json::from_value(json!({
+            "name": "grep",
+            "description": "find",
+            "risk": "read",
+            "effect": "once"
+        }))
+        .unwrap();
+        assert!(!spec.untrusted);
     }
 
     #[test]
