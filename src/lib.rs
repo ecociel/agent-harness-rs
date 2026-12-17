@@ -16,6 +16,7 @@ mod lineage;
 mod model;
 mod next;
 mod redact;
+mod reveal;
 mod run;
 mod scrub;
 mod sink;
@@ -47,11 +48,12 @@ pub use redact::{
     Finders, MemVault, Piece, PseudonymError, Pseudonymizer, RedactError, Redacted, Ring,
     TenantKey, Term, Token, Vault, VaultError, redact, redact_json,
 };
+pub use reveal::{RevealError, reveal_text};
 pub use run::{Agent, Clock, Input, Outcome, START_BACKGROUND};
 pub use scrub::{Engine, Rules};
 pub use sink::{EventSink, observe};
 pub use state::{EDGES, EventKind, State, legal};
 #[cfg(any(test, feature = "testing"))]
 pub use testing::ScriptedProvider;
-pub use tool::{Effect, Risk, Tool, ToolError, ToolOutcome, ToolRegistry};
+pub use tool::{Effect, RevealPaths, Risk, Tool, ToolError, ToolOutcome, ToolRegistry};
 pub use wake::{NoopWaker, Waker, undelivered_parents};

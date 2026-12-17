@@ -5,7 +5,10 @@ use std::future::Future;
 use serde_json::Value;
 
 use crate::redact::{Finders, Pseudonymizer, Vault, redact, redact_json};
-use crate::{Decision, Event, HarnessError, Message, Request, Signal, ToolOutcome, Verdict};
+use crate::reveal::{self, RevealError};
+use crate::{
+    Decision, Event, HarnessError, Message, Request, RevealPaths, Signal, ToolOutcome, Verdict,
+};
 
 pub trait Engine: Send + Sync {
     fn text<'a>(
@@ -17,6 +20,12 @@ pub trait Engine: Send + Sync {
         &'a self,
         value: &'a mut Value,
     ) -> impl Future<Output = Result<(), HarnessError>> + Send;
+
+    fn reveal<'a>(
+        &'a self,
+        paths: &'a RevealPaths,
+        args: &'a Value,
+    ) -> impl Future<Output = Result<Value, RevealError>> + Send;
 }
 
 #[derive(Clone, Default)]
@@ -67,6 +76,10 @@ impl Engine for Rules {
     ) -> impl Future<Output = Result<(), HarnessError>> + Send {
         std::future::ready(self.apply_value(value))
     }
+
+    async fn reveal(&self, paths: &RevealPaths, args: &Value) -> Result<Value, RevealError> {
+        reveal::reveal_rules(paths, args).await
+    }
 }
 
 impl<V: Vault> Engine for Pseudonymizer<V> {
@@ -81,6 +94,10 @@ impl<V: Vault> Engine for Pseudonymizer<V> {
         self.pseudonymize_json(value)
             .await
             .map_err(|_| HarnessError::Redaction)
+    }
+
+    async fn reveal(&self, paths: &RevealPaths, args: &Value) -> Result<Value, RevealError> {
+        reveal::reveal_paths(self.vault(), paths, args).await
     }
 }
 

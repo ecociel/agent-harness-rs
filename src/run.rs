@@ -795,11 +795,24 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             key: key.clone(),
         };
         let state = self.record(state, epoch, started).await?;
-        let mut outcome = match self
+        let paths = self
             .tools
-            .call(&call.name, &id, &key, &call.arguments)
-            .await
-        {
+            .get(&call.name)
+            .map(|tool| tool.spec().reveal.clone())
+            .unwrap_or_default();
+        let args = match self.guard.reveal(&paths, &call.arguments).await {
+            Ok(args) => args,
+            Err(_) => {
+                let mut outcome = ToolOutcome::Failed {
+                    message: "reveal failed".into(),
+                };
+                self.hooks.after_tool(&state, &call, &mut outcome);
+                self.record(state, epoch, Event::ToolDone { call: id, outcome })
+                    .await?;
+                return Ok(());
+            }
+        };
+        let mut outcome = match self.tools.call(&call.name, &id, &key, &args).await {
             Ok(content) => ToolOutcome::Ok { content },
             Err(err) => ToolOutcome::Failed {
                 message: err.to_string(),
@@ -981,6 +994,7 @@ fn background_spec() -> ToolSpec {
         })),
         risk: Risk::Write,
         effect: Effect::Idempotent,
+        reveal: crate::RevealPaths::default(),
     }
 }
 
@@ -1190,6 +1204,7 @@ mod tests {
         parameters: None,
         risk: Risk::Read,
         effect: Effect::Once,
+        reveal: crate::RevealPaths::default(),
     });
 
     struct Retry(Duration);
@@ -1241,6 +1256,7 @@ mod tests {
         parameters: None,
         risk: Risk::Read,
         effect: Effect::Read,
+        reveal: crate::RevealPaths::default(),
     });
 
     /// Fails the (k+1)th append. `clear` lets a resume keep writing.
@@ -2590,6 +2606,7 @@ mod tests {
         parameters: None,
         risk: Risk::Read,
         effect: Effect::Once,
+        reveal: crate::RevealPaths::default(),
     });
 
     fn count_kind(log: &[Recorded], kind: EventKind) -> usize {
@@ -2950,22 +2967,25 @@ mod tests {
         );
     }
 
+    const SECRET: &str = "mail ada@b.ch iban CH93 0076 2011 6238 5295 7 key sk-1234567890abcdef";
+
+    fn leaked(text: &str) -> bool {
+        text.contains("ada@b.ch") || text.contains("CH93") || text.contains("sk-1234567890abcdef")
+    }
+
+    fn dump(log: &[Recorded]) -> String {
+        log.iter()
+            .map(|rec| serde_json::to_string(&rec.event).unwrap())
+            .collect()
+    }
+
+    fn key() -> TenantKey {
+        TenantKey::new([7; 32])
+    }
+
     #[rustfmt::skip]
     mod redact_proof {
         use super::*;
-
-        const SECRET: &str =
-            "mail ada@b.ch iban CH93 0076 2011 6238 5295 7 key sk-1234567890abcdef";
-
-        fn leaked(text: &str) -> bool {
-            text.contains("ada@b.ch") || text.contains("CH93") || text.contains("sk-1234567890abcdef")
-        }
-
-        fn dump(log: &[Recorded]) -> String {
-            log.iter().map(|rec| serde_json::to_string(&rec.event).unwrap()).collect()
-        }
-
-        fn key() -> TenantKey { TenantKey::new([7; 32]) }
 
         struct Down;
         impl Vault for Down {
@@ -3060,5 +3080,118 @@ mod tests {
             let n = log.iter().filter(|r| matches!(r.event, Event::WaitResolved { .. })).count();
             assert_eq!((n, leaked(&body), body.contains("⟦email:")), (1, false, true));
         }
+    }
+
+    struct Mail(Arc<Mutex<serde_json::Value>>);
+
+    impl Tool for Mail {
+        fn spec(&self) -> &ToolSpec {
+            &MAIL
+        }
+
+        fn call<'a>(
+            &'a self,
+            _: &'a CallId,
+            _: &'a IdemKey,
+            args: &'a serde_json::Value,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>
+        {
+            *self.0.lock().unwrap() = args.clone();
+            let to = args["to"].as_str().unwrap_or("").to_owned();
+            Box::pin(std::future::ready(Ok(to)))
+        }
+    }
+
+    static MAIL: std::sync::LazyLock<ToolSpec> = std::sync::LazyLock::new(|| ToolSpec {
+        name: "mail".into(),
+        description: "send".into(),
+        parameters: None,
+        risk: Risk::Read,
+        effect: Effect::Idempotent,
+        reveal: crate::RevealPaths::new(["/to"]),
+    });
+
+    #[test]
+    fn a_declared_path_is_revealed_and_the_journal_keeps_the_token() {
+        let seen = Arc::new(Mutex::new(serde_json::Value::Null));
+        let mut tools = ToolRegistry::new();
+        tools.add(Box::new(Mail(seen.clone()))).unwrap();
+        let mut input = input("reveal");
+        input.input.messages[0].content = SECRET.into();
+        let mut worker = Agent {
+            journal: MemJournal::new(),
+            model: ScriptedProvider::new(vec![
+                Ok(Response {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: CallId::new("c1"),
+                        name: "mail".into(),
+                        arguments: serde_json::json!({"to": "ada@b.ch", "note": "ada@b.ch"}),
+                    }],
+                    finish: FinishReason::ToolCalls,
+                    usage: Usage::default(),
+                    opaque: None,
+                    source: None,
+                }),
+                Ok(text("done")),
+            ]),
+            tools,
+            hooks: HookList::new(),
+            clock: Manual(Mutex::new(Timestamp::new(0))),
+            waker: NoopWaker,
+            sinks: Vec::new(),
+            guard: Pseudonymizer::new(MemVault::new(), key()),
+        };
+        let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+            panic!("run did not finish");
+        };
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got["to"], "ada@b.ch");
+        assert!(got["note"].as_str().unwrap().starts_with("⟦email:"));
+        let body = dump(&ready(worker.journal.read(&input.run, Seq::new(0))).unwrap());
+        assert!(!leaked(&body));
+        assert!(worker.model.requests().iter().all(|request| {
+            request
+                .messages
+                .iter()
+                .all(|message| !leaked(&message.content))
+        }));
+    }
+
+    #[test]
+    fn a_missing_vault_entry_fails_the_call() {
+        let seen = Arc::new(Mutex::new(serde_json::Value::Null));
+        let mut tools = ToolRegistry::new();
+        tools.add(Box::new(Mail(seen.clone()))).unwrap();
+        let input = input("reveal-miss");
+        let mut worker = Agent {
+            journal: MemJournal::new(),
+            model: ScriptedProvider::new(vec![
+                Ok(Response {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: CallId::new("c1"),
+                        name: "mail".into(),
+                        arguments: serde_json::json!({"to": "⟦email:0123456789abcdef⟧"}),
+                    }],
+                    finish: FinishReason::ToolCalls,
+                    usage: Usage::default(),
+                    opaque: None,
+                    source: None,
+                }),
+                Ok(text("done")),
+            ]),
+            tools,
+            hooks: HookList::new(),
+            clock: Manual(Mutex::new(Timestamp::new(0))),
+            waker: NoopWaker,
+            sinks: Vec::new(),
+            guard: Pseudonymizer::new(MemVault::new(), key()),
+        };
+        ready(worker.run(&input)).unwrap();
+        assert!(seen.lock().unwrap().is_null());
+        let body = dump(&ready(worker.journal.read(&input.run, Seq::new(0))).unwrap());
+        assert!(body.contains("reveal failed"));
+        assert!(!leaked(&body));
     }
 }
