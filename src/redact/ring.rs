@@ -461,4 +461,130 @@ mod tests {
         assert_input("see Anna Müller today", Some(&finders));
         assert_input("see Muller today", Some(&finders));
     }
+
+    #[test]
+    fn a_long_line_keeps_the_email_whole() {
+        let mut line = "x".repeat(800);
+        line.push_str(" a@b.ch ");
+        line.push_str(&"y".repeat(40));
+        assert_input(&line, None);
+    }
+
+    #[test]
+    fn an_open_key_stays_held_until_end_or_finish() {
+        let input = format!(
+            "safe\n-----BEGIN RSA PRIVATE KEY-----\n{}\n",
+            "A".repeat(800)
+        );
+        let mut ring = Ring::new();
+        let mid = redact_all(&ring.push(&input).unwrap());
+        assert!(!mid.contains('A') && !mid.contains("BEGIN") && !mid.contains("[redacted:"));
+        assert_eq!(
+            format!("{mid}{}", redact_all(&ring.finish().unwrap())),
+            redact(&input).unwrap().text
+        );
+        let closed = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----\n",
+            "S".repeat(800)
+        );
+        assert_input(&closed, None);
+        let mut got = String::new();
+        let mut ring = Ring::new();
+        for (index, ch) in closed.char_indices() {
+            let rendered = redact_all(&ring.push(&closed[index..index + ch.len_utf8()]).unwrap());
+            assert!(!rendered.contains("SSS"), "{rendered}");
+            got.push_str(&rendered);
+        }
+        got.push_str(&redact_all(&ring.finish().unwrap()));
+        assert_eq!(got, redact(&closed).unwrap().text);
+    }
+
+    #[test]
+    fn a_token_past_the_hold_stays_one_placeholder() {
+        let samples = [
+            format!("ghp_{} end", "a".repeat(800)),
+            format!("github_pat_{} end", "_".repeat(800)),
+            format!("xoxb-{} end", "a".repeat(800)),
+            format!("Bearer {} next", "b".repeat(800)),
+            format!(
+                "eyJ{}.eyJ{}.{} tail",
+                "a".repeat(300),
+                "b".repeat(300),
+                "c".repeat(200)
+            ),
+            format!("eyJ{}.eyJb.sig tail", "a".repeat(800)),
+        ];
+        for sample in &samples {
+            assert!(sample.len() > Ring::new().bound(), "{sample}");
+            assert!(
+                redact(sample).unwrap().text.contains("[redacted:"),
+                "{sample}"
+            );
+            assert_input(sample, None);
+        }
+    }
+
+    #[test]
+    fn a_long_jwt_prefix_is_redacted_before_it_can_leak() {
+        let input = format!("eyJ{} done", "a".repeat(800));
+        assert_eq!(redact(&input).unwrap().text, input);
+        for parts in [vec![input.as_str()], chars_of(&input)] {
+            let mut ring = Ring::new();
+            let mut got = String::new();
+            for part in &parts {
+                let rendered = redact_all(&ring.push(part).unwrap());
+                assert!(
+                    !rendered.contains("eyJ") && !rendered.contains("aaa"),
+                    "{rendered}"
+                );
+                got.push_str(&rendered);
+            }
+            got.push_str(&redact_all(&ring.finish().unwrap()));
+            assert!(
+                got.contains("[redacted:jwt]") && got.contains("done"),
+                "{got}"
+            );
+            assert!(!got.contains("eyJ"), "{got}");
+        }
+        assert_input(&format!("eyJ{} done", "a".repeat(40)), None);
+    }
+
+    #[test]
+    fn the_password_cap_covers_a_wide_match() {
+        let spaces = "\u{3000}".repeat(16);
+        let password = format!("password{spaces}is{spaces}{}", "\u{1F600}".repeat(128));
+        assert_eq!(redact(&password).unwrap().text, "[redacted:password]");
+        assert!(password.len() <= Ring::new().bound());
+        assert_input(&password, None);
+        let email = format!("{}@{}.{}", "a".repeat(64), "b".repeat(255), "c".repeat(24));
+        assert_eq!(redact(&email).unwrap().text, "[redacted:email]");
+        assert!(email.len() <= Ring::new().bound());
+        let key = format!("sk-{}", "a".repeat(256));
+        assert_eq!(redact(&key).unwrap().text, "[redacted:api_key]");
+        assert!(key.len() <= Ring::new().bound());
+    }
+
+    #[test]
+    fn a_match_on_the_cut_is_not_split() {
+        let input = "xx a@b.ch yy";
+        let cut = input.find("a@b.ch").unwrap();
+        let mut ring = Ring::new();
+        let first = redact_all(&ring.push(&input[..cut]).unwrap());
+        assert!(!first.contains('@') && !first.contains("[redacted:"));
+        assert_eq!(
+            format!("{first}{}", render(&mut ring, &[&input[cut..]])),
+            redact(input).unwrap().text
+        );
+    }
+
+    fn chars_of(input: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut rest = input;
+        while let Some(ch) = rest.chars().next() {
+            let len = ch.len_utf8();
+            out.push(&rest[..len]);
+            rest = &rest[len..];
+        }
+        out
+    }
 }
