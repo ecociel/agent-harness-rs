@@ -14,6 +14,61 @@ use crate::{
     Pin, Role, RunId, RunInput, Seq, State, Timestamp, fold,
 };
 
+/// Caps a spawn may ask for. Absent fields inherit the parent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChildLimits {
+    pub max_turns: Option<u32>,
+    pub max_repeat_calls: Option<u32>,
+    pub max_model_attempts: Option<u32>,
+    pub max_child_depth: Option<u32>,
+    pub max_children: Option<u32>,
+    pub budget_tokens: Option<u64>,
+    pub fallback_models: Vec<String>,
+}
+
+/// Child pin journaled on `RunStarted`. A request can only tighten.
+///
+/// `spent` is the parent's folded `Usage::total` at spawn. `budget_tokens`
+/// is the minimum of the request and the parent's remaining budget.
+/// `None` on one side of an optional cap keeps the other side. Fallback
+/// models keep the request order and drop any model the parent cannot use.
+pub(crate) fn narrow_pin(parent: &Pin, spent: u64, request: &ChildLimits) -> Pin {
+    let mut pin = parent.clone();
+    if let Some(turns) = request.max_turns {
+        pin.max_turns = parent.max_turns.min(turns);
+    }
+    pin.max_repeat_calls = tighter(parent.max_repeat_calls, request.max_repeat_calls);
+    pin.max_model_attempts = tighter(parent.max_model_attempts, request.max_model_attempts);
+    pin.max_child_depth = tighter(parent.max_child_depth, request.max_child_depth);
+    pin.max_children = tighter(parent.max_children, request.max_children);
+    pin.budget_tokens = tighter(
+        remaining(parent.budget_tokens, spent),
+        request.budget_tokens,
+    );
+    pin.fallback_models = request
+        .fallback_models
+        .iter()
+        .filter(|model| {
+            parent.model == model.as_str()
+                || parent.fallback_models.iter().any(|have| have == *model)
+        })
+        .cloned()
+        .collect();
+    pin
+}
+
+fn tighter<T: Copy + Ord>(parent: Option<T>, requested: Option<T>) -> Option<T> {
+    match (parent, requested) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    }
+}
+
+fn remaining(budget: Option<u64>, spent: u64) -> Option<u64> {
+    budget.map(|cap| cap.saturating_sub(spent))
+}
+
 /// The child run a spawn of `call` under `parent` always reaches.
 pub fn child_id(parent: &RunId, call: &CallId) -> RunId {
     RunId::new(format!("child:{parent}:{}", call.as_str()))
@@ -314,5 +369,135 @@ mod tests {
             ready(LineageReader::children(&journal, &parent)).unwrap(),
             ids
         );
+    }
+
+    #[test]
+    fn a_request_cannot_loosen_the_parent() {
+        let mut parent = pin();
+        parent.max_turns = 4;
+        parent.max_repeat_calls = Some(2);
+        parent.max_model_attempts = None;
+        parent.max_child_depth = Some(3);
+        parent.max_children = None;
+        parent.budget_tokens = Some(100);
+        parent.model = "main".into();
+        parent.fallback_models = vec!["a".into(), "b".into()];
+        let child = narrow_pin(
+            &parent,
+            30,
+            &ChildLimits {
+                max_turns: Some(9),
+                max_repeat_calls: None,
+                max_model_attempts: Some(1),
+                max_child_depth: Some(8),
+                max_children: Some(2),
+                budget_tokens: Some(80),
+                fallback_models: vec!["b".into(), "nope".into(), "a".into()],
+            },
+        );
+        assert_eq!(
+            (
+                child.max_turns,
+                child.max_repeat_calls,
+                child.max_model_attempts,
+                child.max_child_depth,
+                child.max_children,
+                child.budget_tokens,
+                child.fallback_models,
+                child.model,
+            ),
+            (
+                4,
+                Some(2),
+                Some(1),
+                Some(3),
+                Some(2),
+                Some(70),
+                vec!["b".into(), "a".into()],
+                "main".into(),
+            )
+        );
+        let inherited = narrow_pin(&parent, 0, &ChildLimits::default());
+        assert_eq!(
+            (inherited.budget_tokens, inherited.fallback_models.len()),
+            (Some(100), 0)
+        );
+        parent.budget_tokens = None;
+        let open = narrow_pin(
+            &parent,
+            40,
+            &ChildLimits {
+                budget_tokens: Some(12),
+                ..ChildLimits::default()
+            },
+        );
+        assert_eq!(open.budget_tokens, Some(12));
+        parent.budget_tokens = Some(10);
+        let spent = narrow_pin(
+            &parent,
+            10,
+            &ChildLimits {
+                budget_tokens: Some(5),
+                ..ChildLimits::default()
+            },
+        );
+        assert_eq!(spent.budget_tokens, Some(0));
+    }
+
+    #[test]
+    fn a_crash_replay_keeps_the_journaled_pin() {
+        let journal = MemJournal::new();
+        let parent = RunId::new("parent");
+        start_parent(&journal, &parent);
+        let mut parent_pin = pin();
+        parent_pin.budget_tokens = Some(40);
+        let narrowed = narrow_pin(
+            &parent_pin,
+            15,
+            &ChildLimits {
+                max_turns: Some(99),
+                budget_tokens: Some(1000),
+                ..ChildLimits::default()
+            },
+        );
+        let task = ChildTask {
+            prompt: "look".into(),
+        };
+        let call = CallId::new("c1");
+        let first = ready(start_child(
+            &journal,
+            &parent,
+            Epoch::new(1),
+            &call,
+            &task,
+            &narrowed,
+            Timestamp::new(2),
+        ))
+        .unwrap();
+        let mut loose = narrowed.clone();
+        loose.max_turns = 99;
+        loose.budget_tokens = Some(1000);
+        let clash = ready(start_child(
+            &journal,
+            &parent,
+            Epoch::new(1),
+            &call,
+            &task,
+            &loose,
+            Timestamp::new(2),
+        ));
+        assert!(matches!(clash, Err(HarnessError::Idempotency)));
+        let log = ready(journal.read(&first.child, Seq::new(0))).unwrap();
+        let folded = fold(&first.child, &log).unwrap();
+        let again = fold(&first.child, &log).unwrap();
+        assert_eq!(folded.pin, again.pin);
+        assert_eq!(
+            folded
+                .pin
+                .as_ref()
+                .map(|pin| (pin.max_turns, pin.budget_tokens)),
+            Some((4, Some(25)))
+        );
+        assert_eq!(log.len(), 1);
     }
 }

@@ -7,7 +7,7 @@
 //!
 //! `start_background` is a runner builtin. When the pin lists it, the model
 //! sees its spec. The runner starts the child, then appends `ChildSpawned`
-//! with `ToolDone` in one parent write. The child inherits that pin.
+//! with `ToolDone` in one parent write. The child inherits a narrowed pin.
 //! `max_child_depth` and `max_children` reject a spawn as `ToolDone`
 //! `Failed` and start no child. `steer` resolves a user wait first, then
 //! records `ChildSteered` and signals that wait. `cancel_child` records
@@ -28,6 +28,7 @@ use std::future::Future;
 
 use serde_json::json;
 
+use crate::lineage::{ChildLimits, narrow_pin};
 use crate::scrub::{self, Engine, Rules};
 use crate::tool::{Effect, Risk, ToolSpec};
 use crate::wake::{NoopWaker, Waker};
@@ -971,6 +972,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             effect: Effect::Idempotent,
             key: key.clone(),
         };
+        let child_pin = narrow_pin(&pin, state.usage.total(), &child_limits(&call.arguments));
         let state = self.record(state, epoch, started).await?;
         let Started { child, spawned } = start_child(
             &self.journal,
@@ -978,7 +980,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             epoch,
             id,
             &task,
-            &pin,
+            &child_pin,
             self.clock.now(),
         )
         .await?;
@@ -1104,7 +1106,16 @@ fn background_spec() -> ToolSpec {
         description: "Start a background child run.".into(),
         parameters: Some(json!({
             "type": "object",
-            "properties": { "prompt": { "type": "string" } },
+            "properties": {
+                "prompt": { "type": "string" },
+                "max_turns": { "type": "integer" },
+                "budget_tokens": { "type": "integer" },
+                "max_repeat_calls": { "type": "integer" },
+                "max_model_attempts": { "type": "integer" },
+                "max_child_depth": { "type": "integer" },
+                "max_children": { "type": "integer" },
+                "fallback_models": { "type": "array", "items": { "type": "string" } }
+            },
             "required": ["prompt"]
         })),
         risk: Risk::Write,
@@ -1119,6 +1130,32 @@ fn child_task(args: &serde_json::Value) -> Option<ChildTask> {
     Some(ChildTask {
         prompt: prompt.to_owned(),
     })
+}
+
+fn child_limits(args: &serde_json::Value) -> ChildLimits {
+    ChildLimits {
+        max_turns: u32_arg(args, "max_turns"),
+        max_repeat_calls: u32_arg(args, "max_repeat_calls"),
+        max_model_attempts: u32_arg(args, "max_model_attempts"),
+        max_child_depth: u32_arg(args, "max_child_depth"),
+        max_children: u32_arg(args, "max_children"),
+        budget_tokens: args.get("budget_tokens").and_then(|value| value.as_u64()),
+        fallback_models: args
+            .get("fallback_models")
+            .and_then(|value| value.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+fn u32_arg(args: &serde_json::Value, key: &str) -> Option<u32> {
+    args.get(key)
+        .and_then(|value| value.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
 }
 
 /// True when `events` can still be recorded, in order, from `state`.
@@ -4435,5 +4472,87 @@ mod tests {
         let body = dump(&ready(worker.journal.read(&input.run, Seq::new(0))).unwrap());
         assert!(body.contains("reveal failed"));
         assert!(!leaked(&body));
+    }
+
+    fn spawn_limits(extra: serde_json::Value, usage: Usage) -> Response {
+        let mut arguments = extra;
+        if arguments.get("prompt").is_none() {
+            arguments["prompt"] = json!("look");
+        }
+        Response {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: CallId::new("c1"),
+                name: START_BACKGROUND.into(),
+                arguments,
+            }],
+            finish: FinishReason::ToolCalls,
+            usage,
+            opaque: None,
+            source: None,
+        }
+    }
+
+    #[test]
+    fn a_spawn_journals_the_narrowed_pin() {
+        let mut input = input_background("clip");
+        input.pin.budget_tokens = Some(30);
+        input.pin.max_repeat_calls = Some(2);
+        input.pin.model = "main".into();
+        input.pin.fallback_models = vec!["a".into(), "b".into()];
+        let spawn = spawn_limits(
+            json!({
+                "max_turns": 99,
+                "budget_tokens": 1000,
+                "max_repeat_calls": 9,
+                "fallback_models": ["b", "nope", "a"]
+            }),
+            Usage {
+                input: 20,
+                output: 0,
+                cached: 0,
+                reasoning: 0,
+            },
+        );
+        let mut worker = background_agent(MemJournal::new(), vec![Ok(spawn), Ok(text("done"))]);
+        let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+            panic!("parent did not finish");
+        };
+        let child = child_of(&input.run);
+        let log = ready(worker.journal.read(&child, Seq::new(0))).unwrap();
+        let Event::RunStarted { pin, .. } = &log[0].event else {
+            panic!("child start");
+        };
+        assert_eq!(
+            (
+                pin.max_turns,
+                pin.budget_tokens,
+                pin.max_repeat_calls,
+                pin.fallback_models.clone(),
+            ),
+            (4, Some(10), Some(2), vec!["b".into(), "a".into()])
+        );
+        let folded = fold(&child, &log).unwrap();
+        assert_eq!(folded.pin.as_ref(), Some(pin));
+        let mut loose = pin.clone();
+        loose.max_turns = 99;
+        let clash = ready(start_child(
+            &worker.journal,
+            &input.run,
+            Epoch::new(1),
+            &CallId::new("c1"),
+            &crate::ChildTask {
+                prompt: "look".into(),
+            },
+            &loose,
+            Timestamp::new(1),
+        ));
+        assert!(matches!(clash, Err(HarnessError::Idempotency)));
+        assert_eq!(
+            ready(worker.journal.read(&child, Seq::new(0)))
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
