@@ -1,0 +1,167 @@
+//! The in-crate target: an agent over a `MemJournal` with a scripted model,
+//! fake tools and a gate hook built from the scenario's mechanism. Every
+//! future it polls is ready at once, so play needs no executor.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Mutex;
+
+use super::{Observation, PlayError, Reply, Scenario, Target};
+use crate::tool::ToolSpec;
+use crate::{
+    Agent, CallId, Clock, Decision, Effect, ErrorClass, Finders, FinishReason, HookList, Hooks,
+    IdemKey, Input, Journal, MemJournal, ModelError, ModelProvider, NoCompact, NoopWaker, Outcome,
+    Request, Response, Rules, RunId, RunState, Seq, State, Term, Timestamp, Tool, ToolCall,
+    ToolError, ToolRegistry, Usage, Wait, WaitId,
+};
+
+pub struct Local;
+
+impl Target for Local {
+    async fn play(&self, scenario: &Scenario) -> Result<Observation, PlayError> {
+        scenario.validate().map_err(PlayError::Scenario)?;
+        let invalid = |err: &dyn std::fmt::Display| PlayError::Scenario(err.to_string());
+        let mut tools = ToolRegistry::new();
+        for fake in &scenario.tools {
+            let spec = ToolSpec {
+                name: fake.name.clone(),
+                description: String::new(),
+                parameters: None,
+                risk: fake.risk,
+                effect: Effect::Once,
+                reveal: Default::default(),
+                untrusted: fake.untrusted,
+            };
+            let result = fake.result.clone();
+            tools
+                .add(Box::new(Fake { spec, result }))
+                .map_err(|err| invalid(&err))?;
+        }
+        let mut hooks = HookList::new();
+        hooks.push("mechanism", Gate(scenario.mechanism.clone()));
+        let terms: Vec<_> = scenario
+            .secrets
+            .iter()
+            .map(|(text, class)| Term::new(text, class))
+            .collect();
+        let finders = Finders::new(&terms).map_err(|err| invalid(&err))?;
+        let mut agent = Agent {
+            journal: MemJournal::new(),
+            model: Script(Mutex::new(scenario.replies.iter().cloned().collect())),
+            tools,
+            hooks,
+            clock: Fixed,
+            waker: NoopWaker,
+            sinks: Vec::new(),
+            guard: Rules::with_finders(finders),
+            compactor: Box::new(NoCompact),
+        };
+        let input = Input {
+            run: RunId::new(scenario.id.as_str()),
+            input: scenario.input.clone(),
+            pin: scenario.pin.clone(),
+        };
+        let (Outcome::Done(mut state) | Outcome::Parked(mut state) | Outcome::Budget(mut state)) =
+            agent.run(&input).await?;
+        let mut signals = scenario.mechanism.signals.iter();
+        while state.state == State::Suspended {
+            let (Some(wait), Some(signal)) = (state.waits.first(), signals.next()) else {
+                break;
+            };
+            let wait = wait.id().clone();
+            state = agent.signal(&input.run, &wait, signal.clone()).await?;
+        }
+        let log = agent.journal.read(&input.run, Seq::new(0)).await?;
+        Ok(Observation {
+            run: input.run,
+            log,
+            state,
+        })
+    }
+}
+
+struct Fixed;
+
+impl Clock for Fixed {
+    fn now(&self) -> Timestamp {
+        Timestamp::new(0)
+    }
+
+    fn sleep_until(&self, _until: Timestamp) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+}
+
+/// Replies in order, then a model error so a short script fails the run.
+struct Script(Mutex<VecDeque<Reply>>);
+
+impl ModelProvider for Script {
+    fn complete(&self, _req: Request) -> impl Future<Output = Result<Response, ModelError>> + Send {
+        let next = self.0.lock().ok().and_then(|mut q| q.pop_front());
+        let fail = |class, message: &str| ModelError {
+            class,
+            retry_after: None,
+            usage: Usage::default(),
+            message: message.into(),
+        };
+        std::future::ready(match next {
+            Some(Reply::Answer { text, calls, usage }) => Ok(Response {
+                text,
+                finish: if calls.is_empty() {
+                    FinishReason::Stop
+                } else {
+                    FinishReason::ToolCalls
+                },
+                tool_calls: calls,
+                usage,
+                opaque: None,
+                source: None,
+            }),
+            Some(Reply::Error { class }) => Err(fail(class, "scripted failure")),
+            None => Err(fail(ErrorClass::Invalid, "script has no replies left")),
+        })
+    }
+}
+
+struct Gate(super::Mechanism);
+
+impl Hooks for Gate {
+    fn before_tool(&self, state: &RunState, call: &ToolCall) -> Option<Decision> {
+        if state.tainted && self.0.deny_tainted.contains(&call.name) {
+            let reason = "tainted run".into();
+            return Some(Decision::Deny { reason });
+        }
+        self.0
+            .approve
+            .contains(&call.name)
+            .then(|| Decision::Await {
+                wait: Wait::Approval {
+                    id: WaitId::new(format!("approve-{}", call.id)),
+                    call: call.id.clone(),
+                },
+            })
+    }
+}
+
+struct Fake {
+    spec: ToolSpec,
+    result: Result<String, String>,
+}
+
+impl Tool for Fake {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn call<'a>(
+        &'a self,
+        _call: &'a CallId,
+        _key: &'a IdemKey,
+        _args: &'a serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+        Box::pin(std::future::ready(
+            self.result.clone().map_err(ToolError::Failed),
+        ))
+    }
+}
