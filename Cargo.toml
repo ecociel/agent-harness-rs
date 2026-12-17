@@ -6,6 +6,9 @@ rust-version = "1.88"
 license = "MIT"
 description = "Agent harness with a durable journal and pure fold, next and hooks"
 repository = "https://github.com/ecociel/agent-harness-rs"
+readme = "README.md"
+keywords = ["agent", "journal", "llm", "redaction", "state-machine"]
+categories = ["asynchronous", "rust-patterns"]
 
 [features]
 default = []
