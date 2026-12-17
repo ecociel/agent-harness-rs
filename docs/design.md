@@ -40,7 +40,7 @@ ecociel-agent-harness/
   src/state.rs          State enum, EDGES table, legal(from, event)
   src/fold.rs           RunState, fold_one, fold, next
   src/hooks.rs          trait Hooks with default no-op methods, Decision, Verdict, Recovery
-  src/redact/mod.rs     trait Redactor (ring), rules, stream hold-back
+  src/redact/mod.rs     rules, redact, redact_json
   src/redact/pseudonym.rs  tokens ⟦class:hmac⟧, finders
   src/redact/vault.rs   trait Vault, MemVault
   src/journal/mod.rs    trait Journal, optional LeaseJournal, LineageReader
@@ -269,7 +269,7 @@ pub trait Vault: Send + Sync {
 
 `Vault` uses the same `impl Future + Send` shape as `Journal`. No `async_trait`, and no runtime in this crate.
 
-- **Rules.** Regex rules give `[redacted:<name>]` for credentials (always) and for PII classes: email, IBAN, Swiss AHV, Swiss phone, card.
+- **Rules.** Regex rules give `[redacted:<name>]` for credentials (always) and for PII classes: email, IBAN, Swiss AHV, Swiss phone, card. A card candidate also passes Luhn, an AHV candidate passes the EAN-13 check, and an IBAN candidate passes mod-97. `Class` order breaks an equal-length overlap. A rule error returns no text.
 - **Pseudonyms.** The `Pseudonymizer` writes stable tokens `⟦class:hmac⟧`, keyed per tenant, and stores the mapping in the `Vault`. `Dictionary` and `Fuzzy` finders catch names and misspellings.
 - **Reveal.** `RevealPaths` restores values in declared tool arguments before the tool runs. `RevealText` restores them for a trusted reader.
 - **JSON.** `redact_json` walks decoded string values, including values after a line break. That closes the CA H3 gap (#999 Q6) from the start. Recommendation: yes.

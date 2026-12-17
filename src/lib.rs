@@ -42,7 +42,7 @@ pub use model::{
     Response, Role, ToolCall, ToolSpec, Usage,
 };
 pub use next::{Step, next};
-pub use redact::{MemVault, Token, Vault, VaultError};
+pub use redact::{MemVault, RedactError, Redacted, Token, Vault, VaultError, redact, redact_json};
 pub use run::{Agent, Clock, Input, Outcome, START_BACKGROUND};
 pub use sink::{EventSink, observe};
 pub use state::{EDGES, EventKind, State, legal};
