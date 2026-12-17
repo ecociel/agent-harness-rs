@@ -27,6 +27,7 @@ mod state;
 pub mod testing;
 pub mod tool;
 mod wake;
+mod wrap;
 
 pub use compact::{Compactor, NoCompact};
 pub use error::HarnessError;
@@ -62,3 +63,4 @@ pub use state::{EDGES, EventKind, State, legal};
 pub use testing::ScriptedProvider;
 pub use tool::{Effect, RevealPaths, Risk, Tool, ToolError, ToolOutcome, ToolRegistry};
 pub use wake::{NoopWaker, Waker, undelivered_parents};
+pub use wrap::{ModelObserve, ToolObserve, WrapModel, WrapTool};

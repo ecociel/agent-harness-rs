@@ -140,12 +140,26 @@ pub enum ToolError {
 pub trait Tool: Send + Sync {
     fn spec(&self) -> &ToolSpec;
     /// `call` is the model's id. `key` is the idempotency key on `ToolStarted`.
+    /// `args` are the revealed arguments.
     fn call<'a>(
         &'a self,
         call: &'a CallId,
         key: &'a IdemKey,
         args: &'a Value,
     ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>;
+
+    /// `redacted` is the journaled arguments. `revealed` is what [`Tool::call`] runs.
+    /// A wrapper reads `redacted` and forwards both. The leaf ignores `redacted`.
+    fn execute<'a>(
+        &'a self,
+        call: &'a CallId,
+        key: &'a IdemKey,
+        redacted: &'a Value,
+        revealed: &'a Value,
+    ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+        let _ = redacted;
+        self.call(call, key, revealed)
+    }
 }
 
 /// Tools by name, in registration order.
@@ -189,10 +203,22 @@ impl ToolRegistry {
         key: &IdemKey,
         args: &Value,
     ) -> Result<String, ToolError> {
+        self.execute(name, call, key, args, args).await
+    }
+
+    /// `redacted` stays as journaled. `revealed` is passed through to the leaf.
+    pub async fn execute(
+        &self,
+        name: &str,
+        call: &CallId,
+        key: &IdemKey,
+        redacted: &Value,
+        revealed: &Value,
+    ) -> Result<String, ToolError> {
         let tool = self
             .get(name)
             .ok_or_else(|| ToolError::Unknown(name.into()))?;
-        tool.call(call, key, args).await
+        tool.execute(call, key, redacted, revealed).await
     }
 }
 
