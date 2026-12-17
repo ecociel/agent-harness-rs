@@ -107,6 +107,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
         };
         match outcome {
             Ok(result) => result,
+            // Payload text is dropped: sinks only observe journaled Recorded
+            // events, and neither RunStopping nor RunEnded has a free-text
+            // field without schema churn. RunEnded.output stays None.
             Err(_) => self.fail_panicked(child).await,
         }
     }
@@ -836,15 +839,17 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
         state: &RunState,
         pin: &Pin,
     ) -> Result<Option<&'static str>, crate::HarnessError> {
-        if pin
-            .max_children
-            .is_some_and(|max| state.children.len() as u32 >= max)
-        {
-            return Ok(Some("child fan-out cap exceeded"));
+        if let Some(max) = pin.max_children {
+            let max = usize::try_from(max).unwrap_or(usize::MAX);
+            if state.children.len() >= max {
+                return Ok(Some("child fan-out cap exceeded"));
+            }
         }
         if let Some(max) = pin.max_child_depth {
             let depth = ancestry(&self.journal, state).await?.saturating_add(1);
-            if depth > max {
+            // A ParentRef walk past 64 is treated as over any depth cap so a
+            // cyclic or hostile chain cannot understate depth and slip through.
+            if depth > max || depth > 64 {
                 return Ok(Some("child depth cap exceeded"));
             }
         }
@@ -883,6 +888,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
 }
 
 /// How many `ParentRef` links sit between `state` and a root.
+///
+/// Stops after 65 so a cyclic chain cannot loop forever. Callers that enforce
+/// a depth cap treat a value over 64 as exceeded.
 async fn ancestry<J: Journal>(journal: &J, state: &RunState) -> Result<u32, crate::HarnessError> {
     let mut depth = 0u32;
     let mut parent = state.parent.clone();
