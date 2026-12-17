@@ -10,9 +10,12 @@
 //! with `ToolDone` in one parent write. The child inherits that pin, so
 //! nesting stays unbounded until the depth and fan-out caps in slice 17.
 //!
-//! A `Conflict` reloads the journal and asks `next` again. A child that ends,
-//! or parks on an approval or unknown outcome, appends `ChildCompleted` to
-//! its parent at the parent's epoch, with no claim.
+//! A `Conflict` folds the records that won the seq, then retries the same
+//! events and idem key when each one is still legal. An event that is no
+//! longer legal is returned as `Conflict`, and the loop reloads. A claim
+//! conflict reloads. A child that ends, or parks on an approval or unknown
+//! outcome, appends `ChildCompleted` to its parent at the parent's epoch,
+//! with no claim.
 
 use std::future::Future;
 
@@ -331,11 +334,33 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker> Agent<J, M, C, W> {
         key: IdemKey,
         events: &[Event],
     ) -> Result<RunState, crate::HarnessError> {
-        let expected = state.seq;
-        self.journal
-            .append(&state.id, expected, epoch, &key, self.clock.now(), events)
-            .await?;
-        let fresh = self.journal.read(&state.id, expected).await?;
+        for _ in 0..32 {
+            let expected = state.seq;
+            let at = self.clock.now();
+            match self
+                .journal
+                .append(&state.id, expected, epoch, &key, at, events)
+                .await
+            {
+                Ok(_) => return self.catch_up(state, expected).await,
+                Err(crate::HarnessError::Conflict(seq)) => {
+                    state = self.catch_up(state, expected).await?;
+                    if !still_legal(&state, events, at) {
+                        return Err(crate::HarnessError::Conflict(seq));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(crate::HarnessError::Conflict(state.seq))
+    }
+
+    async fn catch_up(
+        &mut self,
+        mut state: RunState,
+        after: Seq,
+    ) -> Result<RunState, crate::HarnessError> {
+        let fresh = self.journal.read(&state.id, after).await?;
         emit(&mut self.sinks, &fresh);
         for rec in fresh {
             state = fold_one(state, &rec)?;
@@ -645,6 +670,30 @@ fn child_task(args: &serde_json::Value) -> Option<ChildTask> {
     Some(ChildTask {
         prompt: prompt.to_owned(),
     })
+}
+
+/// True when `events` can still be recorded, in order, from `state`.
+fn still_legal(state: &RunState, events: &[Event], at: Timestamp) -> bool {
+    let mut cursor = state.clone();
+    for event in events {
+        if !legal(cursor.state, event) {
+            return false;
+        }
+        let Some(seq) = cursor.seq.as_u64().checked_add(1) else {
+            return false;
+        };
+        let recorded = Recorded {
+            schema: crate::SCHEMA_VERSION,
+            seq: Seq::new(seq),
+            at,
+            event: event.clone(),
+        };
+        cursor = match fold_one(cursor, &recorded) {
+            Ok(next) => next,
+            Err(_) => return false,
+        };
+    }
+    true
 }
 
 fn emit<'a>(sinks: &'a mut [Box<dyn EventSink>], recorded: &[Recorded]) {
@@ -1993,69 +2042,117 @@ mod tests {
         assert!(done.waits.is_empty());
     }
 
-    #[test]
-    fn a_completion_between_read_and_append_still_finishes() {
-        struct RaceJournal {
-            inner: MemJournal,
-            parent: RunId,
-            injected: Mutex<bool>,
+    /// Inserts one `ChildCompleted` before the first append that contains `kind`.
+    struct BeforeKind {
+        inner: MemJournal,
+        kind: EventKind,
+        armed: Mutex<bool>,
+    }
+
+    impl Journal for BeforeKind {
+        fn append(
+            &self,
+            run: &RunId,
+            expected: Seq,
+            epoch: Epoch,
+            idem: &IdemKey,
+            at: Timestamp,
+            events: &[Event],
+        ) -> impl Future<Output = Result<Seq, HarnessError>> + Send {
+            let outcome = (|| {
+                let hit = events.iter().any(|event| event.kind() == self.kind);
+                if hit && *self.armed.lock().unwrap() {
+                    *self.armed.lock().unwrap() = false;
+                    let last = ready(self.inner.read(run, Seq::new(0)))?
+                        .last()
+                        .map(|rec| rec.seq)
+                        .unwrap_or(Seq::new(0));
+                    let completion = Completion {
+                        child: RunId::new(format!("child:{run}:c1")),
+                        end_seq: Seq::new(1),
+                        reason: StopReason::Completed,
+                        output: Some("x".into()),
+                    };
+                    ready(self.inner.append(
+                        run,
+                        last,
+                        epoch,
+                        &IdemKey::new(format!("{run}:race")),
+                        at,
+                        &[Event::ChildCompleted { completion }],
+                    ))?;
+                }
+                ready(self.inner.append(run, expected, epoch, idem, at, events))
+            })();
+            std::future::ready(outcome)
         }
 
-        impl Journal for RaceJournal {
-            fn append(
-                &self,
-                run: &RunId,
-                expected: Seq,
-                epoch: Epoch,
-                idem: &IdemKey,
-                at: Timestamp,
-                events: &[Event],
-            ) -> impl Future<Output = Result<Seq, HarnessError>> + Send {
-                let outcome = (|| {
-                    let started = !ready(self.inner.read(run, Seq::new(0)))?.is_empty();
-                    if run == &self.parent && started && !*self.injected.lock().unwrap() {
-                        *self.injected.lock().unwrap() = true;
-                        let last = ready(self.inner.read(run, Seq::new(0)))?
-                            .last()
-                            .map(|rec| rec.seq)
-                            .unwrap_or(Seq::new(0));
-                        let completion = Completion {
-                            child: RunId::new("child:parent:c1"),
-                            end_seq: Seq::new(1),
-                            reason: StopReason::Completed,
-                            output: Some("x".into()),
-                        };
-                        ready(self.inner.append(
-                            run,
-                            last,
-                            epoch,
-                            &IdemKey::new(format!("{run}:child:child:parent:c1:1")),
-                            at,
-                            &[Event::ChildCompleted { completion }],
-                        ))?;
-                    }
-                    ready(self.inner.append(run, expected, epoch, idem, at, events))
-                })();
-                std::future::ready(outcome)
-            }
-
-            fn read(
-                &self,
-                run: &RunId,
-                after: Seq,
-            ) -> impl Future<Output = Result<Vec<Recorded>, HarnessError>> + Send {
-                self.inner.read(run, after)
-            }
+        fn read(
+            &self,
+            run: &RunId,
+            after: Seq,
+        ) -> impl Future<Output = Result<Vec<Recorded>, HarnessError>> + Send {
+            self.inner.read(run, after)
         }
+    }
 
-        let parent = input("parent");
-        let journal = RaceJournal {
+    fn before(kind: EventKind) -> BeforeKind {
+        BeforeKind {
             inner: MemJournal::new(),
-            parent: parent.run.clone(),
-            injected: Mutex::new(false),
-        };
+            kind,
+            armed: Mutex::new(true),
+        }
+    }
+
+    #[test]
+    fn a_completion_before_tool_done_keeps_the_once_outcome() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let input = input("parent");
         let mut worker = Agent {
-            journal,
+            journal: before(EventKind::ToolDone),
+            model: ScriptedProvider::new(vec![Ok(call("c1", "grep")), Ok(text("done"))]),
+            tools: grep(&hits),
+            hooks: HookList::new(),
+            clock: Manual(Mutex::new(Timestamp::new(0))),
+            waker: NoopWaker,
+            sinks: Vec::new(),
+        };
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("parent did not finish");
+        };
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let outcome = log.iter().find_map(|rec| match &rec.event {
+            Event::ToolDone { outcome, .. } => Some(outcome.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            (
+                hits.load(Ordering::Relaxed),
+                outcome,
+                log.iter()
+                    .any(|rec| matches!(rec.event, Event::ToolLost { .. })),
+                state.state,
+                completions(&log),
+                state.undelivered.len(),
+            ),
+            (
+                1,
+                Some(ToolOutcome::Ok {
+                    content: "42".into()
+                }),
+                false,
+                State::Done,
+                1,
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn a_completion_before_model_done_calls_the_provider_once() {
+        let input = input("parent");
+        let mut worker = Agent {
+            journal: before(EventKind::ModelDone),
             model: ScriptedProvider::new(vec![Ok(text("done"))]),
             tools: ToolRegistry::new(),
             hooks: HookList::new(),
@@ -2063,13 +2160,17 @@ mod tests {
             waker: NoopWaker,
             sinks: Vec::new(),
         };
-        let Outcome::Done(state) = ready(worker.run(&parent)).unwrap() else {
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
             panic!("parent did not finish");
         };
-        let log = ready(worker.journal.read(&parent.run, Seq::new(0))).unwrap();
         assert_eq!(
-            (state.state, completions(&log), state.undelivered.len()),
-            (State::Done, 1, 1)
+            (worker.model.remaining(), worker.model.requests().len()),
+            (0, 1)
+        );
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        assert_eq!(
+            (state.state, completions(&log), answer(&state).as_deref()),
+            (State::Done, 1, Some("done"))
         );
     }
 }
