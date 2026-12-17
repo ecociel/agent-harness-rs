@@ -63,12 +63,11 @@ impl<J: Journal, M: ModelProvider, C: Clock> Agent<J, M, C> {
         let state = self.load(run).await?;
         let event = Event::WaitResolved {
             wait: wait.clone(),
-            signal,
+            signal: signal.clone(),
         };
-        let key = wait_key(run, wait);
         let open = state.waits.iter().any(|w| w.id() == wait);
-        let epoch = state.epoch;
         if open && legal(state.state, &event) {
+            let (epoch, key) = (state.epoch, wait_key(run, wait));
             let state = match self.write(state, epoch, key, event).await {
                 Ok(state) => state,
                 Err(crate::HarnessError::Idempotency) => {
@@ -78,38 +77,50 @@ impl<J: Journal, M: ModelProvider, C: Clock> Agent<J, M, C> {
             };
             return self.continue_run(run, &state).await;
         }
-        // Identical re-delivery hits the wait key. A missing or different
-        // payload must not append, so the expected seq is intentionally wrong.
-        let probe = Seq::new(state.seq.as_u64().saturating_add(1));
-        match self
+        let same = self
             .journal
-            .append(run, probe, epoch, &key, self.clock.now(), &[event])
-            .await
-        {
-            Ok(_) => self.continue_run(run, &state).await,
-            Err(crate::HarnessError::Idempotency)
-            | Err(crate::HarnessError::Conflict(_))
-            | Err(crate::HarnessError::Fenced(_)) => Err(crate::HarnessError::StaleSignal),
-            Err(err) => Err(err),
+            .read(run, Seq::new(0))
+            .await?
+            .iter()
+            .any(|rec| {
+                matches!(
+                    &rec.event,
+                    Event::WaitResolved {
+                        wait: id,
+                        signal: prev,
+                    } if id == wait && prev == &signal
+                )
+            });
+        if same {
+            self.continue_run(run, &state).await
+        } else {
+            Err(crate::HarnessError::StaleSignal)
         }
     }
 
     /// Requests a cancel. The next [`Self::run`] records `RunEnded`.
     pub async fn cancel(&mut self, run: &RunId) -> Result<RunState, crate::HarnessError> {
         let state = self.load(run).await?;
-        if matches!(
-            state.state,
-            crate::State::Done
-                | crate::State::Stopped
-                | crate::State::Failed
-                | crate::State::Closing
-        ) {
-            return Ok(state);
-        }
         let event = Event::RunStopping {
             reason: StopReason::Cancelled,
             hook: None,
         };
+        if !legal(state.state, &event) {
+            return if matches!(
+                state.state,
+                crate::State::Done
+                    | crate::State::Stopped
+                    | crate::State::Failed
+                    | crate::State::Closing
+            ) {
+                Ok(state)
+            } else {
+                Err(crate::HarnessError::IllegalTransition {
+                    from: state.state,
+                    event: event.kind().as_str(),
+                })
+            };
+        }
         let (epoch, key) = (state.epoch, cancel_key(run));
         match self.write(state, epoch, key, event).await {
             Ok(state) => Ok(state),
@@ -1018,6 +1029,19 @@ mod tests {
         let mut hooks = HookList::new();
         hooks.push("await", AlwaysAwait(wait));
         let mut worker = agent(vec![Ok(call("c1", "grep"))], ToolRegistry::new(), hooks);
+        let missing = RunId::new("missing");
+        let err = ready(worker.cancel(&missing)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                HarnessError::IllegalTransition {
+                    from: State::Start,
+                    event: "run_stopping",
+                }
+            ) && ready(worker.journal.read(&missing, Seq::new(0)))
+                .unwrap()
+                .is_empty()
+        );
         assert!(matches!(
             ready(worker.run(&input)).unwrap(),
             Outcome::Parked(_)
