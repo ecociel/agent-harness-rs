@@ -77,6 +77,10 @@ pub struct Pin {
     /// Children this run may spawn. `None` does not cap fan-out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_children: Option<u32>,
+    /// Consecutive identical tool calls (same name and arguments) allowed
+    /// before `next` stops with `LoopDetected`. `None` leaves detection off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_repeat_calls: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,6 +382,7 @@ mod tests {
                     max_repairs: 2, max_tokens: Some(512), temperature: None,
                     budget_tokens: None,
                     max_child_depth: None, max_children: None,
+                    max_repeat_calls: None,
                     tools: BTreeMap::from([("grep".into(), "fp1".into())]) },
                 parent: Some(ParentRef { run: RunId::new("p") }) },
              json!({"kind": "run_started", "input": {"messages": [hi_json]},

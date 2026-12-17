@@ -65,15 +65,31 @@ pub fn next(s: &RunState, now: Timestamp) -> Step {
         State::Start => Step::Start,
         State::Compose => compose(s, now),
         State::Model => Step::LoseModel,
-        State::Gate => Step::Gate {
-            calls: open(s, |c| c.decision.is_none()),
-        },
+        State::Gate => {
+            if loop_detected(s) {
+                Step::Limit {
+                    reason: StopReason::LoopDetected,
+                }
+            } else {
+                Step::Gate {
+                    calls: open(s, |c| c.decision.is_none()),
+                }
+            }
+        }
         State::Tools => match open(s, |c| c.started.is_some()) {
-            lost if lost.is_empty() => Step::Execute {
-                calls: open(s, |c| {
-                    c.decision == Some(Decision::Allow) && c.started.is_none()
-                }),
-            },
+            lost if lost.is_empty() => {
+                if loop_detected(s) {
+                    Step::Limit {
+                        reason: StopReason::LoopDetected,
+                    }
+                } else {
+                    Step::Execute {
+                        calls: open(s, |c| {
+                            c.decision == Some(Decision::Allow) && c.started.is_none()
+                        }),
+                    }
+                }
+            }
             calls => Step::LoseTools { calls },
         },
         State::Verify => Step::Verify {
@@ -137,6 +153,14 @@ fn turn_limit(s: &RunState) -> Option<StopReason> {
         return Some(StopReason::BudgetExhausted);
     }
     None
+}
+
+/// True when the folded streak is past the pin's consecutive-call cap.
+fn loop_detected(s: &RunState) -> bool {
+    let Some(max) = s.pin.as_ref().and_then(|pin| pin.max_repeat_calls) else {
+        return false;
+    };
+    s.repeat.as_ref().is_some_and(|streak| streak.count > max)
 }
 
 /// Ids of the calls with no outcome that match `keep`, in batch order.
@@ -402,6 +426,41 @@ mod tests {
             next(&compose, Timestamp::new(0)),
             Step::Limit {
                 reason: StopReason::BudgetExhausted,
+            }
+        );
+    }
+
+    #[test]
+    fn a_repeat_streak_past_the_cap_stops_before_the_tool() {
+        use crate::fold::RepeatStreak;
+        let (run, (j, _)) = (RunId::new("r1"), journal());
+        let mut gate = fold(&run, &j[..4]).unwrap();
+        gate.pin.as_mut().unwrap().max_repeat_calls = Some(2);
+        gate.repeat = Some(RepeatStreak {
+            name: "grep".into(),
+            arguments: serde_json::json!({}),
+            count: 3,
+        });
+        let limit = Step::Limit {
+            reason: StopReason::LoopDetected,
+        };
+        assert_eq!(next(&gate, Timestamp::new(0)), limit.clone());
+        assert!(records_an_edge(State::Gate, &limit));
+
+        gate.repeat.as_mut().unwrap().count = 2;
+        assert_eq!(
+            next(&gate, Timestamp::new(0)),
+            Step::Gate {
+                calls: vec![CallId::new("c1")]
+            }
+        );
+
+        gate.pin.as_mut().unwrap().max_repeat_calls = None;
+        gate.repeat.as_mut().unwrap().count = 99;
+        assert_eq!(
+            next(&gate, Timestamp::new(0)),
+            Step::Gate {
+                calls: vec![CallId::new("c1")]
             }
         );
     }
