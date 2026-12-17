@@ -5,9 +5,8 @@ use std::future::Future;
 use serde_json::Value;
 
 use crate::redact::{Finders, Pseudonymizer, Vault, redact, redact_json};
-use crate::{Decision, Event, HarnessError, Message, Request, ToolOutcome, Verdict};
+use crate::{Decision, Event, HarnessError, Message, Request, Signal, ToolOutcome, Verdict};
 
-/// Redacts text and JSON. A failure carries no source text.
 pub trait Engine: Send + Sync {
     fn text<'a>(
         &'a self,
@@ -20,7 +19,6 @@ pub trait Engine: Send + Sync {
     ) -> impl Future<Output = Result<(), HarnessError>> + Send;
 }
 
-/// Rules, or [`Finders::redact`] when the caller supplied terms.
 #[derive(Clone, Default)]
 pub struct Rules {
     finders: Option<Finders>,
@@ -136,8 +134,7 @@ pub(crate) async fn scrub_event<G: Engine>(
         }
         Event::ToolDone { outcome, .. } => outcome_text(guard, outcome).await?,
         Event::WaitResolved { signal, .. } => {
-            slot_opt(guard, &mut signal.value).await?;
-            slot_opt(guard, &mut signal.by).await?;
+            *signal = scrub_signal(guard, std::mem::take(signal)).await?;
         }
         Event::OutputChecked { verdict, .. } => match verdict {
             Verdict::Revise { output } => slot(guard, output).await?,
@@ -160,6 +157,15 @@ pub(crate) async fn scrub_event<G: Engine>(
         | Event::CompletionDelivered { .. } => {}
     }
     Ok(event)
+}
+
+pub(crate) async fn scrub_signal<G: Engine>(
+    guard: &G,
+    mut signal: Signal,
+) -> Result<Signal, HarnessError> {
+    slot_opt(guard, &mut signal.value).await?;
+    slot_opt(guard, &mut signal.by).await?;
+    Ok(signal)
 }
 
 pub(crate) async fn scrub_request<G: Engine>(
