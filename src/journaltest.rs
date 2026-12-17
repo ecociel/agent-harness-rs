@@ -42,6 +42,7 @@ fn sample() -> Vec<Event> {
             input: RunInput::default(),
             pin,
             parent: None,
+            tainted: false,
         },
         Event::ModelStarted {
             turn: 1,
