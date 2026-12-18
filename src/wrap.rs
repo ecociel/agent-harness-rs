@@ -11,9 +11,16 @@ use crate::tool::{Tool, ToolError, ToolSpec};
 use crate::{CallId, IdemKey};
 
 /// Observes a model call. Defaults do nothing.
+///
+/// Both methods are async, so an observer can export without blocking the
+/// executor. The wrapped call waits for each one.
 pub trait ModelObserve: Send + Sync {
-    fn before(&self, _req: &mut Request) {}
-    fn after(&self, _result: &Result<Response, ModelError>) {}
+    fn before(&self, _req: &mut Request) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+    fn after(&self, _result: &Result<Response, ModelError>) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
 }
 
 /// Observes a tool call. Defaults do nothing.
@@ -22,9 +29,15 @@ pub trait ModelObserve: Send + Sync {
 /// leaf's raw result, before the runner redacts it for the journal. The
 /// observer is trusted host code, with the same trust as the tool. It must
 /// not log or export that content. Metrics use the outcome's kind and length.
+///
+/// Both methods are async, like [`ModelObserve`].
 pub trait ToolObserve: Send + Sync {
-    fn before(&self, _redacted: &Value) {}
-    fn after(&self, _result: &Result<String, ToolError>) {}
+    fn before(&self, _redacted: &Value) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+    fn after(&self, _result: &Result<String, ToolError>) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
 }
 
 /// Runs an observer around an inner model provider.
@@ -48,16 +61,11 @@ where
     M: ModelProvider,
     O: ModelObserve,
 {
-    fn complete(
-        &self,
-        mut req: Request,
-    ) -> impl Future<Output = Result<Response, ModelError>> + Send {
-        self.observe.before(&mut req);
-        async {
-            let result = self.inner.complete(req).await;
-            self.observe.after(&result);
-            result
-        }
+    async fn complete(&self, mut req: Request) -> Result<Response, ModelError> {
+        self.observe.before(&mut req).await;
+        let result = self.inner.complete(req).await;
+        self.observe.after(&result).await;
+        result
     }
 }
 
@@ -98,11 +106,106 @@ where
         redacted: &'a Value,
         revealed: &'a Value,
     ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
-        self.observe.before(redacted);
         Box::pin(async move {
+            self.observe.before(redacted).await;
             let result = self.inner.execute(call, key, redacted, revealed).await;
-            self.observe.after(&result);
+            self.observe.after(&result).await;
             result
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+    use std::sync::Mutex;
+    use std::task::Poll;
+
+    use super::*;
+    use crate::model::{FinishReason, Usage};
+
+    /// Polls with a no-op waker until ready. Test futures wake themselves.
+    fn block<F: Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..100 {
+            if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
+                return value;
+            }
+        }
+        panic!("wrapped future stayed pending");
+    }
+
+    async fn yield_once() {
+        let mut yielded = false;
+        poll_fn(|cx| {
+            if yielded {
+                Poll::Ready(())
+            } else {
+                yielded = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    struct Log(Mutex<Vec<&'static str>>);
+
+    impl Log {
+        fn push(&self, entry: &'static str) {
+            self.0.lock().unwrap().push(entry);
+        }
+    }
+
+    struct Model<'a>(&'a Log);
+
+    impl ModelProvider for Model<'_> {
+        fn complete(
+            &self,
+            req: Request,
+        ) -> impl Future<Output = Result<Response, ModelError>> + Send {
+            self.0.push("complete");
+            std::future::ready(Ok(Response {
+                text: req.model,
+                tool_calls: Vec::new(),
+                finish: FinishReason::Stop,
+                usage: Usage::default(),
+                opaque: None,
+                source: None,
+            }))
+        }
+    }
+
+    /// Awaits in both methods, as an exporting observer would.
+    struct Export<'a>(&'a Log);
+
+    impl ModelObserve for Export<'_> {
+        async fn before(&self, req: &mut Request) {
+            yield_once().await;
+            req.model = "seen".into();
+            self.0.push("before");
+        }
+
+        async fn after(&self, _: &Result<Response, ModelError>) {
+            yield_once().await;
+            self.0.push("after");
+        }
+    }
+
+    #[test]
+    fn an_observer_may_await_around_the_model() {
+        let log = Log(Mutex::new(Vec::new()));
+        let wrapped = WrapModel::new(Model(&log), Export(&log));
+        let req = Request {
+            model: "m".into(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+        };
+        let reply = block(wrapped.complete(req)).unwrap();
+        assert_eq!(reply.text, "seen");
+        assert_eq!(*log.0.lock().unwrap(), ["before", "complete", "after"]);
     }
 }
