@@ -56,7 +56,7 @@ pub use redact::{
 pub use reveal::{RevealError, reveal_text};
 pub use run::{Agent, Clock, Input, Outcome, START_BACKGROUND};
 pub use scrub::{Engine, Rules};
-pub use sink::{EventSink, observe};
+pub use sink::{EventSink, SinkFuture, observe};
 pub use state::{EDGES, EventKind, State, legal};
 #[cfg(any(test, feature = "testing"))]
 pub use testing::ScriptedProvider;

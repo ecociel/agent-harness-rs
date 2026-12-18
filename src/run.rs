@@ -622,7 +622,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         after: Seq,
     ) -> Result<RunState, crate::HarnessError> {
         let fresh = self.journal.read(&state.id, after).await?;
-        emit(&mut self.sinks, &fresh);
+        emit(&mut self.sinks, &fresh).await;
         for rec in fresh {
             state = fold_one(state, &rec)?;
         }
@@ -1234,13 +1234,13 @@ fn failure_batch(state: &RunState, failed: &[Event]) -> Vec<Event> {
     batch
 }
 
-fn emit<'a>(sinks: &'a mut [Box<dyn EventSink>], recorded: &[Recorded]) {
-    let mut refs: Vec<&'a mut dyn EventSink> = Vec::with_capacity(sinks.len());
+async fn emit(sinks: &mut [Box<dyn EventSink>], recorded: &[Recorded]) {
+    let mut refs: Vec<&mut dyn EventSink> = Vec::with_capacity(sinks.len());
     for sink in sinks {
         refs.push(sink.as_mut());
     }
     for rec in recorded {
-        observe(&mut refs, rec);
+        observe(&mut refs, rec).await;
     }
 }
 
@@ -1768,6 +1768,35 @@ mod tests {
         );
         ready(worker.run(&input)).unwrap();
         assert_eq!(n.load(Ordering::Relaxed), 1);
+    }
+
+    struct Kinds(Arc<Mutex<Vec<EventKind>>>);
+
+    impl EventSink for Kinds {
+        fn emit<'a>(&'a mut self, recorded: &'a Recorded) -> crate::SinkFuture<'a> {
+            Box::pin(async move {
+                self.0.lock().unwrap().push(recorded.event.kind());
+                Ok(())
+            })
+        }
+    }
+
+    fn assert_send<T: Send>(value: T) -> T {
+        value
+    }
+
+    #[test]
+    fn sinks_see_the_journal_in_order_and_the_run_stays_send() {
+        let input = input("sink");
+        let kinds = Arc::new(Mutex::new(Vec::new()));
+        let mut worker = agent(vec![Ok(text("done"))], ToolRegistry::new(), HookList::new());
+        worker.sinks.push(Box::new(Kinds(kinds.clone())));
+        let Outcome::Done(_) = ready(assert_send(worker.run(&input))).unwrap() else {
+            panic!("sink run did not finish");
+        };
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let journaled: Vec<EventKind> = log.iter().map(|rec| rec.event.kind()).collect();
+        assert_eq!(*kinds.lock().unwrap(), journaled);
     }
 
     #[test]
@@ -4315,7 +4344,7 @@ mod tests {
     }
 
     impl crate::ModelObserve for Trace {
-        fn before(&self, req: &mut crate::Request) {
+        fn before(&self, req: &mut crate::Request) -> impl Future<Output = ()> + Send {
             let text = req
                 .messages
                 .iter()
@@ -4323,28 +4352,32 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             self.tick("model:before", &text);
+            std::future::ready(())
         }
 
-        fn after(&self, result: &Result<Response, ModelError>) {
+        fn after(&self, result: &Result<Response, ModelError>) -> impl Future<Output = ()> + Send {
             let body = match result {
                 Ok(reply) => reply.text.as_str(),
                 Err(err) => err.message.as_str(),
             };
             self.tick("model:after", body);
+            std::future::ready(())
         }
     }
 
     impl crate::ToolObserve for Trace {
-        fn before(&self, redacted: &serde_json::Value) {
+        fn before(&self, redacted: &serde_json::Value) -> impl Future<Output = ()> + Send {
             self.tick("tool:before", &redacted.to_string());
+            std::future::ready(())
         }
 
-        fn after(&self, result: &Result<String, ToolError>) {
+        fn after(&self, result: &Result<String, ToolError>) -> impl Future<Output = ()> + Send {
             let body = match result {
                 Ok(text) => text.clone(),
                 Err(err) => err.to_string(),
             };
             self.tick("tool:after", &body);
+            std::future::ready(())
         }
     }
 
