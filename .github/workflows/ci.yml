@@ -20,3 +20,11 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Run examples
+        run: |
+          for example in examples/*.rs; do
+            name=$(basename "$example" .rs)
+            echo "::group::$name"
+            cargo run --quiet --all-features --example "$name"
+            echo "::endgroup::"
+          done
