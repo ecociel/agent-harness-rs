@@ -1,6 +1,6 @@
 [package]
 name = "ecociel-agent-harness"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -9,6 +9,7 @@ repository = "https://github.com/ecociel/agent-harness-rs"
 readme = "README.md"
 keywords = ["agent", "journal", "llm", "redaction", "state-machine"]
 categories = ["asynchronous", "rust-patterns"]
+include = ["/src/**", "/examples/**", "/README.md", "/LICENSE"]
 
 [features]
 default = []
