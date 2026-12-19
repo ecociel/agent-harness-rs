@@ -5,8 +5,8 @@ use std::future::Future;
 use serde_json::Value;
 
 use crate::{
-    Decision, Event, HarnessError, Message, Request, RevealError, RevealPaths, Signal, ToolOutcome,
-    Verdict,
+    Decision, Event, HarnessError, Message, Request, Resolution, ResponseFormat, RevealError,
+    RevealPaths, RunMeta, Signal, ToolOutcome, Verdict,
 };
 
 pub trait Engine: Send + Sync {
@@ -110,6 +110,10 @@ pub(crate) async fn scrub_event<G: Engine>(
         Event::RunStarted { input, pin, .. } => {
             messages(guard, &mut input.messages).await?;
             slot(guard, &mut pin.instructions).await?;
+            scrub_meta(guard, &mut pin.meta).await?;
+            if let Some(format) = &mut pin.response_format {
+                scrub_response_format(guard, format).await?;
+            }
         }
         Event::HistoryEdited { edit, .. } => {
             messages(guard, &mut edit.insert).await?;
@@ -127,7 +131,7 @@ pub(crate) async fn scrub_event<G: Engine>(
         }
         Event::ToolDone { outcome, .. } => outcome_text(guard, outcome).await?,
         Event::WaitResolved { signal, .. } => {
-            *signal = scrub_signal(guard, std::mem::take(signal)).await?;
+            scrub_signal_mut(guard, signal).await?;
         }
         Event::OutputChecked { verdict, .. } => match verdict {
             Verdict::Revise { output } => slot(guard, output).await?,
@@ -156,9 +160,36 @@ pub(crate) async fn scrub_signal<G: Engine>(
     guard: &G,
     mut signal: Signal,
 ) -> Result<Signal, HarnessError> {
-    slot_opt(guard, &mut signal.value).await?;
-    slot_opt(guard, &mut signal.by).await?;
+    scrub_signal_mut(guard, &mut signal).await?;
     Ok(signal)
+}
+
+async fn scrub_signal_mut<G: Engine>(guard: &G, signal: &mut Signal) -> Result<(), HarnessError> {
+    match &mut signal.resolution {
+        Resolution::Rejected { reason } => slot(guard, reason).await?,
+        Resolution::Value { content } => slot(guard, content).await?,
+        Resolution::Approved | Resolution::Expired | Resolution::Rerun => {}
+    }
+    slot_opt(guard, &mut signal.by).await?;
+    Ok(())
+}
+
+async fn scrub_meta<G: Engine>(guard: &G, meta: &mut RunMeta) -> Result<(), HarnessError> {
+    slot_opt(guard, &mut meta.owner).await?;
+    slot_opt(guard, &mut meta.tenant).await?;
+    for value in meta.tags.values_mut() {
+        slot(guard, value).await?;
+    }
+    Ok(())
+}
+
+async fn scrub_response_format<G: Engine>(
+    guard: &G,
+    format: &mut ResponseFormat,
+) -> Result<(), HarnessError> {
+    slot(guard, &mut format.name).await?;
+    guard.value(&mut format.schema).await?;
+    Ok(())
 }
 
 pub(crate) async fn scrub_request<G: Engine>(
@@ -171,6 +202,9 @@ pub(crate) async fn scrub_request<G: Engine>(
         if let Some(parameters) = &mut tool.parameters {
             guard.value(parameters).await?;
         }
+    }
+    if let Some(format) = &mut request.response_format {
+        scrub_response_format(guard, format).await?;
     }
     Ok(())
 }
@@ -228,8 +262,17 @@ mod tests {
 
         fn value<'a>(
             &'a self,
-            _value: &'a mut Value,
+            value: &'a mut Value,
         ) -> impl Future<Output = Result<(), HarnessError>> + Send {
+            fn mask_value(value: &mut Value) {
+                match value {
+                    Value::String(text) => *text = text.replace("ada@b.ch", "[masked]"),
+                    Value::Array(items) => items.iter_mut().for_each(mask_value),
+                    Value::Object(map) => map.values_mut().for_each(mask_value),
+                    _ => {}
+                }
+            }
+            mask_value(value);
             std::future::ready(Ok(()))
         }
 
@@ -338,5 +381,89 @@ mod tests {
             ready(NoopEngine.reveal(&RevealPaths::new(["/email"]), &value)).unwrap_err(),
             RevealError
         );
+    }
+
+    #[test]
+    fn signal_meta_and_response_format_are_scrubbed() {
+        let rejected = ready(scrub_signal(
+            &MaskEngine,
+            Signal::rejected("denied for ada@b.ch", Some("ada@b.ch".into())),
+        ))
+        .unwrap();
+        assert_eq!(
+            rejected,
+            Signal::rejected("denied for [masked]", Some("[masked]".into()))
+        );
+
+        let value = ready(scrub_signal(
+            &MaskEngine,
+            Signal::value("reply ada@b.ch", Some("ada@b.ch".into())),
+        ))
+        .unwrap();
+        assert_eq!(
+            value,
+            Signal::value("reply [masked]", Some("[masked]".into()))
+        );
+
+        let format = ResponseFormat {
+            name: "schema_for_ada@b.ch".into(),
+            schema: serde_json::json!({"description": "contact ada@b.ch"}),
+        };
+        let mut req = Request {
+            model: "m".into(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+            response_format: Some(format.clone()),
+        };
+        ready(scrub_request(&MaskEngine, &mut req)).unwrap();
+        assert_eq!(
+            req.response_format,
+            Some(ResponseFormat {
+                name: "schema_for_[masked]".into(),
+                schema: serde_json::json!({"description": "contact [masked]"}),
+            })
+        );
+
+        let started = Event::RunStarted {
+            input: crate::RunInput::default(),
+            pin: crate::Pin {
+                schema: 1,
+                instructions: String::new(),
+                model: "m".into(),
+                max_turns: 1,
+                max_repairs: 0,
+                max_tokens: None,
+                budget_tokens: None,
+                temperature: None,
+                tools: Default::default(),
+                max_child_depth: None,
+                max_children: None,
+                max_repeat_calls: None,
+                max_model_attempts: None,
+                fallback_models: Vec::new(),
+                compact_tokens: None,
+                meta: RunMeta {
+                    owner: Some("ada@b.ch".into()),
+                    tenant: Some("tenant-ada@b.ch".into()),
+                    tags: std::collections::BTreeMap::from([("contact".into(), "ada@b.ch".into())]),
+                },
+                response_format: Some(format),
+            },
+            parent: None,
+            tainted: false,
+        };
+        let Event::RunStarted { pin, .. } = ready(scrub_event(&MaskEngine, &started)).unwrap()
+        else {
+            panic!("expected RunStarted");
+        };
+        assert_eq!(pin.meta.owner.as_deref(), Some("[masked]"));
+        assert_eq!(pin.meta.tenant.as_deref(), Some("tenant-[masked]"));
+        assert_eq!(
+            pin.meta.tags.get("contact").map(String::as_str),
+            Some("[masked]")
+        );
+        assert_eq!(pin.response_format, req.response_format);
     }
 }

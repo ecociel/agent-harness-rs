@@ -15,8 +15,8 @@ pub use response::{classify, parse_response};
 mod tests {
     use super::*;
     use ecociel_agent_core::{
-        CallId, ErrorClass, FinishReason, Message, ModelProvider, Part, PartKind, Request, Role,
-        ToolCall, ToolSpec, Usage,
+        CallId, ErrorClass, FinishReason, Message, ModelProvider, Part, PartKind, Request,
+        ResponseFormat, Role, ToolCall, ToolSpec, Usage,
     };
     use serde_json::{Value, json};
     use std::task::{Context, Poll, Waker};
@@ -50,6 +50,7 @@ mod tests {
             tools: Vec::new(),
             max_tokens: Some(max_tokens),
             temperature: None,
+            response_format: None,
         }
     }
 
@@ -209,5 +210,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reply.text, "hello");
+    }
+
+    #[test]
+    fn response_format_serializes_output_config() {
+        let mut request = req(vec![msg(Role::User, "hi")], 64);
+        assert!(build_body(&request).get("output_config").is_none());
+
+        let schema = json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": false
+        });
+        request.response_format = Some(ResponseFormat {
+            name: "result".into(),
+            schema: schema.clone(),
+        });
+        let body = build_body(&request);
+        assert_eq!(
+            body["output_config"],
+            json!({
+                "format": {
+                    "type": "json_schema",
+                    "schema": schema,
+                }
+            })
+        );
     }
 }

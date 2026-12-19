@@ -51,6 +51,14 @@ pub fn build_body(req: &Request) -> Value {
                 .collect(),
         );
     }
+    if let Some(fmt) = &req.response_format {
+        body["output_config"] = json!({
+            "format": {
+                "type": "json_schema",
+                "schema": fmt.schema,
+            }
+        });
+    }
     body
 }
 

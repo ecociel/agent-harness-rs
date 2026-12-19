@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use crate::{
     CallId, ChildKey, Completion, Decision, EDGES, Effect, Epoch, Event, HarnessError, Message,
-    ParentRef, Pin, Recorded, Recovery, Role, RunId, Seq, State, StopReason, Timestamp, ToolCall,
-    ToolOutcome, Usage, Verdict, Wait, WaitId,
+    ParentRef, Pin, Recorded, Recovery, Resolution, Role, RunId, Seq, State, StopReason, Timestamp,
+    ToolCall, ToolOutcome, Usage, Verdict, Wait, WaitId,
 };
 
 pub type FoldError = HarnessError;
@@ -227,8 +227,12 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             }
         }
         Event::ModelFailed {
-            recovery, class, ..
+            recovery,
+            class,
+            usage,
+            ..
         } => {
+            s.usage = s.usage.add(usage);
             s.retry = None;
             s.compact_now = false;
             match recovery {
@@ -307,43 +311,80 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             let Some(at) = s.waits.iter().position(|w| w.id() == wait) else {
                 return Err(HarnessError::StaleSignal);
             };
-            match s.waits.remove(at) {
-                Wait::UnknownOutcome { call, .. } if signal.expired || !signal.rerun => {
-                    if let Some(c) = call_mut(&mut s.calls, &call) {
-                        c.outcome = Some(if signal.expired {
-                            ToolOutcome::Failed {
-                                message: "expired".into(),
-                            }
-                        } else {
-                            let content = signal.value.clone().unwrap_or_default();
-                            ToolOutcome::Ok { content }
-                        });
-                        c.started = None;
-                    }
-                }
-                Wait::Approval { call, .. } | Wait::Connector { call, .. } if signal.expired => {
-                    if let Some(c) = call_mut(&mut s.calls, &call) {
-                        let reason = "expired".into();
-                        c.outcome = Some(ToolOutcome::Denied { reason });
-                    }
-                }
-                Wait::Approval { id, call } => {
+            if !accepts_resolution(&s.waits[at], &signal.resolution) {
+                return Err(HarnessError::StaleSignal);
+            }
+            match (s.waits.remove(at), &signal.resolution) {
+                (Wait::Approval { id, call }, Resolution::Approved) => {
                     if let Some(c) = call_mut(&mut s.calls, &call) {
                         c.decision = Some(Decision::Allow);
-                        c.granted = Some(id.clone());
+                        c.granted = Some(id);
                     }
                 }
-                Wait::Connector { call, .. } | Wait::UnknownOutcome { call, .. } => {
+                (
+                    Wait::Approval { call, .. } | Wait::Connector { call, .. },
+                    Resolution::Rejected { reason },
+                ) => {
+                    if let Some(c) = call_mut(&mut s.calls, &call) {
+                        c.outcome = Some(ToolOutcome::Denied {
+                            reason: reason.clone(),
+                        });
+                    }
+                }
+                (
+                    Wait::Approval { call, .. } | Wait::Connector { call, .. },
+                    Resolution::Expired,
+                ) => {
+                    if let Some(c) = call_mut(&mut s.calls, &call) {
+                        c.outcome = Some(ToolOutcome::Denied {
+                            reason: "expired".into(),
+                        });
+                    }
+                }
+                (Wait::Connector { call, .. }, Resolution::Approved | Resolution::Rerun) => {
                     if let Some(c) = call_mut(&mut s.calls, &call) {
                         c.decision = None;
                     }
                 }
-                Wait::User { .. } => {
-                    if let Some(v) = &signal.value {
-                        s.history.push(message(Role::User, v.clone()));
+                (Wait::UnknownOutcome { call, .. }, Resolution::Rerun) => {
+                    if let Some(c) = call_mut(&mut s.calls, &call) {
+                        c.decision = None;
                     }
                 }
-                Wait::Timer { .. } | Wait::Child { .. } => {}
+                (Wait::UnknownOutcome { call, .. }, Resolution::Value { content }) => {
+                    if let Some(c) = call_mut(&mut s.calls, &call) {
+                        c.outcome = Some(ToolOutcome::Ok {
+                            content: content.clone(),
+                        });
+                        c.started = None;
+                    }
+                }
+                (Wait::UnknownOutcome { call, .. }, Resolution::Rejected { reason }) => {
+                    if let Some(c) = call_mut(&mut s.calls, &call) {
+                        c.outcome = Some(ToolOutcome::Failed {
+                            message: reason.clone(),
+                        });
+                        c.started = None;
+                    }
+                }
+                (Wait::UnknownOutcome { call, .. }, Resolution::Expired) => {
+                    if let Some(c) = call_mut(&mut s.calls, &call) {
+                        c.outcome = Some(ToolOutcome::Failed {
+                            message: "expired".into(),
+                        });
+                        c.started = None;
+                    }
+                }
+                (Wait::User { .. }, Resolution::Value { content }) => {
+                    s.history.push(message(Role::User, content.clone()));
+                }
+                (Wait::User { .. }, Resolution::Expired | Resolution::Rejected { .. })
+                | (Wait::Timer { .. }, Resolution::Expired)
+                | (
+                    Wait::Child { .. },
+                    Resolution::Expired | Resolution::Value { .. } | Resolution::Rejected { .. },
+                ) => {}
+                _ => return Err(HarnessError::StaleSignal),
             }
             settle(&mut s)
         }
@@ -389,7 +430,26 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
         }
         Event::ChildCompleted { completion } => note_completion(&mut s, from, completion),
         Event::ChildSteered { .. } | Event::ChildCancelRequested { .. } => from,
-        Event::CompletionDelivered { .. } => return Err(illegal()),
+        Event::CompletionDelivered { child, completion } => {
+            let Some(at) = s
+                .undelivered
+                .iter()
+                .position(|c| c.child == *child && c.end_seq == *completion)
+            else {
+                return Err(illegal());
+            };
+            let entry = s.undelivered.remove(at);
+            let content = match entry.output.as_deref() {
+                Some(out) if !out.is_empty() => out.to_owned(),
+                _ => format!("child {} ended: {}", entry.child, entry.reason.as_str()),
+            };
+            s.history.push(Message {
+                source: Some(format!("child:{}", entry.child)),
+                ..message(Role::User, content)
+            });
+            s.delivered.push(entry);
+            State::Compose
+        }
     };
 
     if !row.contains(&to) {
@@ -398,6 +458,35 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
     s.state = to;
     s.seq = rec.seq;
     Ok(s)
+}
+
+pub(crate) fn accepts_resolution(wait: &Wait, resolution: &Resolution) -> bool {
+    matches!(
+        (wait, resolution),
+        (
+            Wait::Approval { .. },
+            Resolution::Approved | Resolution::Rejected { .. } | Resolution::Expired
+        ) | (
+            Wait::Connector { .. },
+            Resolution::Approved
+                | Resolution::Rerun
+                | Resolution::Rejected { .. }
+                | Resolution::Expired
+        ) | (
+            Wait::UnknownOutcome { .. },
+            Resolution::Rerun
+                | Resolution::Value { .. }
+                | Resolution::Rejected { .. }
+                | Resolution::Expired
+        ) | (
+            Wait::User { .. },
+            Resolution::Value { .. } | Resolution::Expired | Resolution::Rejected { .. }
+        ) | (Wait::Timer { .. }, Resolution::Expired)
+            | (
+                Wait::Child { .. },
+                Resolution::Expired | Resolution::Value { .. } | Resolution::Rejected { .. }
+            )
+    )
 }
 
 fn note_completion(s: &mut RunState, from: State, completion: &Completion) -> State {
@@ -510,7 +599,7 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{ErrorClass, HistoryEdit, IdemKey, Request, RunInput, Signal};
+    use crate::{ErrorClass, HistoryEdit, IdemKey, Request, RunInput, RunMeta, Signal};
 
     #[rustfmt::skip]
     fn rec(seq: u64, event: Event) -> Recorded {
@@ -523,20 +612,20 @@ pub(crate) mod tests {
         use State as S;
         let msg = |role, text: &str| message(role, text.into());
         let model = |attempt| Event::ModelStarted { turn: 1, attempt, request: Request { model: "m".into(),
-            messages: vec![], tools: vec![], max_tokens: None, temperature: None } };
+            messages: vec![], tools: vec![], max_tokens: None, temperature: None, response_format: None } };
         let reply = |calls: &[&str]| Event::ModelDone { turn: 1, usage: Usage { input: 2, output: 1, ..Usage::default() },
             reply: Message { tool_calls: calls.iter().map(|id| ToolCall { id: CallId::new(*id), name: "grep".into(),
                 arguments: json!({}) }).collect(), ..msg(Role::Assistant, "ok") } };
         let gate = |call, decision| Event::ToolGated { call: CallId::new(call), decision, by: None, tags: vec![] };
         let ask = |call, wait| gate(call, Decision::Await { wait });
         let start = |call, effect| Event::ToolStarted { call: CallId::new(call), effect, key: IdemKey::new(call) };
-        let resolved = |wait, value: Option<&str>, expired| Event::WaitResolved { wait: WaitId::new(wait),
-            signal: Signal { value: value.map(Into::into), expired, ..Signal::default() } };
-        let failed = |recovery| Event::ModelFailed { turn: 1, class: ErrorClass::Transient, recovery, hook: None };
+        let resolved = |wait, signal| Event::WaitResolved { wait: WaitId::new(wait), signal };
+        let failed = |recovery| Event::ModelFailed { turn: 1, class: ErrorClass::Transient, recovery, hook: None,
+            usage: Usage::default() };
         let pin = Pin { schema: 1, instructions: String::new(), model: "m".into(), max_turns: 8,
             max_repairs: 1, max_tokens: None, budget_tokens: None, temperature: None, max_child_depth: None,
             max_children: None, max_repeat_calls: None, max_model_attempts: None, fallback_models: Vec::new(),
-            compact_tokens: None, tools: BTreeMap::new() };
+            compact_tokens: None, meta: RunMeta::default(), response_format: None, tools: BTreeMap::new() };
         let kb = HistoryEdit { from: 0, to: 0, insert: vec![msg(Role::System, "kb")], source: None, usage: Usage::default() };
         let (w, c) = (|id: &str| WaitId::new(id), |id: &str| CallId::new(id));
         let script = vec![
@@ -563,16 +652,16 @@ pub(crate) mod tests {
             (Event::ToolLost { call: c("c2") }, S::Tools),
             (Event::ToolLost { call: c("c3") }, S::Suspended),
             (Event::RunClaimed { epoch: Epoch::new(1) }, S::Suspended),
-            (resolved("lost-22", None, true), S::Suspended),
-            (resolved("lost-21", Some("sent"), false), S::Compose),
+            (resolved("lost-22", Signal::expired()), S::Suspended),
+            (resolved("lost-21", Signal::value("sent", None)), S::Compose),
             (model(0), S::Model),
             (reply(&["c4", "c5", "c6"]), S::Gate),
             (ask("c4", Wait::Approval { id: w("approve"), call: c("c4") }), S::Gate),
             (ask("c5", Wait::Connector { id: w("connect"), call: c("c5") }), S::Gate),
             (ask("c6", Wait::User { id: w("user") }), S::Suspended),
-            (resolved("approve", None, true), S::Suspended),
-            (resolved("connect", None, true), S::Suspended),
-            (resolved("user", Some("go"), false), S::Compose),
+            (resolved("approve", Signal::expired()), S::Suspended),
+            (resolved("connect", Signal::expired()), S::Suspended),
+            (resolved("user", Signal::value("go", None)), S::Compose),
             (model(0), S::Model),
             (failed(Recovery::GiveUp), S::Closing),
             (Event::RunEnded { reason: StopReason::Failed, output: None }, S::Failed),
@@ -636,6 +725,8 @@ pub(crate) mod tests {
         assert_eq!(pin.max_model_attempts, None);
         assert!(pin.fallback_models.is_empty());
         assert_eq!(pin.compact_tokens, None);
+        assert!(pin.meta.is_empty());
+        assert_eq!(pin.response_format, None);
     }
 
     #[test]
@@ -690,6 +781,7 @@ pub(crate) mod tests {
                     tools: vec![],
                     max_tokens: None,
                     temperature: None,
+                    response_format: None,
                 },
             },
         );
@@ -782,6 +874,8 @@ pub(crate) mod tests {
             max_model_attempts: None,
             fallback_models: Vec::new(),
             compact_tokens: None,
+            meta: RunMeta::default(),
+            response_format: None,
             tools: BTreeMap::new(),
         };
         let events = [
@@ -802,6 +896,7 @@ pub(crate) mod tests {
                     tools: vec![],
                     max_tokens: None,
                     temperature: None,
+                    response_format: None,
                 },
             },
             Event::ModelDone {
@@ -833,7 +928,7 @@ pub(crate) mod tests {
             },
             Event::WaitResolved {
                 wait,
-                signal: Signal::default(),
+                signal: Signal::approved(None),
             },
         ];
         let log: Vec<_> = events
@@ -868,6 +963,8 @@ pub(crate) mod tests {
             max_model_attempts: None,
             fallback_models: Vec::new(),
             compact_tokens: None,
+            meta: RunMeta::default(),
+            response_format: None,
             tools: BTreeMap::new(),
         };
         let completion = Completion {
@@ -932,6 +1029,8 @@ pub(crate) mod tests {
             max_model_attempts: None,
             fallback_models: Vec::new(),
             compact_tokens: None,
+            meta: RunMeta::default(),
+            response_format: None,
             tools: BTreeMap::new(),
         };
         let started = rec(
@@ -989,6 +1088,8 @@ pub(crate) mod tests {
             max_model_attempts: None,
             fallback_models: Vec::new(),
             compact_tokens: None,
+            meta: RunMeta::default(),
+            response_format: None,
             tools: BTreeMap::new(),
         };
         let started = rec(
@@ -1005,5 +1106,327 @@ pub(crate) mod tests {
         let state = fold(&parent, &[started, done]).unwrap();
         assert_eq!((state.usage.total(), state.tainted), (0, false));
         assert_eq!(state.undelivered[0].output.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn model_failed_usage_folds_and_old_records_without_usage_still_fold() {
+        let (run, (j, _)) = (RunId::new("r1"), journal());
+        let model = fold(&run, &j[..3]).unwrap();
+        let old: Recorded = serde_json::from_str(
+            r#"{"schema":1,"seq":4,"at":1,"kind":"model_failed","turn":1,"class":"transient","recovery":{"kind":"give_up"}}"#,
+        )
+        .unwrap();
+        let without_usage = fold_one(model.clone(), &old).unwrap();
+        assert_eq!(without_usage.usage.total(), 0);
+
+        let billed = rec(
+            4,
+            Event::ModelFailed {
+                turn: 1,
+                class: ErrorClass::Transient,
+                recovery: Recovery::Retry {
+                    after: Duration::from_secs(1),
+                },
+                hook: None,
+                usage: Usage {
+                    input: 7,
+                    output: 3,
+                    cached: 0,
+                    reasoning: 0,
+                },
+            },
+        );
+        let with_usage = fold_one(model, &billed).unwrap();
+        assert_eq!(with_usage.usage.total(), 10);
+    }
+
+    #[test]
+    fn completion_delivered_moves_entry_and_formats_fallback() {
+        let parent = RunId::new("parent");
+        let pin = Pin {
+            schema: 1,
+            instructions: String::new(),
+            model: "m".into(),
+            max_turns: 4,
+            max_repairs: 0,
+            max_tokens: None,
+            budget_tokens: None,
+            temperature: None,
+            max_child_depth: None,
+            max_children: None,
+            max_repeat_calls: None,
+            max_model_attempts: None,
+            fallback_models: Vec::new(),
+            compact_tokens: None,
+            meta: RunMeta::default(),
+            response_format: None,
+            tools: BTreeMap::new(),
+        };
+        let c1 = Completion {
+            child: RunId::new("kid-1"),
+            end_seq: Seq::new(4),
+            reason: StopReason::Completed,
+            output: Some("summary".into()),
+            usage: Usage::default(),
+            untrusted: false,
+        };
+        let c2 = Completion {
+            child: RunId::new("kid-2"),
+            end_seq: Seq::new(7),
+            reason: StopReason::Failed,
+            output: None,
+            usage: Usage::default(),
+            untrusted: false,
+        };
+        let log = vec![
+            rec(
+                1,
+                Event::RunStarted {
+                    input: RunInput::default(),
+                    pin,
+                    parent: None,
+                    tainted: false,
+                },
+            ),
+            rec(
+                2,
+                Event::ChildCompleted {
+                    completion: c1.clone(),
+                },
+            ),
+            rec(
+                3,
+                Event::ChildCompleted {
+                    completion: c2.clone(),
+                },
+            ),
+            rec(
+                4,
+                Event::CompletionDelivered {
+                    child: c1.child.clone(),
+                    completion: c1.end_seq,
+                },
+            ),
+            rec(
+                5,
+                Event::CompletionDelivered {
+                    child: c2.child.clone(),
+                    completion: c2.end_seq,
+                },
+            ),
+        ];
+        let state = fold(&parent, &log).unwrap();
+        assert_eq!(state.state, State::Compose);
+        assert!(state.undelivered.is_empty());
+        assert_eq!(state.delivered, vec![c1, c2]);
+        assert_eq!(state.history.len(), 2);
+        assert_eq!(
+            (
+                state.history[0].role,
+                state.history[0].content.as_str(),
+                state.history[0].source.as_deref()
+            ),
+            (Role::User, "summary", Some("child:kid-1"))
+        );
+        assert_eq!(
+            (
+                state.history[1].role,
+                state.history[1].content.as_str(),
+                state.history[1].source.as_deref()
+            ),
+            (Role::User, "child kid-2 ended: failed", Some("child:kid-2"))
+        );
+
+        let missing = rec(
+            6,
+            Event::CompletionDelivered {
+                child: RunId::new("kid-1"),
+                completion: Seq::new(4),
+            },
+        );
+        assert!(matches!(
+            fold_one(state, &missing),
+            Err(HarnessError::IllegalTransition {
+                from: State::Compose,
+                event: "completion_delivered"
+            })
+        ));
+    }
+
+    #[test]
+    fn wait_resolution_matrix_matches_rules_and_rejects_without_mutating_state() {
+        let call_id = CallId::new("c1");
+        let wait_id = WaitId::new("w1");
+        let base_call = || CallState {
+            call: ToolCall {
+                id: call_id.clone(),
+                name: "grep".into(),
+                arguments: json!({}),
+            },
+            decision: Some(Decision::Await {
+                wait: Wait::Approval {
+                    id: wait_id.clone(),
+                    call: call_id.clone(),
+                },
+            }),
+            granted: None,
+            started: None,
+            outcome: None,
+        };
+        let suspended = |wait: Wait, with_call: bool| {
+            let mut s = RunState::new(RunId::new("r1"));
+            s.state = State::Suspended;
+            s.waits.push(wait);
+            if with_call {
+                s.calls.push(base_call());
+            }
+            s
+        };
+        let resolve = |s: RunState, signal: Signal| {
+            fold_one(
+                s,
+                &rec(
+                    1,
+                    Event::WaitResolved {
+                        wait: wait_id.clone(),
+                        signal,
+                    },
+                ),
+            )
+        };
+
+        let all_signals = || {
+            [
+                ("approved", Signal::approved(None)),
+                ("rejected", Signal::rejected("no", None)),
+                ("expired", Signal::expired()),
+                ("rerun", Signal::rerun(None)),
+                ("value", Signal::value("v", None)),
+            ]
+        };
+
+        let matrix: Vec<(Wait, bool, &[&str])> = vec![
+            (
+                Wait::Approval {
+                    id: wait_id.clone(),
+                    call: call_id.clone(),
+                },
+                true,
+                &["approved", "rejected", "expired"],
+            ),
+            (
+                Wait::Connector {
+                    id: wait_id.clone(),
+                    call: call_id.clone(),
+                },
+                true,
+                &["approved", "rerun", "rejected", "expired"],
+            ),
+            (
+                Wait::UnknownOutcome {
+                    id: wait_id.clone(),
+                    call: call_id.clone(),
+                },
+                true,
+                &["rerun", "value", "rejected", "expired"],
+            ),
+            (
+                Wait::User {
+                    id: wait_id.clone(),
+                },
+                false,
+                &["value", "expired", "rejected"],
+            ),
+            (
+                Wait::Timer {
+                    id: wait_id.clone(),
+                    until: Timestamp::new(10),
+                },
+                false,
+                &["expired"],
+            ),
+            (
+                Wait::Child {
+                    id: wait_id.clone(),
+                    child: RunId::new("kid"),
+                },
+                false,
+                &["expired", "value", "rejected"],
+            ),
+        ];
+
+        for (wait, with_call, allowed) in matrix {
+            for (name, signal) in all_signals() {
+                let s = suspended(wait.clone(), with_call);
+                let result = resolve(s.clone(), signal);
+                if allowed.contains(&name) {
+                    let next = result.unwrap_or_else(|e| {
+                        panic!("expected {wait:?} to accept {name}, got {e:?}")
+                    });
+                    assert!(next.waits.is_empty(), "{wait:?} on {name}");
+                } else {
+                    assert!(
+                        matches!(result, Err(HarnessError::StaleSignal)),
+                        "expected {wait:?} to reject {name}"
+                    );
+                    assert_eq!(s.waits, vec![wait.clone()]);
+                }
+            }
+        }
+
+        let rejected = resolve(
+            suspended(
+                Wait::Approval {
+                    id: wait_id.clone(),
+                    call: call_id.clone(),
+                },
+                true,
+            ),
+            Signal::rejected("denied by cfo", Some("cfo".into())),
+        )
+        .unwrap();
+        assert_eq!(rejected.state, State::Compose);
+        assert_eq!(rejected.history[0].content, "denied");
+
+        let connector_rerun = resolve(
+            suspended(
+                Wait::Connector {
+                    id: wait_id.clone(),
+                    call: call_id.clone(),
+                },
+                true,
+            ),
+            Signal::approved(None),
+        )
+        .unwrap();
+        assert_eq!(connector_rerun.state, State::Gate);
+        assert_eq!(connector_rerun.calls[0].decision, None);
+
+        let unknown_rejected = resolve(
+            suspended(
+                Wait::UnknownOutcome {
+                    id: wait_id.clone(),
+                    call: call_id.clone(),
+                },
+                true,
+            ),
+            Signal::rejected("not applied", None),
+        )
+        .unwrap();
+        assert_eq!(unknown_rejected.state, State::Compose);
+        assert_eq!(unknown_rejected.history[0].content, "not applied");
+
+        let user_rejected = resolve(
+            suspended(
+                Wait::User {
+                    id: wait_id.clone(),
+                },
+                false,
+            ),
+            Signal::rejected("cancelled", None),
+        )
+        .unwrap();
+        assert_eq!(user_rejected.state, State::Compose);
+        assert!(user_rejected.history.is_empty());
     }
 }

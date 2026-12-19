@@ -156,6 +156,8 @@ fn pin() -> Pin {
         max_model_attempts: None,
         fallback_models: Vec::new(),
         compact_tokens: None,
+        meta: Default::default(),
+        response_format: None,
         tools: std::collections::BTreeMap::new(),
     }
 }
@@ -301,10 +303,7 @@ mod redact_proof {
         .with_guard(Pseudonymizer::new(MemVault::new(), key()));
         let input = input("sig-pii");
         ready(worker.run(&input)).unwrap();
-        let signal = Signal {
-            value: Some("ok ada@b.ch".into()),
-            ..Signal::default()
-        };
+        let signal = Signal::approved(Some("ada@b.ch".into()));
         ready(worker.signal(&input.run, &WaitId::new("approve"), signal.clone())).unwrap();
         ready(worker.signal(&input.run, &WaitId::new("approve"), signal)).unwrap();
         let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();

@@ -48,10 +48,7 @@ fn granted_approval() {
     let done = support::poll(agent.signal(
         &input.run,
         parked.waits[0].id(),
-        Signal {
-            by: Some("demo".into()),
-            ..Signal::default()
-        },
+        Signal::approved(Some("demo".into())),
     ))
     .unwrap();
     let answer = done
@@ -86,15 +83,8 @@ fn expired_approval() {
     assert_eq!(parked.state, State::Suspended);
     assert_eq!(hits.load(Ordering::Relaxed), 0);
 
-    let done = support::poll(agent.signal(
-        &input.run,
-        parked.waits[0].id(),
-        Signal {
-            expired: true,
-            ..Signal::default()
-        },
-    ))
-    .unwrap();
+    let done =
+        support::poll(agent.signal(&input.run, parked.waits[0].id(), Signal::expired())).unwrap();
     let log = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
     let answer = done
         .history

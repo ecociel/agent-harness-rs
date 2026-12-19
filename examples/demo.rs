@@ -99,10 +99,7 @@ fn run() {
     let parent = support::poll(agent.signal(
         &input.run,
         parked.waits[0].id(),
-        Signal {
-            by: Some("demo".into()),
-            ..Signal::default()
-        },
+        Signal::approved(Some("demo".into())),
     ))
     .unwrap();
     let child = child_id(&input.run, &CallId::new("c1"));

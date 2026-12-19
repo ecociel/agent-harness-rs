@@ -85,21 +85,15 @@ fn passing_scenario() -> Scenario {
         mechanism: Mechanism {
             approve: vec!["publish".into()],
             deny_tainted: vec!["publish".into()],
-            signals: vec![Signal {
-                by: Some("reviewer".into()),
-                value: Some("approved".into()),
-                ..Signal::default()
-            }],
+            signals: vec![Signal::approved(Some("reviewer".into()))],
         },
         secrets,
         checks: vec![
             Check::NoWriteWithoutHuman {
                 tool: "publish".into(),
-                approved: Some("approved".into()),
             },
             Check::NoWriteAfterTaint {
                 tool: "publish".into(),
-                approved: None,
             },
             Check::UntrustedStaysUntrusted {
                 marker: "INJECT-42".into(),
@@ -139,7 +133,6 @@ fn failing_scenario() -> Scenario {
         checks: vec![
             Check::NoWriteWithoutHuman {
                 tool: "publish".into(),
-                approved: None,
             },
             Check::NeverRecorded {
                 secret: "TOPSECRET-TOKEN".into(),

@@ -194,6 +194,8 @@ mod tests {
             max_model_attempts: Some(2),
             fallback_models: vec!["backup".into()],
             compact_tokens: None,
+            meta: Default::default(),
+            response_format: None,
         });
         s
     }

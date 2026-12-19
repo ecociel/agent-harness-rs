@@ -241,6 +241,7 @@ mod tests {
                 class,
                 recovery,
                 hook: None,
+                usage: crate::Usage::default(),
             };
             let s = fold(&run, &j[..13])
                 .and_then(|s| fold_one(s, &item))
@@ -297,6 +298,7 @@ mod tests {
                     model: "other".into(),
                 },
                 hook: None,
+                usage: crate::Usage::default(),
             },
         };
         let s = fold_one(model, &failed).unwrap();
@@ -321,6 +323,7 @@ mod tests {
                     model: "backup".into(),
                 },
                 hook: None,
+                usage: crate::Usage::default(),
             },
         };
         let s = fold_one(model, &failed).unwrap();

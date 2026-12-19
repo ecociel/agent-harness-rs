@@ -223,6 +223,8 @@ mod tests {
             max_model_attempts: None,
             fallback_models: Vec::new(),
             compact_tokens: None,
+            meta: Default::default(),
+            response_format: None,
             tools: BTreeMap::new(),
         };
         let request = Request {
@@ -231,6 +233,7 @@ mod tests {
             tools: vec![],
             max_tokens: None,
             temperature: None,
+            response_format: None,
         };
         vec![
             Event::RunStarted {

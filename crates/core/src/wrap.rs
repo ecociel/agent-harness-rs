@@ -203,6 +203,7 @@ mod tests {
             tools: Vec::new(),
             max_tokens: None,
             temperature: None,
+            response_format: None,
         };
         let reply = block(wrapped.complete(req)).unwrap();
         assert_eq!(reply.text, "seen");

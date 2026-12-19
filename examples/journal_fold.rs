@@ -76,6 +76,7 @@ fn log_events() -> Vec<Event> {
                 tools: Vec::new(),
                 max_tokens: None,
                 temperature: None,
+                response_format: None,
             },
         },
         Event::ModelDone {

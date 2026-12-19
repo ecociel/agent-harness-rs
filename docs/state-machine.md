@@ -17,6 +17,7 @@ and `closing`. The terminal states `done`, `stopped` and `failed` accept
 | `compose` | `model_started` | `model` |
 | `compose` | `child_spawned` | `compose` |
 | `compose` | `child_completed` | `compose` |
+| `compose` | `completion_delivered` | `compose` |
 | `compose` | `child_steered` | `compose` |
 | `compose` | `child_cancel_requested` | `compose` |
 | `model` | `model_done` | `gate`, `verify`, `compose`, `closing` |
@@ -68,5 +69,5 @@ A `suspended` run leaves on `wait_resolved`, which names the wait by its id.
 every state except `start`. It stays put, except a `suspended` parent parked
 on `Wait::Child` for that child settles. `child_steered` and
 `child_cancel_requested` are legal from every state except `start` and stay
-there, including a terminal parent. `completion_delivered` is not legal from
-any state yet.
+there, including a terminal parent. `completion_delivered` is legal only in
+`compose` and stays in `compose`.

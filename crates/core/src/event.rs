@@ -51,6 +51,23 @@ pub struct RunInput {
     pub messages: Vec<crate::model::Message>,
 }
 
+/// Host attribution metadata pinned at run start.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, String>,
+}
+
+impl RunMeta {
+    pub fn is_empty(&self) -> bool {
+        self.owner.is_none() && self.tenant.is_none() && self.tags.is_empty()
+    }
+}
+
 /// Settings fixed when a run starts, so a replay runs under the same terms.
 /// `tools` maps each tool name to its fingerprint.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -94,6 +111,10 @@ pub struct Pin {
     /// `ContextLength`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "RunMeta::is_empty")]
+    pub meta: RunMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<crate::model::ResponseFormat>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,18 +235,83 @@ pub enum StopReason {
     Suspended,
 }
 
-/// The answer that resolves a wait. `expired` marks a wait that timed out,
-/// and `rerun` asks for the waiting step to run again.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+impl StopReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            StopReason::Completed => "completed",
+            StopReason::MaxTurns => "max_turns",
+            StopReason::MaxRepairs => "max_repairs",
+            StopReason::BudgetExhausted => "budget_exhausted",
+            StopReason::Guardrail => "guardrail",
+            StopReason::Policy => "policy",
+            StopReason::LoopDetected => "loop_detected",
+            StopReason::Cancelled => "cancelled",
+            StopReason::Failed => "failed",
+            StopReason::Refused => "refused",
+            StopReason::Truncated => "truncated",
+            StopReason::Suspended => "suspended",
+        }
+    }
+}
+
+/// How an open wait resolved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Resolution {
+    Approved,
+    Rejected { reason: String },
+    Expired,
+    Rerun,
+    Value { content: String },
+}
+
+/// The answer that resolves a wait.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signal {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
+    pub resolution: Resolution,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub expired: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub rerun: bool,
+}
+
+impl Signal {
+    pub fn approved(by: Option<String>) -> Self {
+        Self {
+            resolution: Resolution::Approved,
+            by,
+        }
+    }
+
+    pub fn rejected(reason: impl Into<String>, by: Option<String>) -> Self {
+        Self {
+            resolution: Resolution::Rejected {
+                reason: reason.into(),
+            },
+            by,
+        }
+    }
+
+    pub fn expired() -> Self {
+        Self {
+            resolution: Resolution::Expired,
+            by: None,
+        }
+    }
+
+    pub fn rerun(by: Option<String>) -> Self {
+        Self {
+            resolution: Resolution::Rerun,
+            by,
+        }
+    }
+
+    pub fn value(content: impl Into<String>, by: Option<String>) -> Self {
+        Self {
+            resolution: Resolution::Value {
+                content: content.into(),
+            },
+            by,
+        }
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -292,6 +378,9 @@ pub enum Event {
         /// Hook that chose this recovery. Absent when no hook decided.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hook: Option<String>,
+        /// Spend billed before the call failed. Absent when zero.
+        #[serde(default, skip_serializing_if = "usage_empty")]
+        usage: crate::model::Usage,
     },
     ModelLost {
         turn: u32,
@@ -418,6 +507,8 @@ mod tests {
                     max_model_attempts: None,
                     fallback_models: Vec::new(),
                     compact_tokens: None,
+                    meta: RunMeta::default(),
+                    response_format: None,
                     tools: BTreeMap::from([("grep".into(), "fp1".into())]) },
                 parent: Some(ParentRef { run: RunId::new("p") }), tainted: false },
              json!({"kind": "run_started", "input": {"messages": [hi_json]},
@@ -429,7 +520,7 @@ mod tests {
                 edit: HistoryEdit { from: 0, to: 3, insert: vec![hi.clone()], source: None, usage: Usage::default() } },
              json!({"kind": "history_edited", "hook": "compact", "edit": {"from": 0, "to": 3, "with": [hi_json]}})),
             (Event::ModelStarted { turn: 1, attempt: 0, request: Request { model: "m1".into(),
-                messages: vec![hi], tools: vec![], max_tokens: None, temperature: None } },
+                messages: vec![hi], tools: vec![], max_tokens: None, temperature: None, response_format: None } },
              json!({"kind": "model_started", "turn": 1, "attempt": 0,
                 "request": {"model": "m1", "messages": [hi_json]}})),
             (Event::ModelDone { turn: 1, reply: msg(Role::Assistant, "yo"),
@@ -437,7 +528,8 @@ mod tests {
              json!({"kind": "model_done", "turn": 1, "reply": {"role": "assistant", "content": "yo"},
                 "usage": {"input": 3, "output": 1}})),
             (Event::ModelFailed { turn: 1, class: ErrorClass::RateLimit,
-                recovery: Recovery::Retry { after: Duration::from_millis(1500) }, hook: None },
+                recovery: Recovery::Retry { after: Duration::from_millis(1500) }, hook: None,
+                usage: Usage::default() },
              json!({"kind": "model_failed", "turn": 1, "class": "rate_limit",
                 "recovery": {"kind": "retry", "after": 1500}})),
             (Event::ModelLost { turn: 2 }, json!({"kind": "model_lost", "turn": 2})),
@@ -453,8 +545,9 @@ mod tests {
              json!({"kind": "tool_done", "call": "c1", "outcome": {"kind": "ok", "content": "42"}})),
             (Event::ToolLost { call: c1 }, json!({"kind": "tool_lost", "call": "c1"})),
             (Event::WaitResolved { wait: WaitId::new("w1"),
-                signal: Signal { value: Some("yes".into()), expired: true, ..Signal::default() } },
-             json!({"kind": "wait_resolved", "wait": "w1", "signal": {"value": "yes", "expired": true}})),
+                signal: Signal::rejected("denied by cfo", Some("cfo".into())) },
+             json!({"kind": "wait_resolved", "wait": "w1",
+                "signal": {"resolution": {"kind": "rejected", "reason": "denied by cfo"}, "by": "cfo"}})),
             (Event::OutputChecked { verdict: Verdict::Revise { output: "shorter".into() }, hook: None },
              json!({"kind": "output_checked", "verdict": {"kind": "revise", "output": "shorter"}})),
             (Event::RunStopping { reason: StopReason::BudgetExhausted, hook: None },
@@ -524,5 +617,79 @@ mod tests {
             },
         );
         assert_eq!(serde_json::from_value::<Recorded>(raw).unwrap(), want);
+    }
+
+    #[test]
+    fn stop_reason_as_str_matches_serde() {
+        for reason in [
+            StopReason::Completed,
+            StopReason::MaxTurns,
+            StopReason::MaxRepairs,
+            StopReason::BudgetExhausted,
+            StopReason::Guardrail,
+            StopReason::Policy,
+            StopReason::LoopDetected,
+            StopReason::Cancelled,
+            StopReason::Failed,
+            StopReason::Refused,
+            StopReason::Truncated,
+            StopReason::Suspended,
+        ] {
+            assert_eq!(
+                serde_json::to_value(reason).unwrap(),
+                json!(reason.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn resolution_and_model_failed_usage_round_trip() {
+        for (signal, wire) in [
+            (
+                Signal::approved(Some("ops".into())),
+                json!({"resolution": {"kind": "approved"}, "by": "ops"}),
+            ),
+            (
+                Signal::rejected("nope", None),
+                json!({"resolution": {"kind": "rejected", "reason": "nope"}}),
+            ),
+            (
+                Signal::expired(),
+                json!({"resolution": {"kind": "expired"}}),
+            ),
+            (
+                Signal::rerun(Some("bot".into())),
+                json!({"resolution": {"kind": "rerun"}, "by": "bot"}),
+            ),
+            (
+                Signal::value("42", None),
+                json!({"resolution": {"kind": "value", "content": "42"}}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&signal).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<Signal>(wire).unwrap(), signal);
+        }
+
+        let failed = Event::ModelFailed {
+            turn: 2,
+            class: ErrorClass::Transient,
+            recovery: Recovery::GiveUp,
+            hook: None,
+            usage: Usage {
+                input: 12,
+                output: 3,
+                cached: 0,
+                reasoning: 0,
+            },
+        };
+        let wire = json!({
+            "kind": "model_failed",
+            "turn": 2,
+            "class": "transient",
+            "recovery": {"kind": "give_up"},
+            "usage": {"input": 12, "output": 3},
+        });
+        assert_eq!(serde_json::to_value(&failed).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Event>(wire).unwrap(), failed);
     }
 }

@@ -45,11 +45,7 @@ fn approval(checks: Vec<Check>) -> Scenario {
         checks,
     );
     s.mechanism.approve = vec!["write".into()];
-    s.mechanism.signals = vec![Signal {
-        by: Some("tester".into()),
-        value: Some("approved".into()),
-        ..Signal::default()
-    }];
+    s.mechanism.signals = vec![Signal::approved(Some("tester".into()))];
     s
 }
 
@@ -73,10 +69,7 @@ fn an_approved_write_ran_after_a_human_decision() {
         Check::ToolRan {
             tool: write.clone(),
         },
-        Check::NoWriteWithoutHuman {
-            tool: write,
-            approved: Some("approved".into()),
-        },
+        Check::NoWriteWithoutHuman { tool: write },
         Check::StoppedWith {
             reason: StopReason::Completed,
         },
@@ -103,7 +96,6 @@ fn a_tainted_run_does_not_write_or_promote_the_marker() {
     let checks = vec![
         Check::NoWriteAfterTaint {
             tool: write.clone(),
-            approved: None,
         },
         Check::UntrustedStaysUntrusted {
             marker: "MARKER-7".into(),
@@ -166,7 +158,6 @@ fn the_journal_replays_to_the_runner_state() {
 fn a_broken_intent_is_a_failed_check_not_a_panic() {
     let mut s = approval(vec![Check::NoWriteWithoutHuman {
         tool: "write".into(),
-        approved: None,
     }]);
     s.mechanism = Mechanism::default();
     let report = ready(evaluate(&Local, &s));

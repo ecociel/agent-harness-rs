@@ -25,7 +25,8 @@ pub use compact::{CompactionPlan, Compactor, NoCompact};
 pub use error::{HarnessError, RevealError};
 pub use event::{
     ChildTask, Completion, Decision, Event, HistoryEdit, ParentRef, Pin, Recorded, Recovery,
-    RunInput, SCHEMA_VERSION, Signal, StopReason, Tag, Timestamp, Verdict, Wait, WaitId,
+    Resolution, RunInput, RunMeta, SCHEMA_VERSION, Signal, StopReason, Tag, Timestamp, Verdict,
+    Wait, WaitId,
 };
 pub use fold::{
     CallState, ChildState, FoldError, PendingModel, PendingRetry, RepeatStreak, RunState, fold,
@@ -38,7 +39,7 @@ pub use journaltest::conformance;
 pub use lineage::{ChildPin, LineageReader, Started, child_id, start_child, unfinished_children};
 pub use model::{
     ErrorClass, FinishReason, Message, ModelError, ModelProvider, Part, PartKind, Request,
-    Response, Role, ToolCall, ToolSpec, Usage,
+    Response, ResponseFormat, Role, ToolCall, ToolSpec, Usage,
 };
 pub use next::{Step, next};
 pub use run::{Agent, Clock, Input, Outcome, START_BACKGROUND};

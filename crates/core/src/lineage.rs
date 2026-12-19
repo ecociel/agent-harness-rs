@@ -210,6 +210,8 @@ mod tests {
             max_model_attempts: None,
             fallback_models: Vec::new(),
             compact_tokens: None,
+            meta: Default::default(),
+            response_format: None,
             tools: std::collections::BTreeMap::new(),
         }
     }

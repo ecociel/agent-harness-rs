@@ -36,9 +36,9 @@ use crate::wake::{NoopWaker, Waker};
 use crate::{
     CallId, ChildTask, CompactionPlan, Completion, Decision, Epoch, Event, EventKind, EventSink,
     HookList, Hooks, IdemKey, Journal, Message, ModelProvider, NoCompact, Pin, Recorded, Request,
-    Role, RunId, RunInput, RunState, Seq, Signal, Started, Step, StopReason, Timestamp, ToolCall,
-    ToolOutcome, ToolRegistry, Verdict, Wait, WaitId, fold, fold_one, legal, next, observe,
-    start_child,
+    Role, RunId, RunInput, RunMeta, RunState, Seq, Signal, Started, Step, StopReason, Timestamp,
+    ToolCall, ToolOutcome, ToolRegistry, Verdict, Wait, WaitId, fold, fold_one, legal, next,
+    observe, start_child,
 };
 
 /// Builtin that starts a durable child. Enabled when `Pin.tools` has this key.
@@ -249,8 +249,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         Ok(Outcome::Done(state))
     }
 
-    /// Resolves an open wait and continues the run to its next stop.
-    pub async fn signal(
+    /// Resolves an open wait without resuming the run.
+    pub async fn resolve_wait(
         &mut self,
         run: &RunId,
         wait: &WaitId,
@@ -262,17 +262,18 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             wait: wait.clone(),
             signal: signal.clone(),
         };
-        let open = state.waits.iter().any(|w| w.id() == wait);
-        if open && legal(state.state, &event) {
+        if let Some(open) = state.waits.iter().find(|w| w.id() == wait)
+            && legal(state.state, &event)
+        {
+            if !crate::fold::accepts_resolution(open, &signal.resolution) {
+                return Err(crate::HarnessError::StaleSignal);
+            }
             let (epoch, key) = (state.epoch, wait_key(run, wait));
-            let state = match self.write(state, epoch, key, event).await {
-                Ok(state) => state,
-                Err(crate::HarnessError::Idempotency) => {
-                    return Err(crate::HarnessError::StaleSignal);
-                }
-                Err(err) => return Err(err),
+            return match self.write(state, epoch, key, event).await {
+                Ok(state) => Ok(state),
+                Err(crate::HarnessError::Idempotency) => Err(crate::HarnessError::StaleSignal),
+                Err(err) => Err(err),
             };
-            return self.continue_run(run, &state).await;
         }
         let same = self
             .journal
@@ -289,10 +290,21 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 )
             });
         if same {
-            self.continue_run(run, &state).await
+            Ok(state)
         } else {
             Err(crate::HarnessError::StaleSignal)
         }
+    }
+
+    /// Resolves an open wait and continues the run to its next stop.
+    pub async fn signal(
+        &mut self,
+        run: &RunId,
+        wait: &WaitId,
+        signal: Signal,
+    ) -> Result<RunState, crate::HarnessError> {
+        let state = self.resolve_wait(run, wait, signal).await?;
+        self.continue_run(run, &state).await
     }
 
     /// Requests a cancel. The next [`Self::run`] records `RunEnded`.
@@ -355,11 +367,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 },
             )
             .await?;
-        let signal = Signal {
-            value: Some(message.to_owned()),
-            ..Signal::default()
-        };
-        self.signal(child, &wait, signal).await?;
+        self.signal(child, &wait, Signal::value(message, None))
+            .await?;
         Ok(state)
     }
 
@@ -448,14 +457,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         child: &RunId,
         message: &str,
     ) -> Result<WaitId, crate::HarnessError> {
-        let signal = scrub::scrub_signal(
-            &self.guard,
-            Signal {
-                value: Some(message.to_owned()),
-                ..Signal::default()
-            },
-        )
-        .await?;
+        let signal = scrub::scrub_signal(&self.guard, Signal::value(message, None)).await?;
         let state = self.load(child).await?;
         if let Some(id) = state.waits.iter().find_map(|wait| match wait {
             Wait::User { id } => Some(id.clone()),
@@ -499,10 +501,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                         let key = wait_key(&state.id, &wait);
                         let event = Event::WaitResolved {
                             wait,
-                            signal: Signal {
-                                expired: true,
-                                ..Signal::default()
-                            },
+                            signal: Signal::expired(),
                         };
                         match self.write(state, epoch, key, event).await {
                             Ok(_)
@@ -803,6 +802,20 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             self.record(state, epoch, event).await?;
             return Ok(());
         }
+        if let Some(pending) = state.undelivered.first().cloned() {
+            let key = IdemKey::new(format!(
+                "{}:deliver:{}:{}",
+                state.id,
+                pending.child,
+                pending.end_seq.as_u64()
+            ));
+            let event = Event::CompletionDelivered {
+                child: pending.child,
+                completion: pending.end_seq,
+            };
+            self.write(state, epoch, key, event).await?;
+            return Ok(());
+        }
         let opens_turn = state.retry.is_none() && state.pending_model.is_none();
         let target_turn = if state.compact_now {
             state.turn
@@ -854,6 +867,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     class: err.class,
                     recovery: crate::Recovery::GiveUp,
                     hook: None,
+                    usage: err.usage,
                 }),
         };
         self.record(state, epoch, event).await?;
@@ -1179,6 +1193,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             tools,
             max_tokens: state.pin.as_ref().and_then(|pin| pin.max_tokens),
             temperature: state.pin.as_ref().and_then(|pin| pin.temperature),
+            response_format: state
+                .pin
+                .as_ref()
+                .and_then(|pin| pin.response_format.clone()),
         }
     }
 }
@@ -1303,6 +1321,8 @@ fn failure_batch(state: &RunState, failed: &[Event]) -> Vec<Event> {
         };
         let mut pin = pin.clone();
         pin.instructions.clear();
+        pin.meta = RunMeta::default();
+        pin.response_format = None;
         batch.push(Event::RunStarted {
             input: RunInput::default(),
             pin,
@@ -1456,7 +1476,8 @@ mod tests {
     use crate::tool::ToolSpec;
     use crate::{
         Effect, ErrorClass, FinishReason, HarnessError, Hooks, Journal, MemJournal, ModelError,
-        Part, PartKind, Recovery, Response, Risk, State, Tool, ToolError, Usage,
+        Part, PartKind, Recovery, Resolution, Response, ResponseFormat, Risk, State, Tool,
+        ToolError, Usage,
     };
 
     type TestAgent<J = MemJournal> = Agent<J, ScriptedProvider, Manual, NoopWaker, NoopEngine>;
@@ -1672,6 +1693,8 @@ mod tests {
             max_model_attempts: None,
             fallback_models: Vec::new(),
             compact_tokens: None,
+            meta: RunMeta::default(),
+            response_format: None,
             tools: std::collections::BTreeMap::new(),
         }
     }
@@ -1978,7 +2001,7 @@ mod tests {
         let input = input("recheck");
         let (mut worker, fetch_hits, shell_hits, _) =
             taint_agent(vec![Ok(pair("c1", "c2")), Ok(text("done"))], Mode::Ask);
-        let state = park_then(&mut worker, &input, Signal::default());
+        let state = park_then(&mut worker, &input, Signal::approved(None));
         let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
         let refused = log.iter().any(|rec| {
             matches!(
@@ -2010,14 +2033,7 @@ mod tests {
         let input = input("expired");
         let (mut worker, _, shell_hits, _) =
             taint_agent(vec![Ok(call("c1", "shell")), Ok(text("done"))], Mode::Ask);
-        let state = park_then(
-            &mut worker,
-            &input,
-            Signal {
-                expired: true,
-                ..Signal::default()
-            },
-        );
+        let state = park_then(&mut worker, &input, Signal::expired());
         assert_eq!(
             (
                 shell_hits.load(Ordering::Relaxed),
@@ -2051,7 +2067,7 @@ mod tests {
         let input = input("ask-again");
         let (mut worker, _, shell_hits, _) =
             taint_agent(vec![Ok(pair("c1", "c2")), Ok(text("done"))], Mode::Again);
-        let state = park_then(&mut worker, &input, Signal::default());
+        let state = park_then(&mut worker, &input, Signal::approved(None));
         assert_eq!(
             (
                 state.state,
@@ -2068,7 +2084,7 @@ mod tests {
         let input = input("halt");
         let (mut worker, _, shell_hits, seen) =
             taint_agent(vec![Ok(pair("c1", "c2")), Ok(text("done"))], Mode::Halt);
-        let state = park_then(&mut worker, &input, Signal::default());
+        let state = park_then(&mut worker, &input, Signal::approved(None));
         let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
         let halted = log.iter().any(|rec| {
             matches!(
@@ -2408,11 +2424,11 @@ mod tests {
 
     fn wake_signal(wait: &Wait) -> Signal {
         match wait {
-            Wait::UnknownOutcome { .. } => Signal {
-                value: Some("42".into()),
-                ..Signal::default()
-            },
-            _ => Signal::default(),
+            Wait::Approval { .. } => Signal::approved(None),
+            Wait::Connector { .. } => Signal::rerun(None),
+            Wait::UnknownOutcome { .. } => Signal::value("42", None),
+            Wait::User { .. } => Signal::value("ok", None),
+            Wait::Timer { .. } | Wait::Child { .. } => Signal::expired(),
         }
     }
 
@@ -2462,7 +2478,8 @@ mod tests {
             Outcome::Parked(_)
         ));
         let state =
-            ready(worker.signal(&input.run, &WaitId::new("approve"), Signal::default())).unwrap();
+            ready(worker.signal(&input.run, &WaitId::new("approve"), Signal::approved(None)))
+                .unwrap();
         let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
         let gates = log
             .iter()
@@ -2493,7 +2510,7 @@ mod tests {
             await_hooks(wait),
         );
         ready(worker.run(&input)).unwrap();
-        let signal = Signal::default();
+        let signal = Signal::approved(None);
         ready(worker.signal(&input.run, &WaitId::new("approve"), signal.clone())).unwrap();
         let before = ready(worker.journal.read(&input.run, Seq::new(0)))
             .unwrap()
@@ -2503,16 +2520,13 @@ mod tests {
             .unwrap()
             .len();
         assert_eq!((again.state, before), (State::Done, after));
-        let different = Signal {
-            value: Some("no".into()),
-            ..Signal::default()
-        };
+        let different = Signal::rejected("no", None);
         assert!(matches!(
             ready(worker.signal(&input.run, &WaitId::new("approve"), different)),
             Err(HarnessError::StaleSignal)
         ));
         assert!(matches!(
-            ready(worker.signal(&input.run, &WaitId::new("missing"), Signal::default())),
+            ready(worker.signal(&input.run, &WaitId::new("missing"), Signal::approved(None))),
             Err(HarnessError::StaleSignal)
         ));
     }
@@ -2535,15 +2549,8 @@ mod tests {
             ready(worker.run(&expire)).unwrap(),
             Outcome::Parked(_)
         ));
-        let denied = ready(worker.signal(
-            &expire.run,
-            &WaitId::new("approve"),
-            Signal {
-                expired: true,
-                ..Signal::default()
-            },
-        ))
-        .unwrap();
+        let denied =
+            ready(worker.signal(&expire.run, &WaitId::new("approve"), Signal::expired())).unwrap();
         assert!(
             denied
                 .history
@@ -2578,7 +2585,10 @@ mod tests {
             &rec.event,
             Event::WaitResolved {
                 wait,
-                signal: Signal { expired: true, .. }
+                signal: Signal {
+                    resolution: Resolution::Expired,
+                    ..
+                }
             } if wait.as_str() == "timer"
         )));
         assert_eq!(answer(&state).as_deref(), Some("ticked"));
@@ -2661,15 +2671,9 @@ mod tests {
             ready(worker.run(&drifted)).unwrap(),
             Outcome::Parked(_)
         ));
-        let state = ready(worker.signal(
-            &first.run,
-            &WaitId::new("user"),
-            Signal {
-                value: Some("go".into()),
-                ..Signal::default()
-            },
-        ))
-        .unwrap();
+        let state =
+            ready(worker.signal(&first.run, &WaitId::new("user"), Signal::value("go", None)))
+                .unwrap();
         let log = ready(worker.journal.read(&first.run, Seq::new(0))).unwrap();
         let started = log.iter().rev().find_map(|rec| match &rec.event {
             Event::ModelStarted { request, .. } => Some(request),
@@ -3299,6 +3303,7 @@ mod tests {
                 state.state,
                 completions(&log),
                 state.undelivered.len(),
+                state.delivered.len(),
             ),
             (
                 1,
@@ -3308,6 +3313,7 @@ mod tests {
                 false,
                 State::Done,
                 1,
+                0,
                 1
             )
         );
@@ -3437,7 +3443,13 @@ mod tests {
             .filter(|rec| {
                 matches!(
                     &rec.event,
-                    Event::WaitResolved { signal, .. } if signal.value.as_deref() == Some("faster")
+                    Event::WaitResolved {
+                        signal: Signal {
+                            resolution: Resolution::Value { content },
+                            ..
+                        },
+                        ..
+                    } if content == "faster"
                 )
             })
             .count();
@@ -3567,8 +3579,13 @@ mod tests {
             .filter(|rec| {
                 matches!(
                     &rec.event,
-                    Event::WaitResolved { signal, .. }
-                        if signal.value.as_deref() == Some("continue")
+                    Event::WaitResolved {
+                        signal: Signal {
+                            resolution: Resolution::Value { content },
+                            ..
+                        },
+                        ..
+                    } if content == "continue"
                 )
             })
             .count();
@@ -4143,6 +4160,374 @@ mod tests {
         assert_eq!(
             (worker.clock.now(), worker.model.remaining()),
             (Timestamp::new(0), 1)
+        );
+    }
+
+    #[test]
+    fn rejected_approval_denies_tool_and_never_runs_it() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let wait = Wait::Approval {
+            id: WaitId::new("approve"),
+            call: CallId::new("c1"),
+        };
+        let mut worker = agent(
+            vec![Ok(call("c1", "grep")), Ok(text("after-reject"))],
+            grep(&hits),
+            await_hooks(wait),
+        );
+        let input = input("reject-approval");
+        assert!(matches!(
+            ready(worker.run(&input)).unwrap(),
+            Outcome::Parked(_)
+        ));
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let done = ready(worker.signal(
+            &input.run,
+            &WaitId::new("approve"),
+            Signal::rejected("denied by cfo", Some("cfo".into())),
+        ))
+        .unwrap();
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        assert!(
+            log.iter()
+                .all(|rec| !matches!(rec.event, Event::ToolStarted { .. }))
+        );
+        assert!(log.iter().any(|rec| matches!(
+            &rec.event,
+            Event::WaitResolved {
+                wait,
+                signal: Signal {
+                    resolution: Resolution::Rejected { reason },
+                    by: Some(by),
+                }
+            } if wait.as_str() == "approve" && reason == "denied by cfo" && by == "cfo"
+        )));
+        assert!(
+            done.history
+                .iter()
+                .any(|m| m.role == Role::Tool && m.content == "denied")
+        );
+        assert_eq!(
+            (done.state, answer(&done).as_deref()),
+            (State::Done, Some("after-reject"))
+        );
+    }
+
+    #[test]
+    fn value_signal_on_approval_returns_stale_signal_and_never_runs_tool() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let wait = Wait::Approval {
+            id: WaitId::new("approve"),
+            call: CallId::new("c1"),
+        };
+        let mut worker = agent(
+            vec![Ok(call("c1", "grep")), Ok(text("done"))],
+            grep(&hits),
+            await_hooks(wait),
+        );
+        let input = input("bad-approval-resolution");
+        assert!(matches!(
+            ready(worker.run(&input)).unwrap(),
+            Outcome::Parked(_)
+        ));
+        let before = ready(worker.journal.read(&input.run, Seq::new(0)))
+            .unwrap()
+            .len();
+
+        let err = ready(worker.signal(
+            &input.run,
+            &WaitId::new("approve"),
+            Signal::value("rejected", None),
+        ))
+        .unwrap_err();
+        assert!(matches!(err, HarnessError::StaleSignal));
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        assert_eq!(log.len(), before);
+        let state = fold(&input.run, &log).unwrap();
+        assert_eq!(state.state, State::Suspended);
+        assert_eq!(state.waits.len(), 1);
+    }
+
+    #[test]
+    fn resolve_wait_records_without_resuming_and_run_continues() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let wait = Wait::Approval {
+            id: WaitId::new("approve"),
+            call: CallId::new("c1"),
+        };
+        let mut worker = agent(
+            vec![Ok(call("c1", "grep")), Ok(text("done"))],
+            grep(&hits),
+            await_hooks(wait),
+        );
+        let input = input("resolve-only");
+        assert!(matches!(
+            ready(worker.run(&input)).unwrap(),
+            Outcome::Parked(_)
+        ));
+        assert_eq!(
+            (hits.load(Ordering::Relaxed), worker.model.remaining()),
+            (0, 1)
+        );
+
+        let resolved = ready(worker.resolve_wait(
+            &input.run,
+            &WaitId::new("approve"),
+            Signal::approved(Some("ops".into())),
+        ))
+        .unwrap();
+        assert_eq!(resolved.state, State::Tools);
+        assert!(resolved.waits.is_empty());
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        assert_eq!(worker.model.remaining(), 1);
+
+        let again = ready(worker.resolve_wait(
+            &input.run,
+            &WaitId::new("approve"),
+            Signal::approved(Some("ops".into())),
+        ))
+        .unwrap();
+        assert_eq!(again, resolved);
+
+        let Outcome::Done(done) = ready(worker.run(&input)).unwrap() else {
+            panic!("run did not finish after resolve_wait");
+        };
+        assert_eq!(
+            (
+                done.state,
+                hits.load(Ordering::Relaxed),
+                answer(&done).as_deref()
+            ),
+            (State::Done, 1, Some("done"))
+        );
+    }
+
+    #[test]
+    fn model_failed_usage_folds_into_state_and_counts_toward_budget() {
+        let mut input = input("failed-usage-budget");
+        input.pin.budget_tokens = Some(10);
+        let billed_err = ModelError {
+            class: ErrorClass::Transient,
+            retry_after: None,
+            usage: Usage {
+                input: 4,
+                output: 2,
+                cached: 0,
+                reasoning: 0,
+            },
+            message: "partial failure".into(),
+        };
+        let mut tool_reply = call("c1", "grep");
+        tool_reply.usage = Usage {
+            input: 4,
+            output: 0,
+            cached: 0,
+            reasoning: 0,
+        };
+        let mut worker = test_agent(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![Err(billed_err), Ok(tool_reply), Ok(text("too-late"))]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_tools(grep(&Arc::new(AtomicUsize::new(0))))
+        .with_hook("retry", Retry(Duration::ZERO));
+
+        let Outcome::Done(done) = ready(worker.run(&input)).unwrap() else {
+            panic!("run did not finish");
+        };
+        assert_eq!(
+            (
+                done.state,
+                done.stop,
+                done.usage.total(),
+                worker.model.remaining()
+            ),
+            (State::Stopped, Some(StopReason::BudgetExhausted), 10, 1)
+        );
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        assert!(log.iter().any(|rec| matches!(
+            &rec.event,
+            Event::ModelFailed { usage, .. } if usage.total() == 6
+        )));
+    }
+
+    #[test]
+    fn run_meta_and_response_format_are_scrubbed_folded_and_inherited_by_children() {
+        struct Mask;
+        impl Engine for Mask {
+            fn text<'a>(
+                &'a self,
+                input: &'a str,
+            ) -> impl Future<Output = Result<String, HarnessError>> + Send {
+                std::future::ready(Ok(input.replace("ada@b.ch", "[masked]")))
+            }
+
+            fn value<'a>(
+                &'a self,
+                value: &'a mut serde_json::Value,
+            ) -> impl Future<Output = Result<(), HarnessError>> + Send {
+                fn scrub(v: &mut serde_json::Value) {
+                    match v {
+                        serde_json::Value::String(s) => *s = s.replace("ada@b.ch", "[masked]"),
+                        serde_json::Value::Array(items) => items.iter_mut().for_each(scrub),
+                        serde_json::Value::Object(map) => map.values_mut().for_each(scrub),
+                        _ => {}
+                    }
+                }
+                scrub(value);
+                std::future::ready(Ok(()))
+            }
+
+            fn reveal<'a>(
+                &'a self,
+                _: &'a crate::RevealPaths,
+                args: &'a serde_json::Value,
+            ) -> impl Future<Output = Result<serde_json::Value, crate::RevealError>> + Send
+            {
+                std::future::ready(Ok(args.clone()))
+            }
+
+            fn check_part(&self, _: &Part) -> Result<(), HarnessError> {
+                Ok(())
+            }
+        }
+
+        let mut input = input_background("meta-parent");
+        input.pin.meta = RunMeta {
+            owner: Some("ada@b.ch".into()),
+            tenant: Some("acme-ada@b.ch".into()),
+            tags: std::collections::BTreeMap::from([("owner_email".into(), "ada@b.ch".into())]),
+        };
+        input.pin.response_format = Some(ResponseFormat {
+            name: "report_ada@b.ch".into(),
+            schema: json!({"type": "object", "description": "for ada@b.ch"}),
+        });
+
+        let mut worker = Agent::new(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![
+                Ok(spawn_call("c1", "child task")),
+                Ok(text("parent-done")),
+                Ok(text("child-done")),
+            ]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_hooks(allow_hooks())
+        .with_guard(Mask);
+
+        let Outcome::Done(parent) = ready(worker.run(&input)).unwrap() else {
+            panic!("parent did not finish");
+        };
+        let want_meta = RunMeta {
+            owner: Some("[masked]".into()),
+            tenant: Some("acme-[masked]".into()),
+            tags: std::collections::BTreeMap::from([("owner_email".into(), "[masked]".into())]),
+        };
+        let want_fmt = Some(ResponseFormat {
+            name: "report_[masked]".into(),
+            schema: json!({"type": "object", "description": "for [masked]"}),
+        });
+        assert_eq!(parent.pin.as_ref().unwrap().meta, want_meta);
+        assert_eq!(parent.pin.as_ref().unwrap().response_format, want_fmt);
+        assert_eq!(worker.model.requests()[0].response_format, want_fmt);
+
+        let child = child_of(&input.run);
+        let Outcome::Done(child_state) = ready(worker.run_child(&child)).unwrap() else {
+            panic!("child did not finish");
+        };
+        assert_eq!(child_state.pin.as_ref().unwrap().meta, want_meta);
+        assert_eq!(child_state.pin.as_ref().unwrap().response_format, want_fmt);
+        assert_eq!(
+            worker.model.requests().last().unwrap().response_format,
+            want_fmt
+        );
+    }
+
+    #[test]
+    fn completion_delivered_injects_child_message_into_resumed_parent() {
+        let parent = input("parent-deliver");
+        let child = child_of(&parent.run);
+        let mut hooks = HookList::new();
+        hooks.push(
+            "child",
+            AwaitChild(Wait::Child {
+                id: WaitId::new("kid"),
+                child: child.clone(),
+            }),
+        );
+        let mut tools = ToolRegistry::new();
+        tools.add(Box::new(Ping)).unwrap();
+        let mut worker = agent(
+            vec![
+                Ok(call("c1", "ping")),
+                Ok(text("child-report")),
+                Ok(text("parent-final")),
+            ],
+            tools,
+            hooks,
+        );
+        ready(start_child(
+            &worker.journal,
+            &parent.run,
+            Epoch::new(1),
+            &CallId::new("c1"),
+            &crate::ChildTask {
+                prompt: "investigate".into(),
+            },
+            &ChildPin {
+                pin: pin(),
+                tainted: false,
+            },
+            Timestamp::new(1),
+        ))
+        .unwrap();
+
+        assert!(matches!(
+            ready(worker.run(&parent)).unwrap(),
+            Outcome::Parked(_)
+        ));
+        let Outcome::Done(_) = ready(worker.run_child(&child)).unwrap() else {
+            panic!("child did not finish");
+        };
+
+        let Outcome::Done(done) = ready(worker.run(&parent)).unwrap() else {
+            panic!("parent did not resume");
+        };
+        assert!(done.undelivered.is_empty());
+        assert_eq!(done.delivered.len(), 1);
+        assert_eq!(done.delivered[0].child, child);
+        let expected_source = format!("child:{child}");
+        let delivered_msg = done
+            .history
+            .iter()
+            .find(|m| m.source.as_deref() == Some(expected_source.as_str()))
+            .expect("delivered child message in parent history");
+        assert_eq!(delivered_msg.role, Role::User);
+        assert_eq!(delivered_msg.content, "child-report");
+
+        let final_req = worker.model.requests().last().unwrap().clone();
+        assert!(final_req.messages.iter().any(|m| {
+            m.role == Role::User
+                && m.content == "child-report"
+                && m.source.as_deref() == Some(expected_source.as_str())
+        }));
+        let log = ready(worker.journal.read(&parent.run, Seq::new(0))).unwrap();
+        assert!(log.iter().any(|rec| matches!(
+            &rec.event,
+            Event::CompletionDelivered { child: id, .. } if id == &child
+        )));
+        assert_eq!(fold(&parent.run, &log).unwrap(), done);
+        assert!(
+            ready(crate::undelivered_parents(
+                &worker.journal,
+                &worker.journal.run_ids(),
+            ))
+            .unwrap()
+            .is_empty()
         );
     }
 }

@@ -112,6 +112,7 @@ impl HookList {
             class: err.class,
             recovery,
             hook: Some(hook.to_owned()),
+            usage: err.usage,
         })
     }
 
@@ -283,6 +284,7 @@ mod tests {
             tools: vec![],
             max_tokens: None,
             temperature: None,
+            response_format: None,
         };
         let state = RunState::new(crate::RunId::new("r"));
         list.before_model(&state, &mut request);
@@ -421,6 +423,7 @@ mod tests {
             tools: vec![],
             max_tokens: None,
             temperature: None,
+            response_format: None,
         };
         list.before_model(&state, &mut request);
         assert_eq!(request.model, "primaryfb");

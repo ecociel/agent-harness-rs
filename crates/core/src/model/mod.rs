@@ -88,6 +88,13 @@ pub struct ToolSpec {
     pub parameters: Option<Value>,
 }
 
+/// Structured JSON output schema requested from the model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResponseFormat {
+    pub name: String,
+    pub schema: Value,
+}
+
 /// Everything a provider needs for one model call.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -99,6 +106,8 @@ pub struct Request {
     pub max_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<ResponseFormat>,
 }
 
 /// Token counts for one or more model calls.
@@ -333,6 +342,10 @@ mod tests {
             }],
             max_tokens: Some(256),
             temperature: Some(0.5),
+            response_format: Some(ResponseFormat {
+                name: "answer".into(),
+                schema: json!({"type": "object", "properties": {"ok": {"type": "boolean"}}}),
+            }),
         };
         round_trip(
             &req,
@@ -345,6 +358,10 @@ mod tests {
                 "tools": [{"name": "search", "description": "web search", "parameters": {"type": "object"}}],
                 "max_tokens": 256,
                 "temperature": 0.5,
+                "response_format": {
+                    "name": "answer",
+                    "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
+                },
             }),
         );
 
@@ -352,6 +369,7 @@ mod tests {
         req.tools.clear();
         req.max_tokens = None;
         req.temperature = None;
+        req.response_format = None;
         round_trip(
             &req,
             json!({"model": "m", "messages": [{"role": "system", "content": "be brief"}]}),

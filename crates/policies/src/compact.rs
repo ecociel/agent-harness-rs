@@ -110,6 +110,7 @@ impl<M: ModelProvider> Compactor for SlidingCompactor<M> {
             tools: Vec::new(),
             max_tokens: None,
             temperature: None,
+            response_format: None,
         };
         Some(CompactionPlan {
             from: from_u32,
@@ -282,6 +283,8 @@ mod tests {
             max_model_attempts: None,
             fallback_models: Vec::new(),
             compact_tokens,
+            meta: Default::default(),
+            response_format: None,
         });
         s.history = (0..count)
             .map(|i| msg(Role::User, &format!("msg {i} {}", "x".repeat(20)), vec![]))

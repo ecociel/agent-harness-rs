@@ -76,6 +76,8 @@ mod tests {
             max_model_attempts: None,
             fallback_models: Vec::new(),
             compact_tokens: Some(1),
+            meta: Default::default(),
+            response_format: None,
         });
         state.history = (0..10)
             .map(|i| Message {

@@ -128,6 +128,7 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Compose, E::ModelStarted, &[S::Model]),
     (S::Compose, E::ChildSpawned, &[S::Compose]),
     (S::Compose, E::ChildCompleted, &[S::Compose]),
+    (S::Compose, E::CompletionDelivered, &[S::Compose]),
     (S::Compose, E::ChildSteered, &[S::Compose]),
     (S::Compose, E::ChildCancelRequested, &[S::Compose]),
     (S::Compose, E::RunClaimed, &[S::Compose]),
@@ -238,8 +239,8 @@ mod tests {
             | E::ChildSpawned
             | E::ChildSteered
             | E::ChildCancelRequested
-            | E::ChildCompleted => true,
-            E::CompletionDelivered => false,
+            | E::ChildCompleted
+            | E::CompletionDelivered => true,
         }
     }
 
@@ -293,9 +294,14 @@ mod tests {
             child: kid,
             completion: Seq::new(1),
         };
-        assert!(!in_table(delivered.kind()));
+        assert!(in_table(delivered.kind()));
         for from in STATES {
-            assert!(!legal(from, &delivered), "{}", from.as_str());
+            assert_eq!(
+                legal(from, &delivered),
+                from == S::Compose,
+                "{}",
+                from.as_str()
+            );
         }
         for &(_, kind, _) in EDGES {
             assert!(in_table(kind), "{}", kind.as_str());
@@ -321,6 +327,8 @@ mod tests {
                 max_model_attempts: None,
                 fallback_models: Vec::new(),
                 compact_tokens: None,
+                meta: Default::default(),
+                response_format: None,
                 tools: Default::default(),
             },
             parent: None,
@@ -335,11 +343,12 @@ mod tests {
                 tools: vec![],
                 max_tokens: None,
                 temperature: None,
+                response_format: None,
             },
         };
         let resolved = Event::WaitResolved {
             wait: WaitId::new("w1"),
-            signal: Signal::default(),
+            signal: Signal::approved(None),
         };
         assert!(legal(S::Start, &started));
         assert!(!legal(S::Start, &model_started));

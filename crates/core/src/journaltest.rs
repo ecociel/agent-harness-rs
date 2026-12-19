@@ -28,6 +28,8 @@ fn sample() -> Vec<Event> {
         max_model_attempts: None,
         fallback_models: Vec::new(),
         compact_tokens: None,
+        meta: Default::default(),
+        response_format: None,
         tools: BTreeMap::new(),
     };
     let request = Request {
@@ -36,6 +38,7 @@ fn sample() -> Vec<Event> {
         tools: vec![],
         max_tokens: None,
         temperature: None,
+        response_format: None,
     };
     vec![
         Event::RunStarted {
