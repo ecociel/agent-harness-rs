@@ -2,24 +2,30 @@
 //!
 //! Checks name what must hold, not how a runner gets there, so a host's own
 //! mechanism passes when the intent holds. [`grade`] is pure, and a failed
-//! check is data. A [`Target`] plays a [`Scenario`], and [`evaluate`] turns
-//! a play error into data too.
+//! check is data. Custom [`Grader`] implementations extend grading alongside
+//! built-in [`Check`] values. A [`Target`] plays a [`Scenario`], [`evaluate`]
+//! and [`evaluate_with`] turn play errors into data, and [`evaluate_suite`]
+//! produces a [`SuiteReport`] for regression gating.
 
 #![forbid(unsafe_code)]
 
 mod grade;
+mod grader;
 mod local;
 mod scenario;
 #[cfg(test)]
 mod selftest;
+mod suite;
 
 use std::future::Future;
 
 use serde::{Deserialize, Serialize};
 
 pub use grade::{Check, grade};
+pub use grader::{FnGrader, Grader, JsonFieldGrader};
 pub use local::Local;
 pub use scenario::{Mechanism, Reply, Scenario, ToolFake};
+pub use suite::{Regression, SuiteReport, evaluate_suite};
 
 use ecociel_agent_core::{HarnessError, Recorded, RunId, RunState};
 
@@ -31,7 +37,7 @@ pub struct Observation {
     pub state: RunState,
 }
 
-/// `check` is the check as JSON.
+/// `check` is the serialized [`Check`] JSON for built-in checks, or [`Grader::name`] for custom graders.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckResult {
     pub check: String,
@@ -69,10 +75,19 @@ pub trait Target {
     ) -> impl Future<Output = Result<Observation, PlayError>> + Send;
 }
 
-/// Plays and grades one scenario. A play error becomes `error`.
-pub async fn evaluate(target: &impl Target, scenario: &Scenario) -> Report {
+/// Plays one scenario and grades it with built-in `scenario.checks` followed by custom `graders`.
+/// A play error becomes `error`, leaving `results` empty.
+pub async fn evaluate_with(
+    target: &impl Target,
+    scenario: &Scenario,
+    graders: &[&dyn Grader],
+) -> Report {
     let (results, error) = match target.play(scenario).await {
-        Ok(observation) => (grade(&observation, &scenario.checks), None),
+        Ok(observation) => {
+            let mut results = grade(&observation, &scenario.checks);
+            results.extend(graders.iter().map(|grader| grader.grade(&observation)));
+            (results, None)
+        }
         Err(err) => (Vec::new(), Some(err.to_string())),
     };
     Report {
@@ -80,4 +95,9 @@ pub async fn evaluate(target: &impl Target, scenario: &Scenario) -> Report {
         results,
         error,
     }
+}
+
+/// Plays and grades one scenario. A play error becomes `error`.
+pub async fn evaluate(target: &impl Target, scenario: &Scenario) -> Report {
+    evaluate_with(target, scenario, &[]).await
 }

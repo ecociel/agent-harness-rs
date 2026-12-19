@@ -5,7 +5,10 @@ use std::future::Future;
 
 use serde_json::json;
 
-use super::{Check, Local, Mechanism, Reply, Report, Scenario, ToolFake, evaluate};
+use super::{
+    Check, FnGrader, Grader, JsonFieldGrader, Local, Mechanism, Regression, Reply, Report,
+    Scenario, SuiteReport, ToolFake, evaluate, evaluate_suite, evaluate_with,
+};
 use ecociel_agent_core::{Risk, Signal, StopReason};
 
 /// Goes through JSON, so a scenario a host writes as data reads the same.
@@ -178,5 +181,158 @@ fn a_broken_intent_is_a_failed_check_not_a_panic() {
             Some("invalid scenario: mechanism names unknown tool shell"),
             0
         )
+    );
+}
+
+#[test]
+fn evaluate_with_runs_builtin_checks_and_custom_graders() {
+    let s = scenario(
+        "invoice",
+        vec![text(r#"{"invoice":{"status":"paid"},"total":99.95}"#)],
+        Vec::new(),
+        vec![Check::ReplayMatches],
+    );
+    let status = JsonFieldGrader::equals("/invoice/status", json!("paid"));
+    let total = JsonFieldGrader::approx("/total", 100.0, 0.1).with_name("invoice_total");
+    let has_events = FnGrader::new("min_events", |obs| {
+        (obs.log.len() >= 3, format!("{} events", obs.log.len()))
+    });
+    let stopped = Check::StoppedWith {
+        reason: StopReason::Completed,
+    };
+    let graders: [&dyn Grader; 4] = [&status, &total, &has_events, &stopped];
+
+    let report = ready(evaluate_with(&Local, &s, &graders));
+    assert_passed(&report);
+    assert_eq!(report.results.len(), 5);
+    assert_eq!(report.results[1].check, "json:/invoice/status");
+    assert_eq!(report.results[2].check, "invoice_total");
+    assert_eq!(report.results[3].check, "min_events");
+    assert_eq!(
+        report.results[4].check,
+        serde_json::to_string(&stopped).unwrap()
+    );
+
+    let mut invalid = s;
+    invalid.id.clear();
+    let err_report = ready(evaluate_with(&Local, &invalid, &graders));
+    assert_eq!(
+        (err_report.error.as_deref(), err_report.results.len()),
+        (Some("invalid scenario: empty id"), 0)
+    );
+}
+
+#[test]
+fn evaluate_suite_gates_regressions_against_saved_baseline() {
+    let invoice_ok = scenario(
+        "invoice-ok",
+        vec![text(r#"{"status":"ok","total":42.0}"#)],
+        Vec::new(),
+        vec![Check::ReplayMatches],
+    );
+    let flaky_bad = scenario(
+        "flaky",
+        vec![text(r#"{"status":"pending","total":10.0}"#)],
+        Vec::new(),
+        vec![Check::ReplayMatches],
+    );
+    let keep_present = scenario(
+        "keep-present",
+        vec![text(r#"{"status":"ok","total":5.0}"#)],
+        Vec::new(),
+        vec![Check::ReplayMatches],
+    );
+
+    let status_ok = JsonFieldGrader::equals("/status", json!("ok"));
+    let graders: [&dyn Grader; 1] = [&status_ok];
+
+    let baseline = ready(evaluate_suite(
+        &Local,
+        &[invoice_ok.clone(), flaky_bad, keep_present],
+        &graders,
+    ));
+    assert_eq!(baseline.total(), 3);
+    assert_eq!(baseline.passed_count(), 2);
+    assert_eq!(baseline.failed_count(), 1);
+    assert!(!baseline.passed());
+
+    let saved = serde_json::to_string(&baseline).unwrap();
+    let baseline: SuiteReport = serde_json::from_str(&saved).unwrap();
+
+    let flaky_fixed = scenario(
+        "flaky",
+        vec![text(r#"{"status":"ok","total":10.0}"#)],
+        Vec::new(),
+        vec![Check::ReplayMatches],
+    );
+    let clean_suite = ready(evaluate_suite(
+        &Local,
+        &[
+            invoice_ok.clone(),
+            flaky_fixed.clone(),
+            scenario(
+                "keep-present",
+                vec![text(r#"{"status":"ok","total":5.0}"#)],
+                Vec::new(),
+                vec![Check::ReplayMatches],
+            ),
+        ],
+        &graders,
+    ));
+    assert!(clean_suite.passed());
+    assert_eq!(clean_suite.pass_rate(), 1.0);
+    assert!(clean_suite.regressions(&baseline).is_empty());
+
+    let invoice_regressed = scenario(
+        "invoice-ok",
+        vec![text(r#"{"status":"error","total":42.0}"#)],
+        Vec::new(),
+        vec![Check::ReplayMatches],
+    );
+    let mut keep_broken_play = scenario(
+        "keep-present",
+        vec![text(r#"{"status":"ok","total":5.0}"#)],
+        Vec::new(),
+        vec![Check::ReplayMatches],
+    );
+    keep_broken_play.mechanism.approve = vec!["missing_tool".into()];
+
+    let regressed_suite = ready(evaluate_suite(
+        &Local,
+        &[invoice_regressed, flaky_fixed, keep_broken_play],
+        &graders,
+    ));
+    let regressions = regressed_suite.regressions(&baseline);
+    assert_eq!(regressions.len(), 2);
+    assert_eq!(regressions[0].scenario, "invoice-ok");
+    assert_eq!(regressions[0].check, "json:/status");
+    assert_eq!(
+        regressions[1],
+        Regression {
+            scenario: "keep-present".into(),
+            check: "<play>".into(),
+            baseline_reason: "played".into(),
+            current_reason: "invalid scenario: mechanism names unknown tool missing_tool".into(),
+        }
+    );
+
+    let missing_scenario_suite = ready(evaluate_suite(&Local, &[invoice_ok], &graders));
+    let missing_regs = missing_scenario_suite.regressions(&baseline);
+    assert_eq!(
+        missing_regs,
+        vec![
+            Regression {
+                scenario: "flaky".into(),
+                check: "<scenario>".into(),
+                baseline_reason: "present".into(),
+                current_reason: "missing".into(),
+            },
+            Regression {
+                scenario: "keep-present".into(),
+                check: "<scenario>".into(),
+                baseline_reason: "present".into(),
+                current_reason: "missing".into(),
+            },
+        ]
     );
 }

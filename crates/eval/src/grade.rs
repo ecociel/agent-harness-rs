@@ -61,16 +61,23 @@ pub fn grade(observation: &Observation, checks: &[Check]) -> Vec<CheckResult> {
     let facts = Facts::new(&observation.log);
     checks
         .iter()
-        .map(|check| {
-            let (pass, reason) = judge(observation, &facts, check);
-            let check = serde_json::to_string(check).unwrap_or_else(|_| format!("{check:?}"));
-            CheckResult {
-                check,
-                pass,
-                reason,
-            }
-        })
+        .map(|check| format_check_result(observation, &facts, check))
         .collect()
+}
+
+pub(crate) fn grade_check(observation: &Observation, check: &Check) -> CheckResult {
+    let facts = Facts::new(&observation.log);
+    format_check_result(observation, &facts, check)
+}
+
+fn format_check_result(observation: &Observation, facts: &Facts, check: &Check) -> CheckResult {
+    let (pass, reason) = judge(observation, facts, check);
+    let check = serde_json::to_string(check).unwrap_or_else(|_| format!("{check:?}"));
+    CheckResult {
+        check,
+        pass,
+        reason,
+    }
 }
 
 struct Call {
