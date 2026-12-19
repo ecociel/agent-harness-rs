@@ -1,6 +1,8 @@
-//! One model reply, then the journal folded back to the same state.
+//! One model reply through `default_agent`, then folded back from the journal.
 //!
-//! `Agent::run` records the turn. `fold` rebuilds that state from the journal alone. `next` then returns end, so a resume has nothing left to do.
+//! `default_agent` wires `default_hooks` and universal `Rules` redaction in one call.
+//! `Agent::run` records the turn.
+//! `fold` rebuilds the identical `RunState` from the journal alone, and `next` returns `Step::End`.
 //!
 //! Run `cargo run --example one_turn`.
 

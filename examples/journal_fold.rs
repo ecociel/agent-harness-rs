@@ -1,8 +1,10 @@
-//! A journal written by hand, then folded.
+//! A journal written by hand and folded with no IO.
 //!
-//! `fold` and `next` do no IO. The same log always rebuilds the same state, and the same state always picks the same step. A replay in `model` asks for `lose_model` because the model call has no recorded result yet.
+//! `fold`, `fold_one`, `legal`, and `next` are pure functions in `ecociel-agent-core`.
+//! The same log rebuilds the same state, and the same state picks the same next step.
+//! A replay in `model` picks `lose_model` because no model result is recorded yet.
 //!
-//! Run `cargo run --example journal_fold`.
+//! Run `cargo run --no-default-features --example journal_fold`.
 
 #[path = "support/mod.rs"]
 mod support;

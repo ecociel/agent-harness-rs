@@ -1,18 +1,17 @@
-//! Clock, poll helper, and a scripted model shared by the examples.
+//! Shared clocks, poll helper, and scripted models for the examples.
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use ecociel_agent_harness::{
-    Agent, Clock, FinishReason, HookList, Input, MemJournal, Message, ModelError, ModelProvider,
-    NoopEngine, NoopWaker, Pin, Request, Response, Role, RunId, RunInput, Timestamp, ToolCall,
-    ToolRegistry, Usage,
+    Agent, CallId, Clock, ErrorClass, FinishReason, HookList, Input, MemJournal, Message,
+    ModelError, ModelProvider, NoopEngine, NoopWaker, Pin, Request, Response, Role, RunId,
+    RunInput, Timestamp, ToolCall, ToolRegistry, Usage,
 };
-#[cfg(all(feature = "policies", feature = "redact"))]
-use ecociel_agent_harness::{AllowRegistered, DefaultRecover, Rules};
 
 pub struct Fixed;
 
@@ -22,6 +21,33 @@ impl Clock for Fixed {
     }
 
     fn sleep_until(&self, _until: Timestamp) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+}
+
+pub struct Manual(Mutex<Timestamp>);
+
+impl Manual {
+    pub fn new(ms: u64) -> Self {
+        Self(Mutex::new(Timestamp::new(ms)))
+    }
+
+    pub fn advance(&self, delta_ms: u64) {
+        let mut now = self.0.lock().unwrap();
+        *now = Timestamp::new(now.as_millis().saturating_add(delta_ms));
+    }
+}
+
+impl Clock for Manual {
+    fn now(&self) -> Timestamp {
+        *self.0.lock().unwrap()
+    }
+
+    fn sleep_until(&self, until: Timestamp) -> impl Future<Output = ()> + Send {
+        let mut now = self.0.lock().unwrap();
+        if *now < until {
+            *now = until;
+        }
         std::future::ready(())
     }
 }
@@ -103,7 +129,7 @@ pub fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> Response
     Response {
         text: String::new(),
         tool_calls: vec![ToolCall {
-            id: ecociel_agent_harness::CallId::new(id),
+            id: CallId::new(id),
             name: name.into(),
             arguments,
         }],
@@ -114,15 +140,24 @@ pub fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> Response
     }
 }
 
+pub fn model_error(class: ErrorClass, retry_after: Option<Duration>, message: &str) -> ModelError {
+    ModelError {
+        class,
+        retry_after,
+        usage: Usage::default(),
+        message: message.into(),
+    }
+}
+
 /// Returns scripted replies in order and ignores the request.
 pub struct Queue {
-    replies: Mutex<Vec<Response>>,
+    replies: Mutex<VecDeque<Response>>,
 }
 
 impl Queue {
     pub fn new(replies: Vec<Response>) -> Self {
         Self {
-            replies: Mutex::new(replies),
+            replies: Mutex::new(replies.into()),
         }
     }
 }
@@ -130,8 +165,42 @@ impl Queue {
 impl ModelProvider for Queue {
     async fn complete(&self, _req: Request) -> Result<Response, ModelError> {
         let mut replies = self.replies.lock().unwrap();
-        assert!(!replies.is_empty(), "scripted model has no replies left");
-        Ok(replies.remove(0))
+        Ok(replies
+            .pop_front()
+            .expect("scripted model has no replies left"))
+    }
+}
+
+/// Returns scripted outcomes in order and records each request.
+pub struct Script {
+    outcomes: Mutex<VecDeque<Result<Response, ModelError>>>,
+    requests: Mutex<Vec<Request>>,
+}
+
+impl Script {
+    pub fn new(outcomes: Vec<Result<Response, ModelError>>) -> Self {
+        Self {
+            outcomes: Mutex::new(outcomes.into()),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn requests(&self) -> Vec<Request> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.outcomes.lock().unwrap().len()
+    }
+}
+
+impl ModelProvider for Script {
+    async fn complete(&self, req: Request) -> Result<Response, ModelError> {
+        self.requests.lock().unwrap().push(req);
+        let mut outcomes = self.outcomes.lock().unwrap();
+        outcomes
+            .pop_front()
+            .expect("scripted model has no outcomes left")
     }
 }
 
@@ -143,18 +212,4 @@ pub fn bare_agent<M>(
     Agent::new(MemJournal::new(), model, Fixed)
         .with_tools(tools)
         .with_hooks(hooks)
-}
-
-#[cfg(all(feature = "policies", feature = "redact"))]
-pub fn agent<M>(
-    model: M,
-    tools: ToolRegistry,
-    mut hooks: HookList,
-) -> Agent<MemJournal, M, Fixed, NoopWaker, Rules> {
-    hooks.push_fallback("default_recover", DefaultRecover::new());
-    hooks.push_fallback("allow_registered", AllowRegistered);
-    Agent::new(MemJournal::new(), model, Fixed)
-        .with_tools(tools)
-        .with_hooks(hooks)
-        .with_guard(Rules::new())
 }

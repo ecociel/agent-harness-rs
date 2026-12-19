@@ -53,23 +53,35 @@ required-features = ["anthropic"]
 
 [[example]]
 name = "background"
-required-features = ["policies", "redact"]
+required-features = ["policies"]
+
+[[example]]
+name = "bare_core"
+required-features = []
 
 [[example]]
 name = "compaction"
-required-features = ["policies", "redact"]
+required-features = ["policies"]
 
 [[example]]
 name = "demo"
 required-features = ["policies", "redact"]
 
 [[example]]
+name = "eval"
+required-features = ["eval"]
+
+[[example]]
 name = "hooks"
-required-features = ["policies", "redact"]
+required-features = ["policies"]
+
+[[example]]
+name = "journal_fold"
+required-features = []
 
 [[example]]
 name = "observe"
-required-features = ["policies", "redact"]
+required-features = []
 
 [[example]]
 name = "one_turn"
@@ -80,8 +92,12 @@ name = "pseudonym"
 required-features = ["redact"]
 
 [[example]]
+name = "recovery"
+required-features = ["policies"]
+
+[[example]]
 name = "redaction"
-required-features = ["policies", "redact"]
+required-features = ["redact"]
 
 [[example]]
 name = "testing"
@@ -89,4 +105,4 @@ required-features = ["testing"]
 
 [[example]]
 name = "tool_approval"
-required-features = ["policies", "redact"]
+required-features = []

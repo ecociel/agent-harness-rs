@@ -1,8 +1,13 @@
-//! One scripted run: a gate, redaction, a background child, and the journal.
+//! End-to-end run through `default_agent` with redaction, recovery, approval, child rollup, and replay trace.
 //!
-//! The model is a fixed script. The user text contains an email, so the journal stores `[redacted:email]`. The parent starts a child, then a hook parks the balance call until `--demo` grants it. The grant finishes the parent. The child runs after that, and the child's usage is added to the parent. There is no prompt.
+//! `default_agent` installs universal `Rules` redaction plus `DefaultRecover` and `AllowRegistered` in the fallback tier.
+//! The first model call fails transiently and retries through `DefaultRecover`.
+//! The user prompt contains an email, so the journal stores `[redacted:email]`.
+//! The parent starts a background child and parks on the primary `Approve` hook until `signal` grants `balance`.
+//! The child runs after the parent finishes and rolls its usage into the parent.
+//! `fold_one` then replays both journals to match the final states.
 //!
-//! Run `cargo run --example demo`. `cargo run --example demo -- --demo` is the same program.
+//! Run `cargo run --example demo` or `cargo run --example demo -- --demo`.
 
 #[path = "support/mod.rs"]
 mod support;
@@ -11,10 +16,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ecociel_agent_harness::{
-    CallId, Decision, Effect, Event, HookList, Hooks, IdemKey, Journal, Outcome, Recorded, Risk,
-    Role, RunId, RunState, START_BACKGROUND, Seq, Signal, State, Tool, ToolCall, ToolError,
-    ToolRegistry, Verdict, Wait, WaitId, child_id, fold, fold_one, tool::ToolSpec,
-    unfinished_children,
+    CallId, Clock, Decision, Effect, ErrorClass, Event, Hooks, IdemKey, Journal, MemJournal,
+    Outcome, Recorded, Recovery, RevealPaths, Risk, Role, RunId, RunState, START_BACKGROUND, Seq,
+    Signal, State, Tool, ToolCall, ToolError, ToolRegistry, Verdict, Wait, WaitId, child_id,
+    default_agent, fold, fold_one, tool::ToolSpec, unfinished_children,
 };
 
 fn main() {
@@ -57,23 +62,37 @@ fn run() {
     let hits = Arc::new(AtomicUsize::new(0));
     let mut tools = ToolRegistry::new();
     tools.add(Box::new(Balance::new(hits.clone()))).unwrap();
-    let mut hooks = HookList::new();
-    hooks.push("approve", Approve);
     let mut input = support::input("demo", "mail ada@b.ch about the balance");
     input
         .pin
         .tools
         .insert(START_BACKGROUND.into(), "builtin".into());
-    let mut agent = support::agent(
-        support::Queue::new(vec![spawn, balance, queued, noted]),
-        tools,
-        hooks,
-    );
+
+    let mut agent = default_agent(
+        MemJournal::new(),
+        support::Script::new(vec![
+            Err(support::model_error(
+                ErrorClass::Transient,
+                None,
+                "upstream blip",
+            )),
+            Ok(spawn),
+            Ok(balance),
+            Ok(queued),
+            Ok(noted),
+        ]),
+        support::Manual::new(0),
+    )
+    .with_tools(tools)
+    .with_hook("approve", Approve);
 
     let Outcome::Parked(parked) = support::poll(agent.run(&input)).unwrap() else {
         panic!("run did not park");
     };
+    let slept_ms = agent.clock.now().as_millis();
+    println!("retried_ms {slept_ms}");
     println!("parked {}", parked.waits[0].id().as_str());
+    assert!(slept_ms >= 200);
     assert_eq!(parked.state, State::Suspended);
     assert_eq!(hits.load(Ordering::Relaxed), 0);
 
@@ -94,7 +113,7 @@ fn run() {
     .unwrap();
     let parent_log = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
     let redacted = started(&parent_log);
-    println!("redacted: {redacted}");
+    println!("redacted {redacted}");
     println!(
         "tool {}",
         parent
@@ -115,6 +134,15 @@ fn run() {
     assert_eq!(parent.usage.total(), 10);
     assert_eq!(open, vec![child.clone()]);
     assert_eq!(hits.load(Ordering::Relaxed), 1);
+    assert!(parent_log.iter().any(|rec| matches!(
+        &rec.event,
+        Event::ModelFailed {
+            class: ErrorClass::Transient,
+            recovery: Recovery::Retry { .. },
+            hook: Some(name),
+            ..
+        } if name == "default_recover"
+    )));
 
     let Outcome::Done(child_state) = support::poll(agent.run_child(&child)).unwrap() else {
         panic!("child did not finish");
@@ -135,10 +163,12 @@ fn run() {
     );
 
     println!("trace {}", input.run);
-    trace(&parent_log, &input.run);
+    let replayed_parent = trace(&parent_log, &input.run);
+    assert_eq!(replayed_parent, rolled);
     let child_log = support::poll(agent.journal.read(&child, Seq::new(0))).unwrap();
     println!("trace {child}");
-    trace(&child_log, &child);
+    let replayed_child = trace(&child_log, &child);
+    assert_eq!(replayed_child, child_state);
 }
 
 fn started(log: &[Recorded]) -> &str {
@@ -161,8 +191,8 @@ fn assistant(state: &RunState) -> &str {
         .as_str()
 }
 
-fn trace(log: &[Recorded], run: &RunId) {
-    let mut state = ecociel_agent_harness::RunState::new(run.clone());
+fn trace(log: &[Recorded], run: &RunId) -> RunState {
+    let mut state = RunState::new(run.clone());
     for rec in log {
         state = fold_one(state, rec).unwrap();
         println!(
@@ -172,6 +202,7 @@ fn trace(log: &[Recorded], run: &RunId) {
             state.state.as_str()
         );
     }
+    state
 }
 
 struct Approve;
@@ -208,7 +239,7 @@ impl Balance {
                 parameters: Some(serde_json::json!({"type": "object", "properties": {}})),
                 risk: Risk::Read,
                 effect: Effect::Read,
-                reveal: ecociel_agent_harness::RevealPaths::default(),
+                reveal: RevealPaths::default(),
                 untrusted: false,
             },
             hits,

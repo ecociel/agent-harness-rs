@@ -1,10 +1,12 @@
-//! An async event sink and an async model observer, exporting to the same place.
+//! Async event sink, model observer, and tool observer on a parking executor.
 //!
-//! The sink sees each event after it is journaled. `WrapModel` runs the observer around each model call and times it. Both await their export, so neither blocks the executor. The runner awaits them inline, so the exported lines interleave in run order.
+//! `EventSink` receives each event after it is journaled.
+//! `WrapModel` runs `ModelObserve` around each model call.
+//! `WrapTool` runs `ToolObserve` around each tool call.
+//! `ToolObserve::before` receives redacted arguments, while `ToolObserve::after` receives the raw tool result before the runner scrubs `ToolDone`.
+//! Real exporters return `Pending`, so this program drives the run with a small parking executor.
 //!
-//! Real exports return `Pending`, so this example drives the run with a small parking executor instead of a single poll. A host would use its own runtime.
-//!
-//! Run `cargo run --example observe`.
+//! Run `cargo run --no-default-features --example observe`.
 
 #[path = "support/mod.rs"]
 mod support;
@@ -16,23 +18,49 @@ use std::thread::{self, Thread};
 use std::time::Instant;
 
 use ecociel_agent_harness::{
-    EventSink, HookList, Journal, ModelError, ModelObserve, Outcome, Recorded, Request, Response,
-    Seq, SinkFuture, ToolRegistry, WrapModel,
+    Agent, CallId, Decision, Effect, Engine, Event, EventSink, HarnessError, Hooks, IdemKey,
+    Journal, MemJournal, ModelError, ModelObserve, Outcome, Recorded, Request, Response,
+    RevealError, RevealPaths, Risk, RunState, Seq, SinkFuture, Tool, ToolCall, ToolError,
+    ToolObserve, ToolOutcome, ToolRegistry, WrapModel, WrapTool, tool::ToolSpec,
 };
+use serde_json::Value;
 
 fn main() {
     let export = Exporter::default();
+    let before_args = Arc::new(Mutex::new(Value::Null));
+    let after_raw = Arc::new(Mutex::new(String::new()));
+
+    let mut tools = ToolRegistry::new();
+    tools
+        .add(Box::new(WrapTool::new(
+            Notify::new(),
+            ToolTimer {
+                export: export.clone(),
+                started: Mutex::new(None),
+                before_args: before_args.clone(),
+                after_raw: after_raw.clone(),
+            },
+        )))
+        .unwrap();
+
     let model = WrapModel::new(
-        support::Queue::new(vec![support::reply("done")]),
-        Timer {
+        support::Queue::new(vec![
+            support::tool_call("c1", "notify", serde_json::json!({"to": "ada@b.ch"})),
+            support::reply("done"),
+        ]),
+        ModelTimer {
             export: export.clone(),
             started: Mutex::new(None),
         },
     );
-    let mut agent = support::agent(model, ToolRegistry::new(), HookList::new());
-    agent.sinks.push(Box::new(Events(export.clone())));
 
-    let input = support::input("observe", "hi");
+    let mut agent = Agent::new(MemJournal::new(), model, support::Fixed)
+        .with_tools(tools)
+        .with_hook("allow_notify", AllowNotify)
+        .with_guard(MaskEmail)
+        .with_sink(Events(export.clone()));
+
+    let input = support::input("observe", "notify ada@b.ch");
     let Outcome::Done(_) = block_on(agent.run(&input)).unwrap() else {
         panic!("run did not finish");
     };
@@ -46,24 +74,46 @@ fn main() {
     let journaled: Vec<String> = log.iter().map(event_line).collect();
     let exported: Vec<String> = lines
         .iter()
-        .filter(|line| line.starts_with("event"))
+        .filter(|line| line.starts_with("event "))
         .cloned()
         .collect();
     assert_eq!(exported, journaled);
-    let at = |found: fn(&str) -> bool| lines.iter().position(|l| found(l)).unwrap();
-    let started = at(|l| l.ends_with(" model_started"));
-    let call = at(|l| l.starts_with("model call"));
-    let done = at(|l| l.starts_with("model done"));
-    let stored = at(|l| l.ends_with(" model_done"));
-    assert!(started < call && call < done && done < stored);
+
+    let at = |found: fn(&str) -> bool| lines.iter().position(|line| found(line)).unwrap();
+    let model_started = at(|line| line.ends_with(" model_started"));
+    let model_call = at(|line| line.starts_with("model call"));
+    let model_done = at(|line| line.starts_with("model done"));
+    let model_stored = at(|line| line.ends_with(" model_done"));
+    assert!(model_started < model_call && model_call < model_done && model_done < model_stored);
+
+    let tool_started = at(|line| line.ends_with(" tool_started"));
+    let tool_call = at(|line| line.starts_with("tool call"));
+    let tool_done = at(|line| line.starts_with("tool done"));
+    let tool_stored = at(|line| line.ends_with(" tool_done"));
+    assert!(tool_started < tool_call && tool_call < tool_done && tool_done < tool_stored);
+
+    let seen_before = before_args.lock().unwrap().clone();
+    let seen_after = after_raw.lock().unwrap().clone();
+    let journal_tool = log
+        .iter()
+        .find_map(|rec| match &rec.event {
+            Event::ToolDone {
+                outcome: ToolOutcome::Ok { content },
+                ..
+            } => Some(content.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(seen_before, serde_json::json!({"to": "[masked]"}));
+    assert_eq!(seen_after, "sent to ada@b.ch");
+    assert_eq!(journal_tool, "sent to [masked]");
+    assert!(lines.iter().all(|line| !line.contains("ada@b.ch")));
 }
 
-/// Stands in for an async exporter, such as a log shipper or a metrics client.
 #[derive(Clone, Default)]
 struct Exporter(Arc<Mutex<Vec<String>>>);
 
 impl Exporter {
-    /// Not ready on the first poll, as a network send would not be.
     async fn send(&self, line: String) {
         let mut sent = false;
         poll_fn(|cx| {
@@ -91,7 +141,6 @@ fn event_line(recorded: &Recorded) -> String {
     )
 }
 
-/// Exports every journaled event. It sees events only after they are stored.
 struct Events(Exporter);
 
 impl EventSink for Events {
@@ -103,13 +152,12 @@ impl EventSink for Events {
     }
 }
 
-/// Times each model call with the host's clock. It exports sizes, not content.
-struct Timer {
+struct ModelTimer {
     export: Exporter,
     started: Mutex<Option<Instant>>,
 }
 
-impl ModelObserve for Timer {
+impl ModelObserve for ModelTimer {
     async fn before(&self, req: &mut Request) {
         *self.started.lock().unwrap() = Some(Instant::now());
         let line = format!(
@@ -135,7 +183,134 @@ impl ModelObserve for Timer {
     }
 }
 
-/// Wakes the parked thread that is running `block_on`.
+struct ToolTimer {
+    export: Exporter,
+    started: Mutex<Option<Instant>>,
+    before_args: Arc<Mutex<Value>>,
+    after_raw: Arc<Mutex<String>>,
+}
+
+impl ToolObserve for ToolTimer {
+    async fn before(&self, redacted: &Value) {
+        *self.started.lock().unwrap() = Some(Instant::now());
+        *self.before_args.lock().unwrap() = redacted.clone();
+        self.export.send(format!("tool call args {redacted}")).await;
+    }
+
+    async fn after(&self, result: &Result<String, ToolError>) {
+        let took = self
+            .started
+            .lock()
+            .unwrap()
+            .take()
+            .map_or(0, |start| start.elapsed().as_micros());
+        let line = match result {
+            Ok(raw) => {
+                *self.after_raw.lock().unwrap() = raw.clone();
+                format!("tool done in {took}us, ok {} bytes", raw.len())
+            }
+            Err(err) => format!("tool failed in {took}us, {err}"),
+        };
+        self.export.send(line).await;
+    }
+}
+
+struct AllowNotify;
+
+impl Hooks for AllowNotify {
+    fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
+        (call.name == "notify").then_some(Decision::Allow)
+    }
+}
+
+struct MaskEmail;
+
+impl MaskEmail {
+    fn mask_value(value: &mut Value) {
+        match value {
+            Value::String(text) => *text = text.replace("ada@b.ch", "[masked]"),
+            Value::Array(items) => {
+                for item in items {
+                    Self::mask_value(item);
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values_mut() {
+                    Self::mask_value(item);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+}
+
+impl Engine for MaskEmail {
+    fn text<'a>(
+        &'a self,
+        input: &'a str,
+    ) -> impl Future<Output = Result<String, HarnessError>> + Send {
+        std::future::ready(Ok(input.replace("ada@b.ch", "[masked]")))
+    }
+
+    fn value<'a>(
+        &'a self,
+        value: &'a mut Value,
+    ) -> impl Future<Output = Result<(), HarnessError>> + Send {
+        Self::mask_value(value);
+        std::future::ready(Ok(()))
+    }
+
+    fn reveal<'a>(
+        &'a self,
+        paths: &'a RevealPaths,
+        args: &'a Value,
+    ) -> impl Future<Output = Result<Value, RevealError>> + Send {
+        std::future::ready(if paths.iter().next().is_none() {
+            Ok(args.clone())
+        } else {
+            Err(RevealError)
+        })
+    }
+}
+
+struct Notify {
+    spec: ToolSpec,
+}
+
+impl Notify {
+    fn new() -> Self {
+        Self {
+            spec: ToolSpec {
+                name: "notify".into(),
+                description: "Send a notification.".into(),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": { "to": { "type": "string" } }
+                })),
+                risk: Risk::Write,
+                effect: Effect::Once,
+                reveal: RevealPaths::default(),
+                untrusted: false,
+            },
+        }
+    }
+}
+
+impl Tool for Notify {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn call<'a>(
+        &'a self,
+        _call: &'a CallId,
+        _key: &'a IdemKey,
+        _args: &'a Value,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+        Box::pin(std::future::ready(Ok("sent to ada@b.ch".into())))
+    }
+}
+
 struct Unpark(Thread);
 
 impl Wake for Unpark {
@@ -144,7 +319,6 @@ impl Wake for Unpark {
     }
 }
 
-/// Polls until ready, parking the thread between wake-ups.
 fn block_on<F: Future>(fut: F) -> F::Output {
     let mut fut = std::pin::pin!(fut);
     let waker = Waker::from(Arc::new(Unpark(thread::current())));

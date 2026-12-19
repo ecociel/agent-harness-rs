@@ -1,8 +1,10 @@
-//! The Anthropic provider over a stub transport.
+//! The `ecociel-agent-anthropic` provider over a stub transport.
 //!
-//! `Anthropic` implements `ModelProvider`. The host supplies HTTP through `Transport`. This program never opens a socket. `classify` maps a non-success status onto `ErrorClass`. The API key is not journaled.
+//! `Anthropic` implements `ModelProvider` and delegates HTTP calls to a host-supplied `Transport`.
+//! This program opens no socket, classifies an HTTP 401 into `ErrorClass::Auth`, and runs a turn through the bare core runner.
+//! The API key never enters the journal.
 //!
-//! Run `cargo run --example anthropic_stub --features anthropic`.
+//! Run `cargo run --no-default-features --features anthropic --example anthropic_stub`.
 
 #[path = "support/mod.rs"]
 mod support;

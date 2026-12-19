@@ -1,8 +1,9 @@
-//! Scripted replies, and the journal conformance suite.
+//! `ScriptedProvider` replay and journal `conformance` from the `testing` feature.
 //!
-//! `ScriptedProvider` returns a fixed list and keeps every request it saw. Enable the `testing` feature to use it outside this crate. `conformance` checks any `Journal`. `MemJournal` is the in-memory one.
+//! Enabling `testing` exposes `ScriptedProvider` from `ecociel-agent-core` for deterministic tests outside the workspace.
+//! `conformance` checks any `Journal` implementation against the contract, verified here on `MemJournal`.
 //!
-//! Run `cargo run --example testing --features testing`.
+//! Run `cargo run --no-default-features --features testing --example testing`.
 
 #[path = "support/mod.rs"]
 mod support;
