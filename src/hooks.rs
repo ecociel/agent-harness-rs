@@ -48,10 +48,11 @@ pub trait Hooks: Send + Sync {
     }
 }
 
-/// Hooks in registration order.
+/// Hooks in registration order. Primary hooks run before fallback hooks.
 #[derive(Default)]
 pub struct HookList {
     hooks: Vec<(String, Box<dyn Hooks>)>,
+    fallbacks: Vec<(String, Box<dyn Hooks>)>,
 }
 
 impl HookList {
@@ -63,9 +64,18 @@ impl HookList {
         self.hooks.push((name.into(), Box::new(hook)));
     }
 
+    pub fn push_fallback(&mut self, name: impl Into<String>, hook: impl Hooks + 'static) {
+        self.fallbacks.push((name.into(), Box::new(hook)));
+    }
+
+    pub fn clear_fallbacks(&mut self) {
+        self.fallbacks.clear();
+    }
+
     fn first<T>(&self, pick: impl Fn(&dyn Hooks) -> Option<T>) -> Option<(&str, T)> {
         self.hooks
             .iter()
+            .chain(self.fallbacks.iter())
             .find_map(|(name, hook)| pick(hook.as_ref()).map(|value| (name.as_str(), value)))
     }
 
@@ -88,13 +98,13 @@ impl HookList {
     }
 
     pub fn before_model(&self, state: &RunState, request: &mut Request) {
-        for (_, hook) in &self.hooks {
+        for (_, hook) in self.hooks.iter().chain(self.fallbacks.iter()) {
             hook.before_model(state, request);
         }
     }
 
     pub fn after_model(&self, state: &RunState, reply: &mut Message) {
-        for (_, hook) in &self.hooks {
+        for (_, hook) in self.hooks.iter().chain(self.fallbacks.iter()) {
             hook.after_model(state, reply);
         }
     }
@@ -120,7 +130,7 @@ impl HookList {
     }
 
     pub fn after_tool(&self, state: &RunState, call: &ToolCall, outcome: &mut ToolOutcome) {
-        for (_, hook) in &self.hooks {
+        for (_, hook) in self.hooks.iter().chain(self.fallbacks.iter()) {
             hook.after_tool(state, call, outcome);
         }
     }
@@ -178,6 +188,16 @@ mod tests {
 
         fn before_model(&self, _: &RunState, request: &mut Request) {
             request.model.push_str(self.name);
+        }
+
+        fn after_model(&self, _: &RunState, reply: &mut Message) {
+            reply.content.push_str(self.name);
+        }
+
+        fn after_tool(&self, _: &RunState, _: &ToolCall, outcome: &mut ToolOutcome) {
+            if let ToolOutcome::Ok { content } = outcome {
+                content.push_str(self.name);
+            }
         }
 
         fn before_tool(&self, _: &RunState, _: &ToolCall) -> Option<Decision> {
@@ -375,5 +395,82 @@ mod tests {
             ),
             State::Closing
         );
+    }
+
+    #[test]
+    fn primary_hooks_run_before_fallbacks_and_clear_fallbacks_drops_only_fallbacks() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut list = HookList::new();
+        list.push_fallback(
+            "fb",
+            Named {
+                name: "fb",
+                seen: seen.clone(),
+                edit: true,
+                allow: true,
+            },
+        );
+        list.push(
+            "primary",
+            Named {
+                name: "primary",
+                seen: seen.clone(),
+                edit: false,
+                allow: true,
+            },
+        );
+        let state = RunState::new(crate::RunId::new("r"));
+        let call = ToolCall {
+            id: CallId::new("c1"),
+            name: "grep".into(),
+            arguments: serde_json::json!({}),
+        };
+
+        let event = list.before_tool(&state, &call).unwrap();
+        assert!(matches!(event, Event::ToolGated { by: Some(h), .. } if h == "primary"));
+        assert_eq!(seen.lock().unwrap().as_slice(), ["primary"]);
+
+        seen.lock().unwrap().clear();
+        let event = list.context(&state, &[]).unwrap();
+        assert!(matches!(event, Event::HistoryEdited { hook, .. } if hook == "fb"));
+        assert_eq!(seen.lock().unwrap().as_slice(), ["primary", "fb"]);
+
+        let mut request = Request {
+            model: String::new(),
+            messages: vec![],
+            tools: vec![],
+            max_tokens: None,
+            temperature: None,
+        };
+        list.before_model(&state, &mut request);
+        assert_eq!(request.model, "primaryfb");
+
+        let mut reply = Message {
+            role: crate::Role::Assistant,
+            content: String::new(),
+            parts: vec![],
+            tool_calls: vec![],
+            tool_call_id: None,
+            name: None,
+            source: None,
+            opaque: None,
+        };
+        list.after_model(&state, &mut reply);
+        assert_eq!(reply.content, "primaryfb");
+
+        let mut outcome = ToolOutcome::Ok {
+            content: String::new(),
+        };
+        list.after_tool(&state, &call, &mut outcome);
+        assert_eq!(
+            outcome,
+            ToolOutcome::Ok {
+                content: "primaryfb".into()
+            }
+        );
+
+        list.clear_fallbacks();
+        assert!(list.context(&state, &[]).is_none());
+        assert!(list.before_tool(&state, &call).is_some());
     }
 }

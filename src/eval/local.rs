@@ -10,8 +10,8 @@ use std::sync::Mutex;
 use super::{Observation, PlayError, Reply, Scenario, Target};
 use crate::tool::ToolSpec;
 use crate::{
-    Agent, CallId, Clock, Decision, Effect, ErrorClass, Finders, FinishReason, HookList, Hooks,
-    IdemKey, Input, Journal, MemJournal, ModelError, ModelProvider, NoCompact, NoopWaker, Outcome,
+    Agent, AllowRegistered, CallId, Clock, Decision, Effect, ErrorClass, Finders, FinishReason,
+    HookList, Hooks, IdemKey, Input, Journal, MemJournal, ModelError, ModelProvider, Outcome,
     Request, Response, Rules, RunId, RunState, Seq, State, Term, Timestamp, Tool, ToolCall,
     ToolError, ToolRegistry, Usage, Wait, WaitId,
 };
@@ -40,23 +40,21 @@ impl Target for Local {
         }
         let mut hooks = HookList::new();
         hooks.push("mechanism", Gate(scenario.mechanism.clone()));
+        hooks.push_fallback("allow_registered", AllowRegistered);
         let terms: Vec<_> = scenario
             .secrets
             .iter()
             .map(|(text, class)| Term::new(text, class))
             .collect();
         let finders = Finders::new(&terms).map_err(|err| invalid(&err))?;
-        let mut agent = Agent {
-            journal: MemJournal::new(),
-            model: Script(Mutex::new(scenario.replies.iter().cloned().collect())),
-            tools,
-            hooks,
-            clock: Fixed,
-            waker: NoopWaker,
-            sinks: Vec::new(),
-            guard: Rules::with_finders(finders),
-            compactor: Box::new(NoCompact),
-        };
+        let mut agent = Agent::new(
+            MemJournal::new(),
+            Script(Mutex::new(scenario.replies.iter().cloned().collect())),
+            Fixed,
+        )
+        .with_tools(tools)
+        .with_hooks(hooks)
+        .with_guard(Rules::with_finders(finders));
         let input = Input {
             run: RunId::new(scenario.id.as_str()),
             input: scenario.input.clone(),

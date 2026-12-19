@@ -1,12 +1,7 @@
 //! The next step, decided from folded state and the current time. Deciding
 //! does no IO and reads no clock, so the same state and time give the same step.
 
-use std::time::Duration;
-
 use crate::{CallId, CallState, Decision, EventKind, RunState, State, StopReason, Timestamp};
-
-/// A retry longer than this parks the run instead of holding a worker.
-const LONG_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
@@ -29,18 +24,16 @@ pub enum Step {
         output: String,
     },
     Close,
-    /// A short retry that is not due yet. Records nothing.
+    /// A retry that is not due yet. Records nothing.
     Sleep {
         until: Timestamp,
     },
-    /// A long retry, or a run with open waits. Records nothing.
+    /// A run with open waits. Records nothing.
     Park,
     End,
     Limit {
         reason: StopReason,
     },
-    /// Summarise old history and record a `HistoryEdit`.
-    Compact,
 }
 
 impl Step {
@@ -56,7 +49,6 @@ impl Step {
             Step::Verify { .. } => EventKind::OutputChecked,
             Step::Close => EventKind::RunEnded,
             Step::Limit { .. } => EventKind::RunStopping,
-            Step::Compact => EventKind::HistoryEdited,
             Step::Sleep { .. } | Step::Park | Step::End => return None,
         })
     }
@@ -124,18 +116,12 @@ fn opens_turn(s: &RunState) -> bool {
 
 fn compose(s: &RunState, now: Timestamp) -> Step {
     if let Some(until) = waiting(s, now) {
-        return match s.retry.as_ref() {
-            Some(retry) if retry.after > LONG_RETRY => Step::Park,
-            _ => Step::Sleep { until },
-        };
+        return Step::Sleep { until };
     }
     if opens_turn(s)
         && let Some(reason) = turn_limit(s)
     {
         return Step::Limit { reason };
-    }
-    if compact_due(s) {
-        return Step::Compact;
     }
     Step::Compose {
         model: s
@@ -161,17 +147,6 @@ fn turn_limit(s: &RunState) -> Option<StopReason> {
     None
 }
 
-/// Threshold on a new turn, or one context-length retry, and not twice in a turn.
-fn compact_due(s: &RunState) -> bool {
-    let Some(limit) = s.pin.as_ref().and_then(|pin| pin.compact_tokens) else {
-        return false;
-    };
-    if s.block_through == Some(s.turn) || crate::compact::cut(&s.history).is_none() {
-        return false;
-    }
-    s.compact_now || (opens_turn(s) && crate::compact::estimate(&s.history) >= limit)
-}
-
 /// True when the folded streak is past the pin's consecutive-call cap.
 fn loop_detected(s: &RunState) -> bool {
     let Some(max) = s.pin.as_ref().and_then(|pin| pin.max_repeat_calls) else {
@@ -188,6 +163,8 @@ fn open(s: &RunState, keep: impl Fn(&CallState) -> bool) -> Vec<CallId> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::fold::tests::journal;
     use crate::{EDGES, ErrorClass, Event, PendingRetry, Recovery, RunId, fold, fold_one};
@@ -239,30 +216,34 @@ mod tests {
     }
 
     #[test]
-    fn a_long_retry_parks_until_it_is_due() {
+    fn any_pending_retry_sleeps_until_it_is_due() {
         let (run, (j, _)) = (RunId::new("r1"), journal());
         let s = fold(&run, &j[..14]).unwrap();
         let (at, after) = (Timestamp::new(1_000), Duration::from_secs(60));
         assert_eq!(s.retry, Some(PendingRetry { at, after }));
         assert_eq!((s.state, s.waits.len()), (State::Compose, 0));
         let step = |ms| next(&s, Timestamp::new(ms));
-        assert_eq!((step(1_000), step(60_999)), (Step::Park, Step::Park));
+        let due = Timestamp::new(61_000);
+        assert_eq!(
+            (step(1_000), step(60_999)),
+            (Step::Sleep { until: due }, Step::Sleep { until: due })
+        );
         assert_eq!(step(61_000).records(), Some(EventKind::ModelStarted));
 
-        for secs in [1, 30] {
+        for secs in [1, 30, 120] {
             let recovery = Recovery::Retry {
                 after: Duration::from_secs(secs),
             };
             let class = ErrorClass::Transient;
-            let mut short = j[13].clone();
-            short.event = Event::ModelFailed {
+            let mut item = j[13].clone();
+            item.event = Event::ModelFailed {
                 turn: 1,
                 class,
                 recovery,
                 hook: None,
             };
             let s = fold(&run, &j[..13])
-                .and_then(|s| fold_one(s, &short))
+                .and_then(|s| fold_one(s, &item))
                 .unwrap();
             let until = Timestamp::new(at.as_millis() + secs * 1_000);
             let before = Timestamp::new(until.as_millis() - 1);

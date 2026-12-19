@@ -29,6 +29,11 @@ pub enum HarnessError {
     Unavailable(String),
 }
 
+/// A declared path could not be restored. The source text is not in this error.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("reveal failed")]
+pub struct RevealError;
+
 #[cfg(test)]
 mod tests {
     use super::*;

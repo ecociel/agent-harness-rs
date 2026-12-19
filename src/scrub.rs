@@ -4,10 +4,11 @@ use std::future::Future;
 
 use serde_json::Value;
 
-use crate::redact::{Finders, Pseudonymizer, Vault, redact, redact_json};
-use crate::reveal::{self, RevealError};
+use crate::redact::{Finders, Pseudonymizer, RedactError, Redacted, RuleSet, Vault};
+use crate::reveal;
 use crate::{
-    Decision, Event, HarnessError, Message, Request, RevealPaths, Signal, ToolOutcome, Verdict,
+    Decision, Event, HarnessError, Message, Request, RevealError, RevealPaths, Signal, ToolOutcome,
+    Verdict,
 };
 
 pub trait Engine: Send + Sync {
@@ -26,10 +27,61 @@ pub trait Engine: Send + Sync {
         paths: &'a RevealPaths,
         args: &'a Value,
     ) -> impl Future<Output = Result<Value, RevealError>> + Send;
+
+    fn check_part(&self, part: &crate::Part) -> Result<(), HarnessError> {
+        if part
+            .reference
+            .as_ref()
+            .is_none_or(|reference| reference.is_empty())
+        {
+            return Err(HarnessError::Redaction);
+        }
+        Ok(())
+    }
+}
+
+/// Pass-through guard that performs no redaction and accepts unreferenced parts.
+///
+/// Raw attachment `bytes` are still cleared before journaling, and declared
+/// reveal paths still fail closed because no vault is present.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopEngine;
+
+impl Engine for NoopEngine {
+    fn text<'a>(
+        &'a self,
+        input: &'a str,
+    ) -> impl Future<Output = Result<String, HarnessError>> + Send {
+        std::future::ready(Ok(input.to_owned()))
+    }
+
+    fn value<'a>(
+        &'a self,
+        _value: &'a mut Value,
+    ) -> impl Future<Output = Result<(), HarnessError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn reveal<'a>(
+        &'a self,
+        paths: &'a RevealPaths,
+        args: &'a Value,
+    ) -> impl Future<Output = Result<Value, RevealError>> + Send {
+        std::future::ready(if paths.iter().next().is_none() {
+            Ok(args.clone())
+        } else {
+            Err(RevealError)
+        })
+    }
+
+    fn check_part(&self, _part: &crate::Part) -> Result<(), HarnessError> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Default)]
 pub struct Rules {
+    rules: RuleSet,
     finders: Option<Finders>,
 }
 
@@ -40,25 +92,37 @@ impl Rules {
 
     pub fn with_finders(finders: Finders) -> Self {
         Self {
+            rules: RuleSet::universal(),
             finders: Some(finders),
         }
     }
 
+    pub fn with_rules(mut self, rules: RuleSet) -> Self {
+        self.rules = rules;
+        self
+    }
+
+    pub fn with_swiss(mut self) -> Self {
+        self.rules = self.rules.with_swiss();
+        self
+    }
+
+    pub fn redact(&self, text: &str) -> Result<Redacted, RedactError> {
+        crate::redact::apply_text(text, self.rules, self.finders.as_ref())
+    }
+
+    pub fn redact_json(&self, value: &mut Value) -> Result<(), RedactError> {
+        crate::redact::apply_json(value, self.rules, self.finders.as_ref())
+    }
+
     fn apply_text(&self, input: &str) -> Result<String, HarnessError> {
-        match &self.finders {
-            Some(finders) => finders.redact(input),
-            None => redact(input),
-        }
-        .map(|redacted| redacted.text)
-        .map_err(|_| HarnessError::Redaction)
+        self.redact(input)
+            .map(|redacted| redacted.text)
+            .map_err(|_| HarnessError::Redaction)
     }
 
     fn apply_value(&self, value: &mut Value) -> Result<(), HarnessError> {
-        match &self.finders {
-            Some(finders) => finders.redact_json(value),
-            None => redact_json(value),
-        }
-        .map_err(|_| HarnessError::Redaction)
+        self.redact_json(value).map_err(|_| HarnessError::Redaction)
     }
 }
 
@@ -210,16 +274,9 @@ async fn one_message<G: Engine>(guard: &G, message: &mut Message) -> Result<(), 
     slot(guard, &mut message.content).await?;
     slot_opt(guard, &mut message.source).await?;
     for part in &mut message.parts {
-        // Bytes never enter the journal. A binary part without a host
-        // reference cannot be scrubbed, so scrub fails closed.
+        // Bytes never enter the journal.
         part.bytes.clear();
-        if part
-            .reference
-            .as_ref()
-            .is_none_or(|reference| reference.is_empty())
-        {
-            return Err(HarnessError::Redaction);
-        }
+        guard.check_part(part)?;
         slot_opt(guard, &mut part.text).await?;
         slot_opt(guard, &mut part.name).await?;
         slot_opt(guard, &mut part.reference).await?;
@@ -309,5 +366,50 @@ mod tests {
             Err(HarnessError::Redaction)
         ));
         assert!(message.parts[0].bytes.is_empty());
+    }
+
+    #[test]
+    fn noop_engine_passes_text_and_unreferenced_parts_but_clears_bytes_and_denies_reveal() {
+        let mut message = Message {
+            role: Role::User,
+            content: "mail ada@b.ch".into(),
+            parts: vec![part(None, b"raw")],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+            source: None,
+            opaque: None,
+        };
+        ready(one_message(&NoopEngine, &mut message)).unwrap();
+        assert_eq!(message.content, "mail ada@b.ch");
+        assert!(message.parts[0].bytes.is_empty());
+        assert_eq!(message.parts[0].text.as_deref(), Some("see ada@b.ch"));
+
+        let mut value = serde_json::json!({"email": "ada@b.ch"});
+        ready(NoopEngine.value(&mut value)).unwrap();
+        assert_eq!(value["email"], "ada@b.ch");
+
+        assert_eq!(
+            ready(NoopEngine.reveal(&RevealPaths::default(), &value)).unwrap(),
+            value
+        );
+        assert_eq!(
+            ready(NoopEngine.reveal(&RevealPaths::new(["/email"]), &value)).unwrap_err(),
+            RevealError
+        );
+    }
+
+    #[test]
+    fn rules_with_swiss_enables_swiss_pack() {
+        let universal = Rules::new();
+        let swiss = Rules::new().with_swiss();
+        assert_eq!(
+            universal.redact("ahv 756.1234.5678.97").unwrap().text,
+            "ahv 756.1234.5678.97"
+        );
+        assert_eq!(
+            swiss.redact("ahv 756.1234.5678.97").unwrap().text,
+            "ahv [redacted:ahv]"
+        );
     }
 }

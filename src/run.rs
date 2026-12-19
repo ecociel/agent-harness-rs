@@ -25,18 +25,20 @@
 //! [`crate::Engine`] redacts payloads before append and before the model call.
 
 use std::future::Future;
+use std::time::Duration;
 
 use serde_json::json;
 
 use crate::lineage::{ChildLimits, ChildPin, narrow_pin};
-use crate::scrub::{self, Engine, Rules};
+use crate::scrub::{self, Engine, NoopEngine};
 use crate::tool::{Effect, Risk, ToolSpec};
 use crate::wake::{NoopWaker, Waker};
 use crate::{
-    CallId, ChildTask, Completion, Decision, Epoch, Event, EventKind, EventSink, HookList, IdemKey,
-    Journal, Message, ModelProvider, Pin, Recorded, Request, Role, RunId, RunInput, RunState, Seq,
-    Signal, Started, Step, StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Verdict,
-    Wait, WaitId, fold, fold_one, legal, next, observe, start_child,
+    CallId, ChildTask, CompactionPlan, Completion, Decision, Epoch, Event, EventKind, EventSink,
+    HookList, Hooks, IdemKey, Journal, Message, ModelProvider, NoCompact, Pin, Recorded, Request,
+    Role, RunId, RunInput, RunState, Seq, Signal, Started, Step, StopReason, Timestamp, ToolCall,
+    ToolOutcome, ToolRegistry, Verdict, Wait, WaitId, fold, fold_one, legal, next, observe,
+    start_child,
 };
 
 /// Builtin that starts a durable child. Enabled when `Pin.tools` has this key.
@@ -65,8 +67,8 @@ pub enum Outcome {
     Budget(RunState),
 }
 
-/// Journal, model, tools, hooks, clock, sinks, and always-on redaction `guard`.
-pub struct Agent<J, M, C, W = NoopWaker, G = Rules> {
+/// Journal, model, tools, hooks, clock, sinks, guard, compactor, and retry sleep cap.
+pub struct Agent<J, M, C, W = NoopWaker, G = NoopEngine> {
     pub journal: J,
     pub model: M,
     pub tools: ToolRegistry,
@@ -76,6 +78,95 @@ pub struct Agent<J, M, C, W = NoopWaker, G = Rules> {
     pub sinks: Vec<Box<dyn EventSink>>,
     pub guard: G,
     pub compactor: Box<dyn crate::Compactor>,
+    pub max_inline_sleep: Duration,
+}
+
+impl<J, M, C> Agent<J, M, C, NoopWaker, NoopEngine> {
+    pub fn new(journal: J, model: M, clock: C) -> Self {
+        Self {
+            journal,
+            model,
+            tools: ToolRegistry::new(),
+            hooks: HookList::new(),
+            clock,
+            waker: NoopWaker,
+            sinks: Vec::new(),
+            guard: NoopEngine,
+            compactor: Box::new(NoCompact),
+            max_inline_sleep: Duration::from_secs(30),
+        }
+    }
+}
+
+impl<J, M, C, W, G> Agent<J, M, C, W, G> {
+    pub fn with_tools(mut self, tools: ToolRegistry) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    pub fn with_hooks(mut self, hooks: HookList) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    pub fn with_hook(mut self, name: impl Into<String>, hook: impl Hooks + 'static) -> Self {
+        self.hooks.push(name, hook);
+        self
+    }
+
+    pub fn with_fallback_hook(
+        mut self,
+        name: impl Into<String>,
+        hook: impl Hooks + 'static,
+    ) -> Self {
+        self.hooks.push_fallback(name, hook);
+        self
+    }
+
+    pub fn with_waker<W2>(self, waker: W2) -> Agent<J, M, C, W2, G> {
+        Agent {
+            journal: self.journal,
+            model: self.model,
+            tools: self.tools,
+            hooks: self.hooks,
+            clock: self.clock,
+            waker,
+            sinks: self.sinks,
+            guard: self.guard,
+            compactor: self.compactor,
+            max_inline_sleep: self.max_inline_sleep,
+        }
+    }
+
+    pub fn with_guard<G2>(self, guard: G2) -> Agent<J, M, C, W, G2> {
+        Agent {
+            journal: self.journal,
+            model: self.model,
+            tools: self.tools,
+            hooks: self.hooks,
+            clock: self.clock,
+            waker: self.waker,
+            sinks: self.sinks,
+            guard,
+            compactor: self.compactor,
+            max_inline_sleep: self.max_inline_sleep,
+        }
+    }
+
+    pub fn with_compactor(mut self, compactor: impl crate::Compactor + 'static) -> Self {
+        self.compactor = Box::new(compactor);
+        self
+    }
+
+    pub fn with_sink(mut self, sink: impl EventSink + 'static) -> Self {
+        self.sinks.push(Box::new(sink));
+        self
+    }
+
+    pub fn with_max_inline_sleep(mut self, max_inline_sleep: Duration) -> Self {
+        self.max_inline_sleep = max_inline_sleep;
+        self
+    }
 }
 
 impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
@@ -424,7 +515,16 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     self.complete_parent(&state, true).await?;
                     return Ok(Outcome::Parked(state));
                 }
-                Step::Sleep { until } => self.clock.sleep_until(until).await,
+                Step::Sleep { until } => {
+                    if state
+                        .retry
+                        .as_ref()
+                        .is_some_and(|retry| retry.after > self.max_inline_sleep)
+                    {
+                        return Ok(Outcome::Parked(state));
+                    }
+                    self.clock.sleep_until(until).await;
+                }
                 step => match self.act(state, step, epoch, input).await {
                     Ok(()) => {}
                     Err(crate::HarnessError::Conflict(_)) => {}
@@ -688,7 +788,6 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 self.record(state, epoch, Event::RunStopping { reason, hook: None })
                     .await?;
             }
-            Step::Compact => self.compact(state, epoch).await?,
             Step::Sleep { .. } | Step::Park | Step::End => {}
         }
         Ok(())
@@ -703,6 +802,20 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     ) -> Result<(), crate::HarnessError> {
         if let Some(event) = self.hooks.before_run(&state, &input.input) {
             self.record(state, epoch, event).await?;
+            return Ok(());
+        }
+        let opens_turn = state.retry.is_none() && state.pending_model.is_none();
+        let target_turn = if state.compact_now {
+            state.turn
+        } else {
+            state.turn.saturating_add(1)
+        };
+        let blocked = state.block_through.is_some_and(|b| b >= target_turn);
+        if !blocked
+            && (state.compact_now || opens_turn)
+            && let Some(plan) = self.compactor.plan(&state, state.compact_now)
+        {
+            self.compact(state, epoch, plan).await?;
             return Ok(());
         }
         if let Some(event) = self.hooks.context(&state, &state.history) {
@@ -737,10 +850,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             Err(err) => self
                 .hooks
                 .recover(&state, &err)
-                .unwrap_or_else(|| Event::ModelFailed {
+                .unwrap_or(Event::ModelFailed {
                     turn,
                     class: err.class,
-                    recovery: crate::recover::default_recover(&state, &err),
+                    recovery: crate::Recovery::GiveUp,
                     hook: None,
                 }),
         };
@@ -748,38 +861,19 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         Ok(())
     }
 
-    async fn compact(&mut self, state: RunState, epoch: Epoch) -> Result<(), crate::HarnessError> {
-        let Some((from, to)) = crate::compact::cut(&state.history) else {
-            return Ok(());
-        };
-        let mut request = Request {
-            model: state
-                .pin
-                .as_ref()
-                .map(|pin| pin.model.clone())
-                .unwrap_or_default(),
-            messages: vec![
-                message(
-                    Role::System,
-                    "Summarise the earlier conversation. Keep facts, decisions and open questions."
-                        .into(),
-                ),
-                message(
-                    Role::User,
-                    crate::compact::transcript(&state.history[from..to]),
-                ),
-            ],
-            tools: Vec::new(),
-            max_tokens: None,
-            temperature: None,
-        };
-        if scrub::scrub_request(&self.guard, &mut request)
+    async fn compact(
+        &mut self,
+        state: RunState,
+        epoch: Epoch,
+        mut plan: CompactionPlan,
+    ) -> Result<(), crate::HarnessError> {
+        if scrub::scrub_request(&self.guard, &mut plan.request)
             .await
             .is_err()
         {
             return Err(self.fail_redaction(state, epoch).await);
         }
-        let response = match self.compactor.summarize(request).await {
+        let response = match self.compactor.summarize(plan.request).await {
             Ok(response) => response,
             Err(_) => {
                 self.record(
@@ -794,15 +888,11 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 return Ok(());
             }
         };
-        let mut summary = message(
-            Role::User,
-            format!("[Summary of the earlier conversation]\n{}", response.text),
-        );
-        summary.source = Some("compact".into());
+        let insert = self.compactor.finish(&response);
         let edit = crate::HistoryEdit {
-            from: span(from)?,
-            to: span(to)?,
-            insert: vec![summary],
+            from: plan.from,
+            to: plan.to,
+            insert,
             source: Some("compact".into()),
             usage: response.usage,
         };
@@ -828,24 +918,33 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     ) -> Result<(), crate::HarnessError> {
         let id = required(calls)?;
         let call = find_call(&state, &id)?;
-        // A hook's decision wins. With none, a name the registry does not
-        // have is a deny the model can see. An allowed name is `Allow`.
-        let event = match self.hooks.before_tool(&state, &call) {
-            Some(event) => event,
-            None if !self.knows_tool(&state, &call.name) => Event::ToolGated {
+        let hook = self.hooks.before_tool(&state, &call);
+        let event = if !self.knows_tool(&state, &call.name) {
+            match hook {
+                Some(
+                    event @ Event::ToolGated {
+                        decision: Decision::Deny { .. } | Decision::Halt { .. },
+                        ..
+                    },
+                ) => event,
+                _ => Event::ToolGated {
+                    call: id,
+                    decision: Decision::Deny {
+                        reason: format!("unknown tool: {}", call.name),
+                    },
+                    by: None,
+                    tags: Vec::new(),
+                },
+            }
+        } else {
+            hook.unwrap_or_else(|| Event::ToolGated {
                 call: id,
                 decision: Decision::Deny {
-                    reason: format!("unknown tool: {}", call.name),
+                    reason: format!("tool not allowed: {}", call.name),
                 },
                 by: None,
                 tags: Vec::new(),
-            },
-            None => Event::ToolGated {
-                call: id,
-                decision: Decision::Allow,
-                by: None,
-                tags: Vec::new(),
-            },
+            })
         };
         self.record(state, epoch, event).await?;
         Ok(())
@@ -1244,10 +1343,6 @@ async fn emit(sinks: &mut [Box<dyn EventSink>], recorded: &[Recorded]) {
     }
 }
 
-fn span(n: usize) -> Result<u32, crate::HarnessError> {
-    u32::try_from(n).map_err(|_| crate::HarnessError::Unavailable("history too long".into()))
-}
-
 fn compact_key(run: &RunId, turn: u32) -> IdemKey {
     IdemKey::new(format!("{run}:compact:{turn}"))
 }
@@ -1361,10 +1456,13 @@ mod tests {
     use crate::testing::ScriptedProvider;
     use crate::tool::ToolSpec;
     use crate::{
-        Compactor, Effect, ErrorClass, FinishReason, HarnessError, Hooks, Journal, MemJournal,
-        MemVault, ModelError, NoCompact, Pseudonymizer, Recovery, Response, Risk, State, TenantKey,
-        Token, Tool, ToolError, Usage, Vault, VaultError,
+        AllowRegistered, DefaultRecover, DenyTainted, Effect, ErrorClass, FinishReason,
+        HarnessError, Hooks, Journal, MemJournal, MemVault, ModelError, Part, PartKind,
+        Pseudonymizer, Recovery, Response, Risk, Rules, SlidingCompactor, State, TenantKey, Token,
+        Tool, ToolError, Usage, Vault, VaultError, default_agent, default_hooks,
     };
+
+    type TestAgent<J = MemJournal> = Agent<J, ScriptedProvider, Manual, NoopWaker, Rules>;
 
     struct Manual(Mutex<Timestamp>);
 
@@ -1607,19 +1705,18 @@ mod tests {
     fn agent(
         replies: Vec<Result<Response, ModelError>>,
         tools: ToolRegistry,
-        hooks: HookList,
-    ) -> Agent<MemJournal, ScriptedProvider, Manual> {
-        Agent {
-            journal: MemJournal::new(),
-            model: ScriptedProvider::new(replies),
-            tools,
-            hooks,
-            clock: Manual(Mutex::new(Timestamp::new(0))),
-            waker: NoopWaker,
-            sinks: Vec::new(),
-            guard: Rules::new(),
-            compactor: Box::new(NoCompact),
-        }
+        mut hooks: HookList,
+    ) -> TestAgent {
+        hooks.push_fallback("default_recover", DefaultRecover::new());
+        hooks.push_fallback("allow_registered", AllowRegistered);
+        Agent::new(
+            MemJournal::new(),
+            ScriptedProvider::new(replies),
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_tools(tools)
+        .with_hooks(hooks)
+        .with_guard(Rules::new())
     }
 
     fn grep(hits: &Arc<AtomicUsize>) -> ToolRegistry {
@@ -1642,12 +1739,8 @@ mod tests {
         seen: Arc<Mutex<String>>,
     }
 
-    impl Compactor for Memo {
-        fn summarize<'a>(
-            &'a self,
-            req: Request,
-        ) -> std::pin::Pin<Box<dyn Future<Output = Result<Response, ModelError>> + Send + 'a>>
-        {
+    impl ModelProvider for Memo {
+        async fn complete(&self, req: Request) -> Result<Response, ModelError> {
             self.n.fetch_add(1, Ordering::Relaxed);
             *self.seen.lock().unwrap() = req
                 .messages
@@ -1655,7 +1748,7 @@ mod tests {
                 .map(|m| m.content.clone())
                 .collect::<Vec<_>>()
                 .join("\n");
-            Box::pin(std::future::ready(Ok(Response {
+            Ok(Response {
                 text: "gist".into(),
                 tool_calls: Vec::new(),
                 finish: FinishReason::Stop,
@@ -1666,26 +1759,23 @@ mod tests {
                 },
                 opaque: None,
                 source: None,
-            })))
+            })
         }
     }
 
-    type MemoRun = (
-        Agent<MemJournal, ScriptedProvider, Manual>,
-        Arc<AtomicUsize>,
-        Arc<Mutex<String>>,
-    );
+    type MemoRun = (TestAgent, Arc<AtomicUsize>, Arc<Mutex<String>>);
 
     fn with_memo(replies: Vec<Result<Response, ModelError>>) -> MemoRun {
         let (n, seen) = (
             Arc::new(AtomicUsize::new(0)),
             Arc::new(Mutex::new(String::new())),
         );
-        let mut worker = agent(replies, ToolRegistry::new(), HookList::new());
-        worker.compactor = Box::new(Memo {
-            n: n.clone(),
-            seen: seen.clone(),
-        });
+        let worker = agent(replies, ToolRegistry::new(), HookList::new()).with_compactor(
+            SlidingCompactor::new(Memo {
+                n: n.clone(),
+                seen: seen.clone(),
+            }),
+        );
         (worker, n, seen)
     }
 
@@ -1967,7 +2057,7 @@ mod tests {
     }
 
     type TaintRun = (
-        Agent<MemJournal, ScriptedProvider, Manual>,
+        TestAgent,
         Arc<AtomicUsize>,
         Arc<AtomicUsize>,
         Arc<AtomicUsize>,
@@ -2021,11 +2111,7 @@ mod tests {
         }
     }
 
-    fn park_then(
-        worker: &mut Agent<MemJournal, ScriptedProvider, Manual>,
-        input: &Input,
-        signal: Signal,
-    ) -> RunState {
+    fn park_then(worker: &mut TestAgent, input: &Input, signal: Signal) -> RunState {
         assert!(matches!(
             ready(worker.run(input)).unwrap(),
             Outcome::Parked(_)
@@ -2638,17 +2724,8 @@ mod tests {
         ));
         let journal = std::mem::replace(&mut worker.journal, MemJournal::new());
         let model = std::mem::replace(&mut worker.model, ScriptedProvider::new(vec![]));
-        let mut resumed = Agent {
-            journal,
-            model,
-            tools: grep(&hits),
-            hooks: HookList::new(),
-            clock: Manual(Mutex::new(Timestamp::new(0))),
-            waker: NoopWaker,
-            sinks: Vec::new(),
-            guard: Rules::new(),
-            compactor: Box::new(NoCompact),
-        };
+        let mut resumed = default_agent(journal, model, Manual(Mutex::new(Timestamp::new(0))))
+            .with_tools(grep(&hits));
         let Outcome::Done(state) = ready(resumed.run(&input)).unwrap() else {
             panic!("resume did not finish");
         };
@@ -2708,7 +2785,7 @@ mod tests {
     }
 
     fn run_until_stop<J: Journal>(
-        agent: &mut Agent<J, ScriptedProvider, Manual>,
+        agent: &mut TestAgent<J>,
         input: &Input,
     ) -> Result<RunState, HarnessError> {
         match ready(agent.run(input))? {
@@ -2819,7 +2896,7 @@ mod tests {
         hooks.push("await", AlwaysAwait(wait));
         let mut worker = agent(
             vec![Ok(call("c1", "grep")), Ok(text("after"))],
-            ToolRegistry::new(),
+            grep(&Arc::new(AtomicUsize::new(0))),
             hooks,
         );
         assert!(matches!(
@@ -2852,7 +2929,7 @@ mod tests {
         hooks.push("timer", AlwaysAwait(timer));
         let mut worker = agent(
             vec![Ok(call("c1", "grep")), Ok(text("ticked"))],
-            ToolRegistry::new(),
+            grep(&Arc::new(AtomicUsize::new(0))),
             hooks,
         );
         assert!(matches!(
@@ -2883,7 +2960,11 @@ mod tests {
         };
         let mut hooks = HookList::new();
         hooks.push("await", AlwaysAwait(wait));
-        let mut worker = agent(vec![Ok(call("c1", "grep"))], ToolRegistry::new(), hooks);
+        let mut worker = agent(
+            vec![Ok(call("c1", "grep"))],
+            grep(&Arc::new(AtomicUsize::new(0))),
+            hooks,
+        );
         let missing = RunId::new("missing");
         let err = ready(worker.cancel(&missing)).unwrap_err();
         assert!(
@@ -2934,7 +3015,7 @@ mod tests {
         hooks.push("await", AlwaysAwait(wait));
         let mut worker = agent(
             vec![Ok(call("c1", "grep")), Ok(text("done"))],
-            ToolRegistry::new(),
+            grep(&Arc::new(AtomicUsize::new(0))),
             hooks,
         );
         assert!(matches!(
@@ -2981,17 +3062,13 @@ mod tests {
             call: CallId::new("c1"),
         };
         let hits = Arc::new(AtomicUsize::new(0));
-        let mut clean = Agent {
-            journal: MemJournal::new(),
-            model: ScriptedProvider::new(replies.clone()),
-            tools: sweep_tools(&hits),
-            hooks: await_hooks(wait.clone()),
-            clock: Manual(Mutex::new(Timestamp::new(0))),
-            waker: NoopWaker,
-            sinks: Vec::new(),
-            guard: Rules::new(),
-            compactor: Box::new(NoCompact),
-        };
+        let mut clean = default_agent(
+            MemJournal::new(),
+            ScriptedProvider::new(replies.clone()),
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_tools(sweep_tools(&hits))
+        .with_hooks(await_hooks(wait.clone()));
         let clean_in = input("sweep");
         let want = run_until_stop(&mut clean, &clean_in).unwrap();
         let want_log = ready(clean.journal.read(&clean_in.run, Seq::new(0))).unwrap();
@@ -3018,17 +3095,13 @@ mod tests {
         for k in 0..n {
             let hits = Arc::new(AtomicUsize::new(0));
             let journal = CrashJournal::after(k);
-            let mut worker = Agent {
+            let mut worker = default_agent(
                 journal,
-                model: ScriptedProvider::new(replies.clone()),
-                tools: sweep_tools(&hits),
-                hooks: await_hooks(wait.clone()),
-                clock: Manual(Mutex::new(Timestamp::new(0))),
-                waker: NoopWaker,
-                sinks: Vec::new(),
-                guard: Rules::new(),
-                compactor: Box::new(NoCompact),
-            };
+                ScriptedProvider::new(replies.clone()),
+                Manual(Mutex::new(Timestamp::new(0))),
+            )
+            .with_tools(sweep_tools(&hits))
+            .with_hooks(await_hooks(wait.clone()));
             let case = input("sweep");
             let first = run_until_stop(&mut worker, &case);
             let state = match first {
@@ -3106,18 +3179,12 @@ mod tests {
     fn background_agent(
         journal: MemJournal,
         replies: Vec<Result<Response, ModelError>>,
-    ) -> Agent<MemJournal, ScriptedProvider, Manual> {
-        Agent {
+    ) -> TestAgent {
+        default_agent(
             journal,
-            model: ScriptedProvider::new(replies),
-            tools: ToolRegistry::new(),
-            hooks: HookList::new(),
-            clock: Manual(Mutex::new(Timestamp::new(0))),
-            waker: NoopWaker,
-            sinks: Vec::new(),
-            guard: Rules::new(),
-            compactor: Box::new(NoCompact),
-        }
+            ScriptedProvider::new(replies),
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
     }
 
     #[test]
@@ -3238,17 +3305,11 @@ mod tests {
             };
             let mut child_replies = vec![Ok(spawn_call("c1", "look")), Ok(text("parent-done"))];
             child_replies.extend((0..8).map(|_| Ok(text("child-done"))));
-            let mut worker = Agent {
+            let mut worker = default_agent(
                 journal,
-                model: ScriptedProvider::new(child_replies),
-                tools: ToolRegistry::new(),
-                hooks: HookList::new(),
-                clock: Manual(Mutex::new(Timestamp::new(0))),
-                waker: NoopWaker,
-                sinks: Vec::new(),
-                guard: Rules::new(),
-                compactor: Box::new(NoCompact),
-            };
+                ScriptedProvider::new(child_replies),
+                Manual(Mutex::new(Timestamp::new(0))),
+            );
             ready(worker.run(&parent)).unwrap();
             let first = ready(worker.run_child(&child));
             assert!(first.is_err(), "k={k}");
@@ -3269,17 +3330,11 @@ mod tests {
         // Appends before the [ChildSpawned, ToolDone] batch: claim, start,
         // model start/done, gate, tool start, then the child RunStarted.
         let journal = CrashJournal::after(7);
-        let mut worker = Agent {
+        let mut worker = default_agent(
             journal,
-            model: ScriptedProvider::new(vec![Ok(spawn_call("c1", "look")), Ok(text("done"))]),
-            tools: ToolRegistry::new(),
-            hooks: HookList::new(),
-            clock: Manual(Mutex::new(Timestamp::new(0))),
-            waker: NoopWaker,
-            sinks: Vec::new(),
-            guard: Rules::new(),
-            compactor: Box::new(NoCompact),
-        };
+            ScriptedProvider::new(vec![Ok(spawn_call("c1", "look")), Ok(text("done"))]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        );
         let input = input_background("parent");
         assert!(ready(worker.run(&input)).is_err());
         let child = RunId::new("child:parent:c1");
@@ -3408,17 +3463,12 @@ mod tests {
     #[test]
     fn a_finished_child_records_one_completion() {
         let hits = Arc::new(AtomicUsize::new(0));
-        let mut worker = Agent {
-            journal: MemJournal::new(),
-            model: ScriptedProvider::new(vec![Ok(text("parent")), Ok(text("child"))]),
-            tools: ToolRegistry::new(),
-            hooks: HookList::new(),
-            clock: Manual(Mutex::new(Timestamp::new(0))),
-            waker: CountWake(hits.clone()),
-            sinks: Vec::new(),
-            guard: Rules::new(),
-            compactor: Box::new(NoCompact),
-        };
+        let mut worker = default_agent(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![Ok(text("parent")), Ok(text("child"))]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_waker(CountWake(hits.clone()));
         let parent = input("parent");
         let Outcome::Done(done) = ready(worker.run(&parent)).unwrap() else {
             panic!("parent did not finish");
@@ -3594,17 +3644,12 @@ mod tests {
     fn a_completion_before_tool_done_keeps_the_once_outcome() {
         let hits = Arc::new(AtomicUsize::new(0));
         let input = input("parent");
-        let mut worker = Agent {
-            journal: before(EventKind::ToolDone),
-            model: ScriptedProvider::new(vec![Ok(call("c1", "grep")), Ok(text("done"))]),
-            tools: grep(&hits),
-            hooks: HookList::new(),
-            clock: Manual(Mutex::new(Timestamp::new(0))),
-            waker: NoopWaker,
-            sinks: Vec::new(),
-            guard: Rules::new(),
-            compactor: Box::new(NoCompact),
-        };
+        let mut worker = default_agent(
+            before(EventKind::ToolDone),
+            ScriptedProvider::new(vec![Ok(call("c1", "grep")), Ok(text("done"))]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_tools(grep(&hits));
         let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
             panic!("parent did not finish");
         };
@@ -3639,17 +3684,11 @@ mod tests {
     #[test]
     fn a_completion_before_model_done_calls_the_provider_once() {
         let input = input("parent");
-        let mut worker = Agent {
-            journal: before(EventKind::ModelDone),
-            model: ScriptedProvider::new(vec![Ok(text("done"))]),
-            tools: ToolRegistry::new(),
-            hooks: HookList::new(),
-            clock: Manual(Mutex::new(Timestamp::new(0))),
-            waker: NoopWaker,
-            sinks: Vec::new(),
-            guard: Rules::new(),
-            compactor: Box::new(NoCompact),
-        };
+        let mut worker = default_agent(
+            before(EventKind::ModelDone),
+            ScriptedProvider::new(vec![Ok(text("done"))]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        );
         let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
             panic!("parent did not finish");
         };
@@ -3726,24 +3765,18 @@ mod tests {
         tools
             .add(Box::new(Once(Arc::new(AtomicUsize::new(0)))))
             .unwrap();
-        let mut hooks = HookList::new();
-        hooks.push("await-grep", AwaitNamed("grep"));
-        let mut worker = Agent {
-            journal: MemJournal::new(),
-            model: ScriptedProvider::new(vec![
+        let mut worker = default_agent(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![
                 Ok(spawn_call("c1", "look")),
                 Ok(text("parent")),
                 Ok(call("c1", "grep")),
                 Ok(text("after")),
             ]),
-            tools,
-            hooks,
-            clock: Manual(Mutex::new(Timestamp::new(0))),
-            waker: NoopWaker,
-            sinks: Vec::new(),
-            guard: Rules::new(),
-            compactor: Box::new(NoCompact),
-        };
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_tools(tools)
+        .with_hook("await-grep", AwaitNamed("grep"));
         let input = input_background("parent");
         let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
             panic!("parent did not finish");
@@ -3864,25 +3897,19 @@ mod tests {
         tools
             .add(Box::new(Once(Arc::new(AtomicUsize::new(0)))))
             .unwrap();
-        let mut hooks = HookList::new();
-        hooks.push("await-grep", AwaitSeq("grep"));
-        let mut worker = Agent {
-            journal: MemJournal::new(),
-            model: ScriptedProvider::new(vec![
+        let mut worker = default_agent(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![
                 Ok(spawn_call("c1", "look")),
                 Ok(text("parent")),
                 Ok(call("c1", "grep")),
                 Ok(call("c2", "grep")),
                 Ok(text("after")),
             ]),
-            tools,
-            hooks,
-            clock: Manual(Mutex::new(Timestamp::new(0))),
-            waker: NoopWaker,
-            sinks: Vec::new(),
-            guard: Rules::new(),
-            compactor: Box::new(NoCompact),
-        };
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_tools(tools)
+        .with_hook("await-grep", AwaitSeq("grep"));
         let input = input_background("parent");
         let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
             panic!("parent did not finish");
@@ -3958,21 +3985,16 @@ mod tests {
     fn a_panicking_child_fails_and_completes_the_parent() {
         let mut tools = ToolRegistry::new();
         tools.add(Box::new(Boom)).unwrap();
-        let mut worker = Agent {
-            journal: MemJournal::new(),
-            model: ScriptedProvider::new(vec![
+        let mut worker = default_agent(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![
                 Ok(spawn_call("c1", "look")),
                 Ok(text("parent")),
                 Ok(call("c9", "boom")),
             ]),
-            tools,
-            hooks: HookList::new(),
-            clock: Manual(Mutex::new(Timestamp::new(0))),
-            waker: NoopWaker,
-            sinks: Vec::new(),
-            guard: Rules::new(),
-            compactor: Box::new(NoCompact),
-        };
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_tools(tools);
         let input = input_background("parent");
         let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
             panic!("parent did not finish");
@@ -4124,17 +4146,12 @@ mod tests {
             input.input.messages[0].content = SECRET.into();
             (
                 input,
-                Agent {
-                    journal: MemJournal::new(),
-                    model: ScriptedProvider::new(vec![Ok(text("done"))]),
-                    tools: ToolRegistry::new(),
-                    hooks: HookList::new(),
-                    clock: Manual(Mutex::new(Timestamp::new(0))),
-                    waker: NoopWaker,
-                    sinks: Vec::new(),
-                    guard,
-                    compactor: Box::new(NoCompact),
-                },
+                Agent::new(
+                    MemJournal::new(),
+                    ScriptedProvider::new(vec![Ok(text("done"))]),
+                    Manual(Mutex::new(Timestamp::new(0))),
+                )
+                .with_guard(guard),
             )
         }
 
@@ -4199,17 +4216,14 @@ mod tests {
                 id: WaitId::new("approve"),
                 call: CallId::new("c1"),
             };
-            let mut worker = Agent {
-                journal: MemJournal::new(),
-                model: ScriptedProvider::new(vec![Ok(call("c1", "grep")), Ok(text("done"))]),
-                tools: grep(&Arc::new(AtomicUsize::new(0))),
-                hooks: await_hooks(wait),
-                clock: Manual(Mutex::new(Timestamp::new(0))),
-                waker: NoopWaker,
-                sinks: Vec::new(),
-                guard: Pseudonymizer::new(MemVault::new(), key()),
-                compactor: Box::new(NoCompact),
-            };
+            let mut worker = Agent::new(
+                MemJournal::new(),
+                ScriptedProvider::new(vec![Ok(call("c1", "grep")), Ok(text("done"))]),
+                Manual(Mutex::new(Timestamp::new(0))),
+            )
+            .with_tools(grep(&Arc::new(AtomicUsize::new(0))))
+            .with_hooks(await_hooks(wait))
+            .with_guard(Pseudonymizer::new(MemVault::new(), key()));
             let input = input("sig-pii");
             ready(worker.run(&input)).unwrap();
             let signal = Signal {
@@ -4268,9 +4282,9 @@ mod tests {
         tools.add(Box::new(Mail(seen.clone()))).unwrap();
         let mut input = input("reveal");
         input.input.messages[0].content = SECRET.into();
-        let mut worker = Agent {
-            journal: MemJournal::new(),
-            model: ScriptedProvider::new(vec![
+        let mut worker = Agent::new(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![
                 Ok(Response {
                     text: String::new(),
                     tool_calls: vec![ToolCall {
@@ -4285,14 +4299,11 @@ mod tests {
                 }),
                 Ok(text("done")),
             ]),
-            tools,
-            hooks: HookList::new(),
-            clock: Manual(Mutex::new(Timestamp::new(0))),
-            waker: NoopWaker,
-            sinks: Vec::new(),
-            guard: Pseudonymizer::new(MemVault::new(), key()),
-            compactor: Box::new(NoCompact),
-        };
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_tools(tools)
+        .with_hooks(default_hooks())
+        .with_guard(Pseudonymizer::new(MemVault::new(), key()));
         let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
             panic!("run did not finish");
         };
@@ -4441,17 +4452,10 @@ mod tests {
         );
         let mut input = input("wrap");
         input.input.messages[0].content = SECRET.into();
-        let mut worker = Agent {
-            journal: MemJournal::new(),
-            model,
-            tools,
-            hooks: HookList::new(),
-            clock: Shared(clock),
-            waker: NoopWaker,
-            sinks: Vec::new(),
-            guard: Pseudonymizer::new(MemVault::new(), key()),
-            compactor: Box::new(NoCompact),
-        };
+        let mut worker = Agent::new(MemJournal::new(), model, Shared(clock))
+            .with_tools(tools)
+            .with_hooks(default_hooks())
+            .with_guard(Pseudonymizer::new(MemVault::new(), key()));
         let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
             panic!("run did not finish");
         };
@@ -4499,9 +4503,9 @@ mod tests {
         let mut tools = ToolRegistry::new();
         tools.add(Box::new(Mail(seen.clone()))).unwrap();
         let input = input("reveal-miss");
-        let mut worker = Agent {
-            journal: MemJournal::new(),
-            model: ScriptedProvider::new(vec![
+        let mut worker = Agent::new(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![
                 Ok(Response {
                     text: String::new(),
                     tool_calls: vec![ToolCall {
@@ -4516,14 +4520,11 @@ mod tests {
                 }),
                 Ok(text("done")),
             ]),
-            tools,
-            hooks: HookList::new(),
-            clock: Manual(Mutex::new(Timestamp::new(0))),
-            waker: NoopWaker,
-            sinks: Vec::new(),
-            guard: Pseudonymizer::new(MemVault::new(), key()),
-            compactor: Box::new(NoCompact),
-        };
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_tools(tools)
+        .with_hooks(default_hooks())
+        .with_guard(Pseudonymizer::new(MemVault::new(), key()));
         ready(worker.run(&input)).unwrap();
         assert!(seen.lock().unwrap().is_null());
         let body = dump(&ready(worker.journal.read(&input.run, Seq::new(0))).unwrap());
@@ -4752,7 +4753,7 @@ mod tests {
         tools
             .add(Box::new(named("ping", Risk::Read, false, &hits)))
             .unwrap();
-        let mut hooks = HookList::new();
+        let mut hooks = default_hooks();
         hooks.push("deny", Deny("ping"));
         let input = input_background("hooks");
         let mut worker = background_agent(
@@ -4780,5 +4781,253 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn bare_agent_fails_closed_on_registered_tools() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut worker = Agent::new(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![Ok(call("c1", "grep")), Ok(text("done"))]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_tools(grep(&hits));
+        let input = input("fail-closed");
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("run did not finish");
+        };
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        assert!(log.iter().any(|rec| matches!(
+            &rec.event,
+            Event::ToolGated {
+                decision: Decision::Deny { reason },
+                by: None,
+                ..
+            } if reason == "tool not allowed: grep"
+        )));
+        assert_eq!(answer(&state).as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn unknown_tool_ignores_allow_fallback_but_honors_hook_deny_and_halt() {
+        let mut worker = default_agent(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![Ok(call("c1", "ghost")), Ok(text("done"))]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        );
+        let input_a = input("ghost-allow");
+        ready(worker.run(&input_a)).unwrap();
+        let log = ready(worker.journal.read(&input_a.run, Seq::new(0))).unwrap();
+        assert!(log.iter().any(|rec| matches!(
+            &rec.event,
+            Event::ToolGated {
+                decision: Decision::Deny { reason },
+                by: None,
+                ..
+            } if reason == "unknown tool: ghost"
+        )));
+
+        struct HaltUnknown;
+        impl Hooks for HaltUnknown {
+            fn before_tool(&self, _: &RunState, _: &ToolCall) -> Option<Decision> {
+                Some(Decision::Halt {
+                    reason: StopReason::Policy,
+                })
+            }
+        }
+        let mut worker = default_agent(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![Ok(call("c1", "ghost"))]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_hook("halt", HaltUnknown);
+        let input_b = input("ghost-halt");
+        let Outcome::Done(state) = ready(worker.run(&input_b)).unwrap() else {
+            panic!("run did not finish");
+        };
+        assert_eq!(state.stop, Some(StopReason::Policy));
+        let log = ready(worker.journal.read(&input_b.run, Seq::new(0))).unwrap();
+        assert!(log.iter().any(|rec| matches!(
+            &rec.event,
+            Event::ToolGated {
+                decision: Decision::Halt { reason: StopReason::Policy },
+                by: Some(name),
+                ..
+            } if name == "halt"
+        )));
+    }
+
+    #[test]
+    fn bare_agent_gives_up_on_model_error_without_recover_hook() {
+        let mut worker = Agent::new(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![
+                Err(fail(ErrorClass::Transient, None)),
+                Ok(text("never")),
+            ]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        );
+        let input = input("no-recover");
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("run did not finish");
+        };
+        assert_eq!(
+            (state.state, state.stop, worker.model.remaining()),
+            (State::Failed, Some(StopReason::Failed), 1)
+        );
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        assert!(log.iter().any(|rec| matches!(
+            &rec.event,
+            Event::ModelFailed {
+                recovery: Recovery::GiveUp,
+                hook: None,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn bare_agent_uses_noop_engine_and_clears_part_bytes() {
+        let mut input = input("noop-guard");
+        input.input.messages[0].content = "mail ada@b.ch".into();
+        input.input.messages[0].parts.push(Part {
+            kind: PartKind::Image,
+            media_type: "image/png".into(),
+            name: None,
+            reference: None,
+            text: Some("ada@b.ch".into()),
+            bytes: b"secret-bytes".to_vec(),
+        });
+        let mut worker = Agent::new(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![Ok(text("done"))]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        );
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("run did not finish");
+        };
+        assert_eq!(state.history[0].content, "mail ada@b.ch");
+        assert!(state.history[0].parts[0].bytes.is_empty());
+        assert_eq!(state.history[0].parts[0].text.as_deref(), Some("ada@b.ch"));
+    }
+
+    #[test]
+    fn max_inline_sleep_controls_whether_retry_sleeps_or_parks() {
+        let input = input("sleep-cap");
+        let mut worker = Agent::new(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![Err(boom()), Ok(text("ok"))]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_hook("retry", Retry(Duration::from_secs(60)))
+        .with_max_inline_sleep(Duration::from_secs(120));
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("expected inline sleep under custom cap");
+        };
+        assert_eq!(
+            (worker.clock.now(), answer(&state).as_deref()),
+            (Timestamp::new(60_000), Some("ok"))
+        );
+
+        let mut worker = Agent::new(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![Err(boom()), Ok(text("later"))]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_hook("retry", Retry(Duration::from_secs(6)))
+        .with_max_inline_sleep(Duration::from_secs(5));
+        assert!(matches!(
+            ready(worker.run(&input)).unwrap(),
+            Outcome::Parked(_)
+        ));
+        assert_eq!(
+            (worker.clock.now(), worker.model.remaining()),
+            (Timestamp::new(0), 1)
+        );
+    }
+
+    #[test]
+    fn sliding_compactor_custom_prompt_keep_and_prefix_runs_end_to_end() {
+        let (n, seen) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Mutex::new(String::new())),
+        );
+        let compactor = SlidingCompactor::new(Memo {
+            n: n.clone(),
+            seen: seen.clone(),
+        })
+        .with_threshold(1)
+        .with_keep(2)
+        .with_system_prompt("CUSTOM COMPACT PROMPT")
+        .with_summary_prefix("SUMMARY::");
+        let mut input = input("custom-compact");
+        input.input.messages = (0..6)
+            .map(|i| message(Role::User, format!("m{i}")))
+            .collect();
+        let mut worker = Agent::new(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![Ok(text("done"))]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_compactor(compactor);
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("run did not finish");
+        };
+        assert_eq!(n.load(Ordering::Relaxed), 1);
+        assert!(seen.lock().unwrap().contains("CUSTOM COMPACT PROMPT"));
+        assert_eq!(state.history[0].content, "SUMMARY::gist");
+        assert_eq!(state.history[1].content, "m4");
+        assert_eq!(state.history[2].content, "m5");
+    }
+
+    #[test]
+    fn deny_tainted_policy_blocks_configured_tools_after_untrusted_result() {
+        let (fetch_hits, shell_hits, read_hits) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let mut tools = ToolRegistry::new();
+        tools
+            .add(Box::new(named("fetch", Risk::Read, true, &fetch_hits)))
+            .unwrap();
+        tools
+            .add(Box::new(named(
+                "shell",
+                Risk::Dangerous,
+                false,
+                &shell_hits,
+            )))
+            .unwrap();
+        tools
+            .add(Box::new(named("read", Risk::Read, false, &read_hits)))
+            .unwrap();
+        let mut worker = default_agent(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![
+                Ok(call("c1", "fetch")),
+                Ok(call("c2", "shell")),
+                Ok(call("c3", "read")),
+                Ok(text("done")),
+            ]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_tools(tools)
+        .with_hook("deny_tainted", DenyTainted::tools(["shell"]));
+        let input = input("deny-tainted");
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("run did not finish");
+        };
+        assert_eq!(
+            (
+                state.tainted,
+                fetch_hits.load(Ordering::Relaxed),
+                shell_hits.load(Ordering::Relaxed),
+                read_hits.load(Ordering::Relaxed),
+                answer(&state).as_deref()
+            ),
+            (true, 1, 0, 1, Some("done"))
+        );
     }
 }

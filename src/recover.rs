@@ -1,11 +1,11 @@
-//! Default recovery when no `Hooks::recover` answers.
+//! Default recovery policy hook.
 //!
 //! Decisions are journaled on `ModelFailed`. Fold only replays them; this
 //! module is not called on resume.
 
 use std::time::Duration;
 
-use crate::{ErrorClass, ModelError, Recovery, RunId, RunState};
+use crate::{ErrorClass, Hooks, ModelError, Recovery, RunId, RunState};
 
 /// Attempts when `Pin.max_model_attempts` is unset.
 pub const DEFAULT_ATTEMPTS: u32 = 3;
@@ -13,52 +13,131 @@ pub const DEFAULT_ATTEMPTS: u32 = 3;
 const BASE_MS: u64 = 200;
 const MAX_MS: u64 = 20_000;
 
-/// Chooses a recovery from the pin and the folded attempt count.
-pub fn default_recover(state: &RunState, err: &ModelError) -> Recovery {
-    if err.class == ErrorClass::ContextLength {
-        return context_length(state);
-    }
-    if !retryable(err.class) {
-        return Recovery::GiveUp;
-    }
-    let pin = state.pin.as_ref();
-    let attempts = pin
-        .and_then(|pin| pin.max_model_attempts)
-        .unwrap_or(DEFAULT_ATTEMPTS);
-    let fallbacks = pin.map(|pin| pin.fallback_models.as_slice()).unwrap_or(&[]);
-    let n = state.model_attempts;
+/// Exponential backoff, fallback-model progression, and one-shot context-length
+/// compaction retry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefaultRecover {
+    pub default_attempts: u32,
+    pub base_delay: Duration,
+    pub max_delay: Duration,
+    pub compact_on_context_length: bool,
+}
 
-    if let Some(current) = state.model_override.as_deref() {
-        return next_fallback(fallbacks, current);
+impl DefaultRecover {
+    pub fn new() -> Self {
+        Self {
+            default_attempts: DEFAULT_ATTEMPTS,
+            base_delay: Duration::from_millis(BASE_MS),
+            max_delay: Duration::from_millis(MAX_MS),
+            compact_on_context_length: true,
+        }
     }
 
-    if n < attempts {
-        return Recovery::Retry {
-            after: delay(state, err, n),
-        };
+    pub fn with_default_attempts(mut self, default_attempts: u32) -> Self {
+        self.default_attempts = default_attempts;
+        self
     }
-    match fallbacks.first() {
-        Some(model) => Recovery::Fallback {
-            model: model.clone(),
-        },
-        None => Recovery::GiveUp,
+
+    pub fn with_base_delay(mut self, base_delay: Duration) -> Self {
+        self.base_delay = base_delay;
+        self
+    }
+
+    pub fn with_max_delay(mut self, max_delay: Duration) -> Self {
+        self.max_delay = max_delay;
+        self
+    }
+
+    pub fn with_compact_on_context_length(mut self, compact_on_context_length: bool) -> Self {
+        self.compact_on_context_length = compact_on_context_length;
+        self
+    }
+
+    /// Chooses a recovery from the pin and the folded attempt count.
+    pub fn decide(&self, state: &RunState, err: &ModelError) -> Recovery {
+        if err.class == ErrorClass::ContextLength {
+            return self.context_length(state);
+        }
+        if !retryable(err.class) {
+            return Recovery::GiveUp;
+        }
+        let pin = state.pin.as_ref();
+        let attempts = pin
+            .and_then(|pin| pin.max_model_attempts)
+            .unwrap_or(self.default_attempts);
+        let fallbacks = pin.map(|pin| pin.fallback_models.as_slice()).unwrap_or(&[]);
+        let n = state.model_attempts;
+
+        if let Some(current) = state.model_override.as_deref() {
+            return next_fallback(fallbacks, current);
+        }
+
+        if n < attempts {
+            return Recovery::Retry {
+                after: self.delay(state, err, n),
+            };
+        }
+        match fallbacks.first() {
+            Some(model) => Recovery::Fallback {
+                model: model.clone(),
+            },
+            None => Recovery::GiveUp,
+        }
+    }
+
+    fn context_length(&self, state: &RunState) -> Recovery {
+        if !self.compact_on_context_length {
+            return Recovery::GiveUp;
+        }
+        let on = state
+            .pin
+            .as_ref()
+            .is_some_and(|pin| pin.compact_tokens.is_some());
+        let blocked = state.block_through.is_some_and(|b| b >= state.turn);
+        if on && !blocked && crate::compact::cut(&state.history).is_some() {
+            return Recovery::Retry {
+                after: Duration::ZERO,
+            };
+        }
+        Recovery::GiveUp
+    }
+
+    fn delay(&self, state: &RunState, err: &ModelError, attempt: u32) -> Duration {
+        if err.class == ErrorClass::RateLimit
+            && let Some(after) = err.retry_after
+        {
+            return after;
+        }
+        self.backoff(&state.id, attempt)
+    }
+
+    fn backoff(&self, run: &RunId, attempt: u32) -> Duration {
+        let base_ms = u64::try_from(self.base_delay.as_millis()).unwrap_or(u64::MAX);
+        let max_ms = u64::try_from(self.max_delay.as_millis()).unwrap_or(u64::MAX);
+        let exp = u32::min(attempt.saturating_sub(1), 20);
+        let grown = base_ms.saturating_mul(1u64.checked_shl(exp).unwrap_or(u64::MAX));
+        let d = u64::min(grown, max_ms);
+        let span = d / 2 + 1;
+        let jitter = jitter(run, attempt) % span;
+        Duration::from_millis(d.saturating_add(jitter))
     }
 }
 
-/// One retry so the runner can compact, and only when the pin turned that on
-/// and this turn has not already compacted. A second context-length gives up.
-fn context_length(state: &RunState) -> Recovery {
-    let on = state
-        .pin
-        .as_ref()
-        .is_some_and(|pin| pin.compact_tokens.is_some());
-    let blocked = state.block_through == Some(state.turn);
-    if on && !blocked && crate::compact::cut(&state.history).is_some() {
-        return Recovery::Retry {
-            after: Duration::ZERO,
-        };
+impl Default for DefaultRecover {
+    fn default() -> Self {
+        Self::new()
     }
-    Recovery::GiveUp
+}
+
+impl Hooks for DefaultRecover {
+    fn recover(&self, state: &RunState, err: &ModelError) -> Option<Recovery> {
+        Some(self.decide(state, err))
+    }
+}
+
+/// Chooses a recovery using [`DefaultRecover::new`].
+pub fn default_recover(state: &RunState, err: &ModelError) -> Recovery {
+    DefaultRecover::new().decide(state, err)
 }
 
 fn retryable(class: ErrorClass) -> bool {
@@ -66,26 +145,6 @@ fn retryable(class: ErrorClass) -> bool {
         class,
         ErrorClass::Transient | ErrorClass::RateLimit | ErrorClass::Unknown
     )
-}
-
-fn delay(state: &RunState, err: &ModelError, attempt: u32) -> Duration {
-    if err.class == ErrorClass::RateLimit
-        && let Some(after) = err.retry_after
-    {
-        return after;
-    }
-    backoff(&state.id, attempt)
-}
-
-/// Exponential backoff capped at [`MAX_MS`], plus jitter derived from the run
-/// id and attempt so a replay picks the same delay.
-fn backoff(run: &RunId, attempt: u32) -> Duration {
-    let exp = u32::min(attempt.saturating_sub(1), 20);
-    let grown = BASE_MS.saturating_mul(1u64.checked_shl(exp).unwrap_or(u64::MAX));
-    let d = u64::min(grown, MAX_MS);
-    let span = d / 2 + 1;
-    let jitter = jitter(run, attempt) % span;
-    Duration::from_millis(d.saturating_add(jitter))
 }
 
 fn jitter(run: &RunId, attempt: u32) -> u64 {
@@ -113,7 +172,7 @@ fn next_fallback(fallbacks: &[String], current: &str) -> Recovery {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Pin, Usage};
+    use crate::{Message, Pin, Role, Usage};
 
     fn state(attempts: u32) -> RunState {
         let mut s = RunState::new(RunId::new("r1"));
@@ -189,9 +248,55 @@ mod tests {
 
     #[test]
     fn backoff_is_stable_for_the_same_run() {
-        let a = backoff(&RunId::new("r1"), 2);
-        let b = backoff(&RunId::new("r1"), 2);
+        let policy = DefaultRecover::new();
+        let a = policy.backoff(&RunId::new("r1"), 2);
+        let b = policy.backoff(&RunId::new("r1"), 2);
         assert_eq!(a, b);
         assert!(a >= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn default_recover_hook_honors_custom_parameters() {
+        let mut s = state(1);
+        s.pin.as_mut().unwrap().max_model_attempts = None;
+        s.pin.as_mut().unwrap().fallback_models.clear();
+        let policy = DefaultRecover::new()
+            .with_default_attempts(1)
+            .with_base_delay(Duration::from_millis(50))
+            .with_max_delay(Duration::from_millis(100))
+            .with_compact_on_context_length(false);
+        assert_eq!(
+            Hooks::recover(&policy, &s, &err(ErrorClass::Transient, None)),
+            Some(Recovery::GiveUp)
+        );
+
+        s.pin.as_mut().unwrap().compact_tokens = Some(1);
+        s.turn = 1;
+        s.history = (0..10)
+            .map(|i| Message {
+                role: Role::User,
+                content: format!("m{i}"),
+                parts: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                name: None,
+                source: None,
+                opaque: None,
+            })
+            .collect();
+        assert_eq!(
+            Hooks::recover(&policy, &s, &err(ErrorClass::ContextLength, None)),
+            Some(Recovery::GiveUp)
+        );
+        assert_eq!(
+            Hooks::recover(
+                &DefaultRecover::new(),
+                &s,
+                &err(ErrorClass::ContextLength, None)
+            ),
+            Some(Recovery::Retry {
+                after: Duration::ZERO
+            })
+        );
     }
 }

@@ -15,6 +15,7 @@ mod journaltest;
 mod lineage;
 mod model;
 mod next;
+mod policy;
 mod recover;
 mod redact;
 mod reveal;
@@ -28,8 +29,11 @@ pub mod tool;
 mod wake;
 mod wrap;
 
-pub use compact::{Compactor, NoCompact};
-pub use error::HarnessError;
+pub use compact::{
+    CompactionPlan, Compactor, KEEP, NoCompact, PART_TOKENS, SlidingCompactor, cut, cut_with,
+    estimate, estimate_with, transcript,
+};
+pub use error::{HarnessError, RevealError};
 pub use event::{
     ChildTask, Completion, Decision, Event, HistoryEdit, ParentRef, Pin, Recorded, Recovery,
     RunInput, SCHEMA_VERSION, Signal, StopReason, Tag, Timestamp, Verdict, Wait, WaitId,
@@ -48,14 +52,15 @@ pub use model::{
     Response, Role, ToolCall, ToolSpec, Usage,
 };
 pub use next::{Step, next};
-pub use recover::{DEFAULT_ATTEMPTS, default_recover};
+pub use policy::{AllowRegistered, DenyTainted, default_agent, default_hooks};
+pub use recover::{DEFAULT_ATTEMPTS, DefaultRecover, default_recover};
 pub use redact::{
-    Finders, MemVault, Piece, PseudonymError, Pseudonymizer, RedactError, Redacted, Ring,
+    Finders, MemVault, Piece, PseudonymError, Pseudonymizer, RedactError, Redacted, Ring, RuleSet,
     TenantKey, Term, Token, Vault, VaultError, redact, redact_json,
 };
-pub use reveal::{RevealError, reveal_text};
+pub use reveal::reveal_text;
 pub use run::{Agent, Clock, Input, Outcome, START_BACKGROUND};
-pub use scrub::{Engine, Rules};
+pub use scrub::{Engine, NoopEngine, Rules};
 pub use sink::{EventSink, SinkFuture, observe};
 pub use state::{EDGES, EventKind, State, legal};
 #[cfg(any(test, feature = "testing"))]

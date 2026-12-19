@@ -106,6 +106,5 @@ fn step_label(step: &Step) -> String {
         Step::Park => "park".into(),
         Step::End => "end".into(),
         Step::Limit { .. } => "limit".into(),
-        Step::Compact => "compact".into(),
     }
 }

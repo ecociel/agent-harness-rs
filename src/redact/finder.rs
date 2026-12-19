@@ -124,11 +124,11 @@ impl Finders {
     }
 
     pub fn redact(&self, text: &str) -> Result<Redacted, RedactError> {
-        super::apply_text(text, Some(self))
+        super::apply_text(text, super::RuleSet::universal(), Some(self))
     }
 
     pub fn redact_json(&self, value: &mut serde_json::Value) -> Result<(), RedactError> {
-        super::apply_json(value, Some(self))
+        super::apply_json(value, super::RuleSet::universal(), Some(self))
     }
 
     pub(crate) fn hits(&self, text: &str) -> Vec<Hit> {

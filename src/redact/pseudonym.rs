@@ -7,7 +7,8 @@ use serde_json::Value;
 use sha2::Sha256;
 
 use super::{
-    Class, Finders, Hit, RedactError, Redacted, Source, Token, Vault, VaultError, select_in, splice,
+    Class, Finders, Hit, RedactError, Redacted, RuleSet, Source, Token, Vault, VaultError,
+    select_in, splice,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -50,6 +51,7 @@ pub enum PseudonymError {
 pub struct Pseudonymizer<V> {
     vault: V,
     key: TenantKey,
+    rules: RuleSet,
     finders: Option<Finders>,
 }
 
@@ -58,6 +60,7 @@ impl<V> Pseudonymizer<V> {
         Self {
             vault,
             key,
+            rules: RuleSet::universal(),
             finders: None,
         }
     }
@@ -66,8 +69,19 @@ impl<V> Pseudonymizer<V> {
         Self {
             vault,
             key,
+            rules: RuleSet::universal(),
             finders: Some(finders),
         }
+    }
+
+    pub fn with_rules(mut self, rules: RuleSet) -> Self {
+        self.rules = rules;
+        self
+    }
+
+    pub fn with_swiss(mut self) -> Self {
+        self.rules = self.rules.with_swiss();
+        self
     }
 
     pub fn vault(&self) -> &V {
@@ -77,7 +91,7 @@ impl<V> Pseudonymizer<V> {
 
 impl<V: Vault> Pseudonymizer<V> {
     pub async fn pseudonymize(&self, text: &str) -> Result<Redacted, PseudonymError> {
-        let hits = select_in(text, self.finders.as_ref())?;
+        let hits = select_in(text, self.rules, self.finders.as_ref())?;
         let mut pieces = Vec::with_capacity(hits.len());
         for hit in &hits {
             pieces.push(self.piece(text, hit).await?);
@@ -244,25 +258,23 @@ mod tests {
         got[start..start + end + '⟧'.len_utf8()].to_owned()
     }
 
+    fn swiss_token(byte: u8, text: &str) -> String {
+        let got = ready(assert_send(engine(byte).with_swiss().pseudonymize(text)))
+            .unwrap()
+            .text;
+        let start = got.find('⟦').unwrap();
+        let end = got[start..].find('⟧').unwrap();
+        got[start..start + end + '⟧'.len_utf8()].to_owned()
+    }
+
     #[test]
     fn variants_share_a_token_and_tenants_do_not() {
         assert_eq!(token(1, "Ada@B.ch"), token(1, "ada@b.ch"));
         assert_ne!(token(1, "ada@b.ch"), token(2, "ada@b.ch"));
-        let phone = token(1, "+41 79 123 45 67");
-        for item in [
-            "+41791234567",
-            "0041 79 123 45 67",
-            "079 123 45 67",
-            "+41 (0)79 123 45 67",
-        ] {
-            assert_eq!(token(1, item), phone, "{item}");
-        }
         assert_eq!(
             token(1, "CH93 0076 2011 6238 5295 7"),
             token(1, "CH9300762011623852957")
         );
-        assert_eq!(token(1, "756.1234.5678.97"), token(1, "7561234567897"));
-        assert_eq!(token(1, "756.1234.5678.97"), token(1, "756 1234 5678 97"));
         assert_eq!(
             token(1, "4111 1111 1111 1111"),
             token(1, "4111111111111111")
@@ -270,6 +282,35 @@ mod tests {
         assert_eq!(
             token(1, "4111 1111 1111 1111"),
             token(1, "4111-1111-1111-1111")
+        );
+        assert_eq!(
+            ready(engine(1).pseudonymize("+41 79 123 45 67"))
+                .unwrap()
+                .text,
+            "+41 79 123 45 67"
+        );
+        assert_eq!(
+            ready(engine(1).pseudonymize("756.1234.5678.97"))
+                .unwrap()
+                .text,
+            "756.1234.5678.97"
+        );
+        let phone = swiss_token(1, "+41 79 123 45 67");
+        for item in [
+            "+41791234567",
+            "0041 79 123 45 67",
+            "079 123 45 67",
+            "+41 (0)79 123 45 67",
+        ] {
+            assert_eq!(swiss_token(1, item), phone, "{item}");
+        }
+        assert_eq!(
+            swiss_token(1, "756.1234.5678.97"),
+            swiss_token(1, "7561234567897")
+        );
+        assert_eq!(
+            swiss_token(1, "756.1234.5678.97"),
+            swiss_token(1, "756 1234 5678 97")
         );
     }
 

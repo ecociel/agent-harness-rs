@@ -8,8 +8,8 @@
 mod support;
 
 use ecociel_agent_harness::{
-    Agent, Event, HookList, Journal, MemJournal, MemVault, NoCompact, NoopWaker, Outcome,
-    Pseudonymizer, Recorded, Seq, TenantKey, Token, ToolRegistry, Vault, reveal_text,
+    Agent, Event, Journal, MemJournal, MemVault, Outcome, Pseudonymizer, Recorded, Seq, TenantKey,
+    Token, Vault, reveal_text,
 };
 
 fn main() {
@@ -31,17 +31,12 @@ fn main() {
     assert!(!mixed.contains("ada@"));
     assert!(!mixed.contains("sk-"));
 
-    let mut agent = Agent {
-        journal: MemJournal::new(),
-        model: support::Queue::new(vec![support::reply("done")]),
-        tools: ToolRegistry::new(),
-        hooks: HookList::new(),
-        clock: support::Fixed,
-        waker: NoopWaker,
-        sinks: Vec::new(),
-        guard: Pseudonymizer::new(MemVault::new(), TenantKey::new([7; 32])),
-        compactor: Box::new(NoCompact),
-    };
+    let mut agent = Agent::new(
+        MemJournal::new(),
+        support::Queue::new(vec![support::reply("done")]),
+        support::Fixed,
+    )
+    .with_guard(Pseudonymizer::new(MemVault::new(), TenantKey::new([7; 32])));
     let input = support::input("pseudo", "mail ada@b.ch");
     let Outcome::Done(_) = support::poll(agent.run(&input)).unwrap() else {
         panic!("run did not finish");

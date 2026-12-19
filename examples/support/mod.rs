@@ -7,9 +7,9 @@ use std::future::Future;
 use std::sync::Mutex;
 
 use ecociel_agent_harness::{
-    Agent, Clock, FinishReason, HookList, Input, MemJournal, Message, ModelError, ModelProvider,
-    NoCompact, NoopWaker, Pin, Request, Response, Role, Rules, RunId, RunInput, Timestamp,
-    ToolCall, ToolRegistry, Usage,
+    Agent, AllowRegistered, Clock, DefaultRecover, FinishReason, HookList, Input, MemJournal,
+    Message, ModelError, ModelProvider, NoopWaker, Pin, Request, Response, Role, Rules, RunId,
+    RunInput, Timestamp, ToolCall, ToolRegistry, Usage,
 };
 
 pub struct Fixed;
@@ -133,16 +133,15 @@ impl ModelProvider for Queue {
     }
 }
 
-pub fn agent<M>(model: M, tools: ToolRegistry, hooks: HookList) -> Agent<MemJournal, M, Fixed> {
-    Agent {
-        journal: MemJournal::new(),
-        model,
-        tools,
-        hooks,
-        clock: Fixed,
-        waker: NoopWaker,
-        sinks: Vec::new(),
-        guard: Rules::new(),
-        compactor: Box::new(NoCompact),
-    }
+pub fn agent<M>(
+    model: M,
+    tools: ToolRegistry,
+    mut hooks: HookList,
+) -> Agent<MemJournal, M, Fixed, NoopWaker, Rules> {
+    hooks.push_fallback("default_recover", DefaultRecover::new());
+    hooks.push_fallback("allow_registered", AllowRegistered);
+    Agent::new(MemJournal::new(), model, Fixed)
+        .with_tools(tools)
+        .with_hooks(hooks)
+        .with_guard(Rules::new())
 }

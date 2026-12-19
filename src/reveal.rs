@@ -9,10 +9,7 @@ use serde_json::Value;
 
 use crate::{RevealPaths, Token, Vault, VaultError};
 
-/// A declared path could not be restored. The source text is not in this error.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("reveal failed")]
-pub struct RevealError;
+pub use crate::error::RevealError;
 
 /// Replaces each `⟦class:hmac⟧` in `text` with the vault value.
 ///

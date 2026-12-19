@@ -2,7 +2,10 @@
 
 use std::future::Future;
 
-use crate::{ErrorClass, Message, ModelError, Part, PartKind, Request, Response, Role, Usage};
+use crate::{
+    ErrorClass, Message, ModelError, ModelProvider, Part, PartKind, Request, Response, Role,
+    RunState, Usage,
+};
 
 /// Rough token cost counted for each non-text attachment in [`estimate`].
 pub const PART_TOKENS: u64 = 256;
@@ -11,14 +14,42 @@ pub const PART_TOKENS: u64 = 256;
 /// stays with its results.
 pub const KEEP: usize = 6;
 
+const DEFAULT_SYSTEM_PROMPT: &str =
+    "Summarise the earlier conversation. Keep facts, decisions and open questions.";
+const DEFAULT_SUMMARY_PREFIX: &str = "[Summary of the earlier conversation]\n";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactionPlan {
+    pub from: u32,
+    pub to: u32,
+    pub request: Request,
+}
+
 pub trait Compactor: Send + Sync {
+    fn plan(&self, _state: &RunState, _force: bool) -> Option<CompactionPlan> {
+        None
+    }
+
     fn summarize<'a>(
         &'a self,
         req: Request,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<Response, ModelError>> + Send + 'a>>;
+
+    fn finish(&self, response: &Response) -> Vec<Message> {
+        vec![Message {
+            role: Role::User,
+            content: response.text.clone(),
+            parts: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+            source: Some("compact".into()),
+            opaque: None,
+        }]
+    }
 }
 
-/// Used when the pin leaves compaction off.
+/// Used when compaction is disabled.
 pub struct NoCompact;
 
 impl Compactor for NoCompact {
@@ -35,13 +66,138 @@ impl Compactor for NoCompact {
     }
 }
 
+/// Summarises the older prefix of history when its token estimate reaches the threshold.
+pub struct SlidingCompactor<M> {
+    model: M,
+    pub threshold: Option<u64>,
+    pub keep: usize,
+    pub part_tokens: u64,
+    pub system_prompt: String,
+    pub summary_prefix: String,
+}
+
+impl<M> SlidingCompactor<M> {
+    pub fn new(model: M) -> Self {
+        Self {
+            model,
+            threshold: None,
+            keep: KEEP,
+            part_tokens: PART_TOKENS,
+            system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
+            summary_prefix: DEFAULT_SUMMARY_PREFIX.into(),
+        }
+    }
+
+    pub fn with_threshold(mut self, threshold: u64) -> Self {
+        self.threshold = Some(threshold);
+        self
+    }
+
+    pub fn with_keep(mut self, keep: usize) -> Self {
+        self.keep = keep;
+        self
+    }
+
+    pub fn with_part_tokens(mut self, part_tokens: u64) -> Self {
+        self.part_tokens = part_tokens;
+        self
+    }
+
+    pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.system_prompt = prompt.into();
+        self
+    }
+
+    pub fn with_summary_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.summary_prefix = prefix.into();
+        self
+    }
+}
+
+impl<M: ModelProvider> Compactor for SlidingCompactor<M> {
+    fn plan(&self, state: &RunState, force: bool) -> Option<CompactionPlan> {
+        let threshold = self
+            .threshold
+            .or_else(|| state.pin.as_ref().and_then(|pin| pin.compact_tokens));
+        if !force
+            && threshold.is_none_or(|limit| estimate_with(&state.history, self.part_tokens) < limit)
+        {
+            return None;
+        }
+        let (from, to) = cut_with(&state.history, self.keep)?;
+        let from_u32 = u32::try_from(from).ok()?;
+        let to_u32 = u32::try_from(to).ok()?;
+        let request = Request {
+            model: state
+                .pin
+                .as_ref()
+                .map(|p| p.model.clone())
+                .unwrap_or_default(),
+            messages: vec![
+                Message {
+                    role: Role::System,
+                    content: self.system_prompt.clone(),
+                    parts: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    name: None,
+                    source: None,
+                    opaque: None,
+                },
+                Message {
+                    role: Role::User,
+                    content: transcript(&state.history[from..to]),
+                    parts: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    name: None,
+                    source: None,
+                    opaque: None,
+                },
+            ],
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+        };
+        Some(CompactionPlan {
+            from: from_u32,
+            to: to_u32,
+            request,
+        })
+    }
+
+    fn summarize<'a>(
+        &'a self,
+        req: Request,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Response, ModelError>> + Send + 'a>> {
+        Box::pin(self.model.complete(req))
+    }
+
+    fn finish(&self, response: &Response) -> Vec<Message> {
+        vec![Message {
+            role: Role::User,
+            content: format!("{}{}", self.summary_prefix, response.text),
+            parts: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+            source: Some("compact".into()),
+            opaque: None,
+        }]
+    }
+}
+
 /// Rough token count: four bytes per token, plus one per message, plus a
 /// fixed cost and metadata length for each attachment part.
 pub fn estimate(history: &[Message]) -> u64 {
+    estimate_with(history, PART_TOKENS)
+}
+
+pub fn estimate_with(history: &[Message], part_tokens: u64) -> u64 {
     history.iter().fold(0u64, |n, message| {
         let text = u64::try_from(message.content.len()).unwrap_or(u64::MAX) / 4;
         let parts = message.parts.iter().fold(0u64, |n, part| {
-            n.saturating_add(PART_TOKENS)
+            n.saturating_add(part_tokens)
                 .saturating_add(part_meta_tokens(part))
         });
         n.saturating_add(text)
@@ -61,11 +217,15 @@ fn part_meta_tokens(part: &Part) -> u64 {
 /// Range to replace. Leading system messages stay. `None` when fewer than two
 /// messages would be summarised.
 pub fn cut(history: &[Message]) -> Option<(usize, usize)> {
+    cut_with(history, KEEP)
+}
+
+pub fn cut_with(history: &[Message], keep: usize) -> Option<(usize, usize)> {
     let from = history
         .iter()
         .take_while(|message| message.role == Role::System)
         .count();
-    let mut to = history.len().saturating_sub(KEEP);
+    let mut to = history.len().saturating_sub(keep);
     while to > from
         && history
             .get(to)
@@ -110,7 +270,22 @@ fn part_mark(part: &Part) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PartKind;
+    use crate::{FinishReason, PartKind, Pin, RunId};
+
+    struct FixedModel;
+
+    impl ModelProvider for FixedModel {
+        async fn complete(&self, _: Request) -> Result<Response, ModelError> {
+            Ok(Response {
+                text: "summary text".into(),
+                tool_calls: Vec::new(),
+                finish: FinishReason::Stop,
+                usage: Usage::default(),
+                opaque: None,
+                source: None,
+            })
+        }
+    }
 
     fn msg(role: Role, content: &str, parts: Vec<Part>) -> Message {
         Message {
@@ -136,6 +311,31 @@ mod tests {
         }
     }
 
+    fn state_with(count: usize, compact_tokens: Option<u64>) -> RunState {
+        let mut s = RunState::new(RunId::new("r1"));
+        s.pin = Some(Pin {
+            schema: 1,
+            instructions: String::new(),
+            model: "demo".into(),
+            max_turns: 4,
+            max_repairs: 1,
+            max_tokens: None,
+            budget_tokens: None,
+            temperature: None,
+            tools: Default::default(),
+            max_child_depth: None,
+            max_children: None,
+            max_repeat_calls: None,
+            max_model_attempts: None,
+            fallback_models: Vec::new(),
+            compact_tokens,
+        });
+        s.history = (0..count)
+            .map(|i| msg(Role::User, &format!("msg {i} {}", "x".repeat(20)), vec![]))
+            .collect();
+        s
+    }
+
     #[test]
     fn estimate_and_transcript_handle_an_image_part() {
         let history = vec![
@@ -145,9 +345,56 @@ mod tests {
         ];
         let text_only = estimate(&[msg(Role::User, "look", Vec::new())]);
         assert!(estimate(&history) > text_only + PART_TOKENS);
+        assert_eq!(estimate_with(&history, 0) + PART_TOKENS, estimate(&history));
         let out = transcript(&history);
         assert!(out.contains("[image image/png blob:cat]"));
         assert!(out.contains("user: look"));
         assert!(!out.contains("png-bytes"));
+    }
+
+    #[test]
+    fn sliding_compactor_respects_custom_settings_and_force() {
+        let state = state_with(6, None);
+        let default = SlidingCompactor::new(FixedModel);
+        assert!(default.plan(&state, false).is_none());
+        assert!(default.plan(&state, true).is_none());
+
+        let custom = SlidingCompactor::new(FixedModel)
+            .with_threshold(1)
+            .with_keep(2)
+            .with_part_tokens(10)
+            .with_system_prompt("custom prompt")
+            .with_summary_prefix("PREFIX: ");
+        let plan = custom.plan(&state, false).expect("plan");
+        assert_eq!((plan.from, plan.to), (0, 4));
+        assert_eq!(plan.request.model, "demo");
+        assert_eq!(plan.request.messages[0].content, "custom prompt");
+        assert!(plan.request.messages[1].content.contains("msg 0"));
+        assert!(!plan.request.messages[1].content.contains("msg 4"));
+
+        let forced = SlidingCompactor::new(FixedModel).with_keep(2);
+        assert!(forced.plan(&state, false).is_none());
+        let plan = forced.plan(&state, true).expect("forced plan");
+        assert_eq!((plan.from, plan.to), (0, 4));
+
+        let response = Response {
+            text: "facts".into(),
+            tool_calls: Vec::new(),
+            finish: FinishReason::Stop,
+            usage: Usage::default(),
+            opaque: None,
+            source: None,
+        };
+        let finished = custom.finish(&response);
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].content, "PREFIX: facts");
+        assert_eq!(finished[0].source.as_deref(), Some("compact"));
+    }
+
+    #[test]
+    fn no_compact_plans_nothing() {
+        let state = state_with(10, Some(1));
+        assert!(NoCompact.plan(&state, false).is_none());
+        assert!(NoCompact.plan(&state, true).is_none());
     }
 }

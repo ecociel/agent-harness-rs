@@ -10,8 +10,8 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use ecociel_agent_harness::{
-    Compactor, HookList, Input, ModelError, Outcome, Part, PartKind, Request, Response, Role,
-    RunId, RunInput, ToolRegistry,
+    HookList, Input, ModelError, ModelProvider, Outcome, Part, PartKind, Request, Response, Role,
+    RunId, RunInput, SlidingCompactor, ToolRegistry,
 };
 
 fn main() {
@@ -29,8 +29,8 @@ fn main() {
         support::Queue::new(vec![support::reply("done")]),
         ToolRegistry::new(),
         HookList::new(),
-    );
-    agent.compactor = Box::new(Summarize(saw.clone()));
+    )
+    .with_compactor(SlidingCompactor::new(Summarize(saw.clone())));
     let Outcome::Done(done) = support::poll(agent.run(&input)).unwrap() else {
         panic!("run did not finish");
     };
@@ -75,26 +75,21 @@ fn history() -> Vec<ecociel_agent_harness::Message> {
 
 struct Summarize(Arc<Mutex<String>>);
 
-impl Compactor for Summarize {
-    fn summarize<'a>(
-        &'a self,
-        req: Request,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Response, ModelError>> + Send + 'a>,
-    > {
+impl ModelProvider for Summarize {
+    async fn complete(&self, req: Request) -> Result<Response, ModelError> {
         *self.0.lock().unwrap() = req
             .messages
             .iter()
             .map(|message| message.content.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        Box::pin(std::future::ready(Ok(Response {
+        Ok(Response {
             text: "pdf note and later questions".into(),
             tool_calls: Vec::new(),
             finish: ecociel_agent_harness::FinishReason::Stop,
             usage: support::tokens(4, 1),
             opaque: None,
             source: None,
-        })))
+        })
     }
 }

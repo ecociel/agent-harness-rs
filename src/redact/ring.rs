@@ -1,6 +1,6 @@
 //! Hold-back for one text stream. `push` and `finish` use [`super::select_in`].
 
-use super::{Class, Finders, RedactError, Source, select_in};
+use super::{Class, Finders, RedactError, RuleSet, Source, select_in};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Piece {
@@ -16,6 +16,7 @@ pub enum Piece {
 pub struct Ring {
     buf: String,
     carry: String,
+    rules: RuleSet,
     finders: Option<Finders>,
     bound: usize,
     open: Option<Open>,
@@ -35,25 +36,33 @@ struct Adj {
 
 impl Ring {
     pub fn new() -> Self {
-        Self::with(None)
+        Self::with(RuleSet::universal(), None)
     }
 
     pub fn with_finders(finders: Finders) -> Self {
-        Self::with(Some(finders))
+        Self::with(RuleSet::universal(), Some(finders))
     }
 
-    fn with(finders: Option<Finders>) -> Self {
-        let rules = super::PATTERNS
-            .iter()
-            .filter_map(|spec| spec.max_bytes)
-            .max()
-            .unwrap_or(1);
-        let terms = finders.as_ref().map(Finders::hold_bytes).unwrap_or(0);
+    pub fn with_rules(mut self, rules: RuleSet) -> Self {
+        self.rules = rules;
+        self.bound = compute_bound(self.rules, self.finders.as_ref());
+        self
+    }
+
+    pub fn with_swiss(mut self) -> Self {
+        self.rules = self.rules.with_swiss();
+        self.bound = compute_bound(self.rules, self.finders.as_ref());
+        self
+    }
+
+    fn with(rules: RuleSet, finders: Option<Finders>) -> Self {
+        let bound = compute_bound(rules, finders.as_ref());
         Self {
             buf: String::new(),
             carry: String::new(),
+            rules,
             finders,
-            bound: rules.max(terms).max(1),
+            bound,
             open: None,
         }
     }
@@ -127,7 +136,7 @@ impl Ring {
         let text = format!("{}{}", self.carry, self.buf);
         let mut out = Vec::new();
         let mut hide = 0;
-        for hit in select_in(&text, self.finders.as_ref())? {
+        for hit in select_in(&text, self.rules, self.finders.as_ref())? {
             if hit.start < prefix && hit.end > prefix {
                 hide = hide.max(hit.end - prefix);
             } else if hit.end > prefix && hit.start >= prefix {
@@ -227,6 +236,12 @@ impl Default for Ring {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn compute_bound(rules: RuleSet, finders: Option<&Finders>) -> usize {
+    let rules = rules.max_bytes();
+    let terms = finders.map(Finders::hold_bytes).unwrap_or(0);
+    rules.max(terms).max(1)
 }
 
 fn open_tail(hit: &Adj, len: usize, bound: usize) -> Option<Class> {
@@ -388,22 +403,26 @@ mod tests {
         out
     }
 
-    fn want(input: &str, finders: Option<&Finders>) -> String {
-        match finders {
-            Some(finders) => finders.redact(input).unwrap().text,
-            None => redact(input).unwrap().text,
-        }
+    fn want(input: &str, rules: RuleSet, finders: Option<&Finders>) -> String {
+        super::super::apply_text(input, rules, finders)
+            .unwrap()
+            .text
     }
 
-    fn ring_for(finders: Option<&Finders>) -> Ring {
-        match finders {
+    fn ring_for(rules: RuleSet, finders: Option<&Finders>) -> Ring {
+        let ring = match finders {
             Some(finders) => Ring::with_finders(finders.clone()),
             None => Ring::new(),
-        }
+        };
+        ring.with_rules(rules)
     }
 
     fn assert_input(input: &str, finders: Option<&Finders>) {
-        let expected = want(input, finders);
+        assert_input_with(input, RuleSet::universal(), finders);
+    }
+
+    fn assert_input_with(input: &str, rules: RuleSet, finders: Option<&Finders>) {
+        let expected = want(input, rules, finders);
         let mut chars = Vec::new();
         let mut rest = input;
         while let Some(ch) = rest.chars().next() {
@@ -412,7 +431,7 @@ mod tests {
             rest = &rest[len..];
         }
         assert_eq!(
-            render(&mut ring_for(finders), &chars),
+            render(&mut ring_for(rules, finders), &chars),
             expected,
             "chars {input}"
         );
@@ -422,7 +441,7 @@ mod tests {
             }
             let parts = [&input[..index], &input[index..]];
             assert_eq!(
-                render(&mut ring_for(finders), &parts),
+                render(&mut ring_for(rules, finders), &parts),
                 expected,
                 "cut {index} {input}"
             );
@@ -433,10 +452,8 @@ mod tests {
     fn every_split_matches_one_shot() {
         let cases = [
             "mail me at a@b.ch",
-            "call +41 79 123 45 67 now",
             "card 4111 1111 1111 1111 ok",
             "iban CH93 0076 2011 6238 5295 7",
-            "ahv 756.1234.5678.97",
             "key sk-1234567890abcdef",
             "id AKIAIOSFODNN7EXAMPLE",
             "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -452,6 +469,15 @@ mod tests {
         ];
         for case in cases {
             assert_input(case, None);
+        }
+        let swiss_cases = [
+            "call +41 79 123 45 67 now",
+            "ahv 756.1234.5678.97",
+            "mein passwort: hunter2",
+        ];
+        for case in swiss_cases {
+            assert_eq!(render(&mut Ring::new(), &[case]), case);
+            assert_input_with(case, RuleSet::swiss(), None);
         }
         let finders = Finders::new(&[
             Term::new("Anna Müller", "person"),
@@ -562,6 +588,13 @@ mod tests {
         let key = format!("sk-{}", "a".repeat(256));
         assert_eq!(redact(&key).unwrap().text, "[redacted:api_key]");
         assert!(key.len() <= Ring::new().bound());
+        let passwort = format!("passwort{spaces}is{spaces}{}", "\u{1F600}".repeat(128));
+        assert_eq!(
+            RuleSet::swiss().redact(&passwort).unwrap().text,
+            "[redacted:password]"
+        );
+        assert!(passwort.len() <= Ring::new().with_swiss().bound());
+        assert_input_with(&passwort, RuleSet::swiss(), None);
     }
 
     #[test]

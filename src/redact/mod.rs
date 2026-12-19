@@ -109,13 +109,72 @@ pub(crate) struct Hit {
     pub(crate) source: Source,
 }
 
-/// Rewrites credentials and PII in `text`.
-pub fn redact(text: &str) -> Result<Redacted, RedactError> {
-    apply_text(text, None)
+/// Selects which built-in rule packs are active.
+///
+/// The default is universal rules (credentials, email, IBAN, card). Regional
+/// packs such as Swiss/DACH (`AHV`, Swiss phone numbers, German `passwort`)
+/// are opt-in via [`RuleSet::swiss`] or [`RuleSet::with_swiss`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuleSet {
+    swiss: bool,
 }
 
-pub(crate) fn apply_text(text: &str, finders: Option<&Finders>) -> Result<Redacted, RedactError> {
-    let hits = select_in(text, finders)?;
+impl RuleSet {
+    pub const fn universal() -> Self {
+        Self { swiss: false }
+    }
+
+    pub const fn swiss() -> Self {
+        Self { swiss: true }
+    }
+
+    pub const fn with_swiss(mut self) -> Self {
+        self.swiss = true;
+        self
+    }
+
+    pub const fn has_swiss(self) -> bool {
+        self.swiss
+    }
+
+    pub fn redact(self, text: &str) -> Result<Redacted, RedactError> {
+        apply_text(text, self, None)
+    }
+
+    pub fn redact_json(self, value: &mut Value) -> Result<(), RedactError> {
+        apply_json(value, self, None)
+    }
+
+    pub(crate) fn max_bytes(self) -> usize {
+        let universal = UNIVERSAL_PATTERNS
+            .iter()
+            .filter_map(|spec| spec.max_bytes)
+            .max()
+            .unwrap_or(1);
+        if self.swiss {
+            let swiss = SWISS_PATTERNS
+                .iter()
+                .filter_map(|spec| spec.max_bytes)
+                .max()
+                .unwrap_or(1);
+            universal.max(swiss)
+        } else {
+            universal
+        }
+    }
+}
+
+/// Rewrites credentials and PII in `text` using the universal rule set.
+pub fn redact(text: &str) -> Result<Redacted, RedactError> {
+    RuleSet::universal().redact(text)
+}
+
+pub(crate) fn apply_text(
+    text: &str,
+    rule_set: RuleSet,
+    finders: Option<&Finders>,
+) -> Result<Redacted, RedactError> {
+    let hits = select_in(text, rule_set, finders)?;
     let pieces: Vec<String> = hits
         .iter()
         .map(|hit| format!("[redacted:{}]", hit.name()))
@@ -123,37 +182,46 @@ pub(crate) fn apply_text(text: &str, finders: Option<&Finders>) -> Result<Redact
     Ok(splice(text, &hits, &pieces))
 }
 
-/// Rewrites strings, object keys, and the decimal text of numbers in `value`.
+/// Rewrites strings, object keys, and the decimal text of numbers in `value`
+/// using the universal rule set.
 ///
 /// On error `value` is unchanged, so a failure cannot publish a half-redacted tree.
 pub fn redact_json(value: &mut Value) -> Result<(), RedactError> {
-    apply_json(value, None)
+    RuleSet::universal().redact_json(value)
 }
 
-pub(crate) fn apply_json(value: &mut Value, finders: Option<&Finders>) -> Result<(), RedactError> {
+pub(crate) fn apply_json(
+    value: &mut Value,
+    rule_set: RuleSet,
+    finders: Option<&Finders>,
+) -> Result<(), RedactError> {
     let mut copy = value.clone();
-    walk(&mut copy, finders)?;
+    walk(&mut copy, rule_set, finders)?;
     *value = copy;
     Ok(())
 }
 
-fn walk(value: &mut Value, finders: Option<&Finders>) -> Result<(), RedactError> {
-    if let Some(text) = matched_number(value, finders)? {
+fn walk(
+    value: &mut Value,
+    rule_set: RuleSet,
+    finders: Option<&Finders>,
+) -> Result<(), RedactError> {
+    if let Some(text) = matched_number(value, rule_set, finders)? {
         *value = Value::String(text);
         return Ok(());
     }
     match value {
-        Value::String(text) => *text = apply_text(text, finders)?.text,
+        Value::String(text) => *text = apply_text(text, rule_set, finders)?.text,
         Value::Array(items) => {
             for item in items {
-                walk(item, finders)?;
+                walk(item, rule_set, finders)?;
             }
         }
         Value::Object(map) => {
             let old = std::mem::take(map);
             for (key, mut child) in old {
-                walk(&mut child, finders)?;
-                let key = apply_text(&key, finders)?.text;
+                walk(&mut child, rule_set, finders)?;
+                let key = apply_text(&key, rule_set, finders)?.text;
                 if map.contains_key(&key) {
                     return Err(RedactError::DuplicateKey { key });
                 }
@@ -165,11 +233,15 @@ fn walk(value: &mut Value, finders: Option<&Finders>) -> Result<(), RedactError>
     Ok(())
 }
 
-fn matched_number(value: &Value, finders: Option<&Finders>) -> Result<Option<String>, RedactError> {
+fn matched_number(
+    value: &Value,
+    rule_set: RuleSet,
+    finders: Option<&Finders>,
+) -> Result<Option<String>, RedactError> {
     let Some(number) = value.as_number() else {
         return Ok(None);
     };
-    let redacted = apply_text(&number.to_string(), finders)?;
+    let redacted = apply_text(&number.to_string(), rule_set, finders)?;
     if redacted.rules.is_empty() {
         Ok(None)
     } else {
@@ -177,20 +249,31 @@ fn matched_number(value: &Value, finders: Option<&Finders>) -> Result<Option<Str
     }
 }
 
-fn rules() -> Result<&'static [Rule], RedactError> {
+fn universal_rules() -> Result<&'static [Rule], RedactError> {
     static RULES: OnceLock<Result<Vec<Rule>, String>> = OnceLock::new();
-    match RULES.get_or_init(compile) {
+    match RULES.get_or_init(|| compile(UNIVERSAL_PATTERNS)) {
         Ok(rules) => Ok(rules),
         Err(detail) => Err(RedactError::Rule {
-            name: "builtin",
+            name: "universal",
             detail: detail.clone(),
         }),
     }
 }
 
-fn compile() -> Result<Vec<Rule>, String> {
+fn swiss_rules() -> Result<&'static [Rule], RedactError> {
+    static RULES: OnceLock<Result<Vec<Rule>, String>> = OnceLock::new();
+    match RULES.get_or_init(|| compile(SWISS_PATTERNS)) {
+        Ok(rules) => Ok(rules),
+        Err(detail) => Err(RedactError::Rule {
+            name: "swiss",
+            detail: detail.clone(),
+        }),
+    }
+}
+
+fn compile(specs: &[Spec]) -> Result<Vec<Rule>, String> {
     let mut out = Vec::new();
-    for spec in PATTERNS {
+    for spec in specs {
         // `\S` stays in Unicode mode. The regex crate rejects `(?-u:\S)` on `&str`.
         let pattern =
             Regex::new(spec.pattern).map_err(|err| format!("{}: {err}", spec.class.name()))?;
@@ -203,9 +286,8 @@ fn compile() -> Result<Vec<Rule>, String> {
     Ok(out)
 }
 
-pub(crate) fn select_in(text: &str, finders: Option<&Finders>) -> Result<Vec<Hit>, RedactError> {
-    let mut found = Vec::new();
-    for rule in rules()? {
+fn collect_hits(text: &str, rules: &[Rule], found: &mut Vec<Hit>) {
+    for rule in rules {
         for hit in rule.pattern.find_iter(text) {
             if hit.start() == hit.end() || !(rule.check)(hit.as_str()) {
                 continue;
@@ -216,6 +298,18 @@ pub(crate) fn select_in(text: &str, finders: Option<&Finders>) -> Result<Vec<Hit
                 source: Source::Rule(rule.class),
             });
         }
+    }
+}
+
+pub(crate) fn select_in(
+    text: &str,
+    rule_set: RuleSet,
+    finders: Option<&Finders>,
+) -> Result<Vec<Hit>, RedactError> {
+    let mut found = Vec::new();
+    collect_hits(text, universal_rules()?, &mut found);
+    if rule_set.swiss {
+        collect_hits(text, swiss_rules()?, &mut found);
     }
     if let Some(finders) = finders {
         found.extend(finders.hits(text));
@@ -353,7 +447,7 @@ struct Spec {
     max_bytes: Option<usize>,
 }
 
-const PATTERNS: &[Spec] = &[
+const UNIVERSAL_PATTERNS: &[Spec] = &[
     Spec {
         class: Class::Card,
         pattern: r"\b[0-9](?:[ -]?[0-9]){12,15}\b",
@@ -405,7 +499,7 @@ const PATTERNS: &[Spec] = &[
     Spec {
         class: Class::Password,
         // 8*4 keyword, 16*4 spaces, 2*4 separator, 16*4 spaces, 128*4 non-space.
-        pattern: r"(?i)\b(?:password|passwort|pwd)\s{0,16}(?:[:=]|\bis\b)\s{0,16}\S{1,128}",
+        pattern: r"(?i)\b(?:password|pwd)\s{0,16}(?:[:=]|\bis\b)\s{0,16}\S{1,128}",
         check: yes,
         max_bytes: Some(680),
     },
@@ -420,6 +514,16 @@ const PATTERNS: &[Spec] = &[
         pattern: r"\b[A-Z]{2}[0-9]{2}(?: ?[A-Z0-9]{4}){3,7}(?: ?[A-Z0-9]{1,3})?\b",
         check: iban_ok,
         max_bytes: Some(43),
+    },
+];
+
+const SWISS_PATTERNS: &[Spec] = &[
+    Spec {
+        class: Class::Password,
+        // 8*4 keyword, 16*4 spaces, 2*4 separator, 16*4 spaces, 128*4 non-space.
+        pattern: r"(?i)\bpasswort\s{0,16}(?:[:=]|\bis\b)\s{0,16}\S{1,128}",
+        check: yes,
+        max_bytes: Some(680),
     },
     Spec {
         class: Class::Ahv,
@@ -443,17 +547,15 @@ mod tests {
         redact(input).unwrap().text
     }
 
+    fn swiss_text(input: &str) -> String {
+        RuleSet::swiss().redact(input).unwrap().text
+    }
+
     #[test]
-    fn rules_from_the_go_guard() {
+    fn universal_rules_match_credentials_and_global_pii() {
         let cases = [
             ("hello", "hello"),
             ("mail me at a@b.ch", "mail me at [redacted:email]"),
-            ("call +41 79 123 45 67 now", "call [redacted:phone] now"),
-            ("call +41791234567 now", "call [redacted:phone] now"),
-            ("call 0041 79 123 45 67 now", "call [redacted:phone] now"),
-            ("call 079 123 45 67 now", "call [redacted:phone] now"),
-            ("call 044 123 45 67 now", "call [redacted:phone] now"),
-            ("call 0041791234564 now", "call [redacted:phone] now"),
             (
                 "order 20240131 of 1234567890",
                 "order 20240131 of 1234567890",
@@ -464,12 +566,10 @@ mod tests {
             ),
             ("card 4111 1111 1111 1111 ok", "card [redacted:card] ok"),
             ("iban CH93 0076 2011 6238 5295 7", "iban [redacted:iban]"),
-            ("ahv 756.1234.5678.97", "ahv [redacted:ahv]"),
-            ("ahv 7561234567897", "ahv [redacted:ahv]"),
-            ("ahv 756 1234 5678 97", "ahv [redacted:ahv]"),
             ("key sk-1234567890abcdef", "key [redacted:api_key]"),
             ("-----BEGIN RSA PRIVATE KEY-----", "[redacted:private_key]"),
             ("my password: hunter2", "my [redacted:password]"),
+            ("my pwd=hunter2", "my [redacted:password]"),
             ("id AKIAIOSFODNN7EXAMPLE", "id [redacted:aws_key]"),
             (
                 "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -495,12 +595,37 @@ mod tests {
     }
 
     #[test]
+    fn swiss_pack_is_opt_in_for_ahv_phone_and_passwort() {
+        let swiss_cases = [
+            ("call +41 79 123 45 67 now", "call [redacted:phone] now"),
+            ("call +41791234567 now", "call [redacted:phone] now"),
+            ("call 0041 79 123 45 67 now", "call [redacted:phone] now"),
+            ("call 079 123 45 67 now", "call [redacted:phone] now"),
+            ("call 044 123 45 67 now", "call [redacted:phone] now"),
+            ("ahv 756.1234.5678.97", "ahv [redacted:ahv]"),
+            ("ahv 7561234567897", "ahv [redacted:ahv]"),
+            ("ahv 756 1234 5678 97", "ahv [redacted:ahv]"),
+            ("mein passwort: hunter2", "mein [redacted:password]"),
+        ];
+        for (input, want) in swiss_cases {
+            assert_eq!(text(input), input, "universal must ignore {input}");
+            assert_eq!(swiss_text(input), want, "swiss must redact {input}");
+        }
+        assert_eq!(text("call 0041791234564 now"), "call [redacted:card] now");
+        assert_eq!(
+            swiss_text("call 0041791234564 now"),
+            "call [redacted:phone] now"
+        );
+        assert_eq!(
+            swiss_text("mail me at a@b.ch"),
+            "mail me at [redacted:email]"
+        );
+    }
+
+    #[test]
     fn checksums_drop_lookalikes() {
         let cases = [
             ("card 4111 1111 1111 1112 ok", "card 4111 1111 1111 1112 ok"),
-            ("ahv 756.1234.5678.98", "ahv 756.1234.5678.98"),
-            ("ahv 7561234567898", "ahv 7561234567898"),
-            ("ahv 756 1234 5678 98", "ahv 756 1234 5678 98"),
             (
                 "iban CH00 0076 2011 6238 5295 7",
                 "iban CH00 0076 2011 6238 5295 7",
@@ -508,6 +633,14 @@ mod tests {
         ];
         for (input, want) in cases {
             assert_eq!(text(input), want, "{input}");
+        }
+        let swiss_cases = [
+            ("ahv 756.1234.5678.98", "ahv 756.1234.5678.98"),
+            ("ahv 7561234567898", "ahv 7561234567898"),
+            ("ahv 756 1234 5678 98", "ahv 756 1234 5678 98"),
+        ];
+        for (input, want) in swiss_cases {
+            assert_eq!(swiss_text(input), want, "{input}");
         }
     }
 
