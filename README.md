@@ -98,4 +98,3 @@ Run either command to get started.
 
 Minimum supported Rust is 1.88.
 The license is MIT.
-State transitions are documented in [docs/state-machine.md](https://github.com/ecociel/agent-harness-rs/blob/main/docs/state-machine.md).
