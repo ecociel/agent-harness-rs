@@ -14,10 +14,8 @@
 #[path = "support/mod.rs"]
 mod support;
 
-use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::task::Poll;
 
 use ecociel_agent_harness::{
     Agent, CallId, Decision, DenyTainted, Effect, Event, Gate, HookFuture, Hooks, IdemKey, Journal,
@@ -349,16 +347,7 @@ impl Hooks for AsyncVerifier {
         output: &'a str,
     ) -> HookFuture<'a, Option<Verdict>> {
         Box::pin(async move {
-            let mut yielded = false;
-            poll_fn(|cx| {
-                if yielded {
-                    return Poll::Ready(());
-                }
-                yielded = true;
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            })
-            .await;
+            support::yield_once().await;
             self.0.fetch_add(1, Ordering::Relaxed);
             let parsed: Value = serde_json::from_str(output).expect("schema hook validated JSON");
             if parsed.get("status").and_then(Value::as_str) == Some("ok") {

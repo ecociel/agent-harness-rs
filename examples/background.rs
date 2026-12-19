@@ -57,8 +57,26 @@ fn main() {
         .insert(START_BACKGROUND.into(), "builtin".into());
 
     let mut tools = ToolRegistry::new();
-    tools.add(Box::new(Checkpoint::new())).unwrap();
-    tools.add(Box::new(AwaitChild::new())).unwrap();
+    tools
+        .add(Box::new(StaticTool::new(
+            "checkpoint",
+            "Request steering input.",
+            json!({"type": "object", "properties": {}}),
+            "checkpoint",
+        )))
+        .unwrap();
+    tools
+        .add(Box::new(StaticTool::new(
+            "await_child",
+            "Park the parent until the named child completes.",
+            json!({
+                "type": "object",
+                "required": ["child"],
+                "properties": { "child": { "type": "string" } }
+            }),
+            "waited",
+        )))
+        .unwrap();
 
     let model = support::Script::new(
         vec![spawn, parent_wait, child_pause, child_done, parent_final]
@@ -266,27 +284,34 @@ impl Hooks for WaitOnChild {
     }
 }
 
-struct Checkpoint {
+struct StaticTool {
     spec: ToolSpec,
+    reply: &'static str,
 }
 
-impl Checkpoint {
-    fn new() -> Self {
+impl StaticTool {
+    fn new(
+        name: &str,
+        description: &str,
+        parameters: serde_json::Value,
+        reply: &'static str,
+    ) -> Self {
         Self {
             spec: ToolSpec {
-                name: "checkpoint".into(),
-                description: "Request steering input.".into(),
-                parameters: Some(json!({"type": "object", "properties": {}})),
+                name: name.into(),
+                description: description.into(),
+                parameters: Some(parameters),
                 risk: Risk::Read,
                 effect: Effect::Read,
                 reveal: RevealPaths::default(),
                 untrusted: false,
             },
+            reply,
         }
     }
 }
 
-impl Tool for Checkpoint {
+impl Tool for StaticTool {
     fn spec(&self) -> &ToolSpec {
         &self.spec
     }
@@ -298,46 +323,6 @@ impl Tool for Checkpoint {
         _args: &'a serde_json::Value,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send + 'a>>
     {
-        Box::pin(std::future::ready(Ok("checkpoint".into())))
-    }
-}
-
-struct AwaitChild {
-    spec: ToolSpec,
-}
-
-impl AwaitChild {
-    fn new() -> Self {
-        Self {
-            spec: ToolSpec {
-                name: "await_child".into(),
-                description: "Park the parent until the named child completes.".into(),
-                parameters: Some(json!({
-                    "type": "object",
-                    "required": ["child"],
-                    "properties": { "child": { "type": "string" } }
-                })),
-                risk: Risk::Read,
-                effect: Effect::Read,
-                reveal: RevealPaths::default(),
-                untrusted: false,
-            },
-        }
-    }
-}
-
-impl Tool for AwaitChild {
-    fn spec(&self) -> &ToolSpec {
-        &self.spec
-    }
-
-    fn call<'a>(
-        &'a self,
-        _call: &'a CallId,
-        _key: &'a IdemKey,
-        _args: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send + 'a>>
-    {
-        Box::pin(std::future::ready(Ok("waited".into())))
+        Box::pin(std::future::ready(Ok(self.reply.into())))
     }
 }

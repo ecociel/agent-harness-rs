@@ -264,10 +264,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             wait: wait.clone(),
             signal: signal.clone(),
         };
-        if let Some(open) = state.waits.iter().find(|w| w.id() == wait)
-            && legal(state.state, &event)
-        {
-            if !crate::fold::accepts_resolution(open, &signal.resolution) {
+        if state.waits.iter().any(|w| w.id() == wait) && legal(state.state, &event) {
+            if !still_legal(&state, std::slice::from_ref(&event), self.clock.now()) {
                 return Err(crate::HarnessError::StaleSignal);
             }
             let (epoch, key) = (state.epoch, wait_key(run, wait));
@@ -493,7 +491,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                         continue;
                     }
                     Err(WriteError::Conflict(s, _)) => {
-                        state = self.sync(*s).await?;
+                        state = *s;
                         continue;
                     }
                     Err(err) => return Err(err.into_harness()),
@@ -516,7 +514,11 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                                 state = next_state;
                                 continue;
                             }
-                            Err(WriteError::Idempotency(s)) | Err(WriteError::Conflict(s, _)) => {
+                            Err(WriteError::Conflict(s, _)) => {
+                                state = *s;
+                                continue;
+                            }
+                            Err(WriteError::Idempotency(s)) => {
                                 state = self.sync(*s).await?;
                                 continue;
                             }
@@ -539,7 +541,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 }
                 step => match self.act(state, step, epoch, input).await {
                     Ok(next_state) => state = next_state,
-                    Err(WriteError::Conflict(s, _)) => state = self.sync(*s).await?,
+                    Err(WriteError::Conflict(s, _)) => state = *s,
                     Err(err) => return Err(err.into_harness()),
                 },
             }
@@ -1067,26 +1069,23 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         self.execute_one(state, epoch, id, call, effect).await
     }
 
-    async fn execute_reads(
-        &mut self,
-        state: RunState,
-        epoch: Epoch,
+    async fn collect_read_batch(
+        &self,
+        state: &RunState,
         first: ToolCall,
         rest: &[CallId],
-    ) -> Result<RunState, WriteError> {
+    ) -> Result<Vec<ToolCall>, WriteError> {
         let mut batch = vec![first];
-        // An untrusted read can set `state.tainted` on completion, so later calls
-        // must re-check `before_tool` against the tainted state on the next step.
-        let mut stop_for_taint = !state.tainted
+        if !state.tainted
             && self
                 .tools
                 .get(&batch[0].name)
-                .is_some_and(|tool| tool.spec().untrusted);
+                .is_some_and(|tool| tool.spec().untrusted)
+        {
+            return Ok(batch);
+        }
         for next_id in rest {
-            if stop_for_taint {
-                break;
-            }
-            let next_call = find_call(&state, next_id).map_err(WriteError::Other)?;
+            let next_call = find_call(state, next_id).map_err(WriteError::Other)?;
             if next_call.name == START_BACKGROUND {
                 break;
             }
@@ -1097,16 +1096,57 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             if spec.effect != Effect::Read {
                 break;
             }
-            let fresh = self.hooks.before_tool(&state, &next_call, Some(spec)).await;
-            if !matches!(gate_now(&state, next_id, fresh.as_ref()), GateNow::Run) {
+            let fresh = self.hooks.before_tool(state, &next_call, Some(spec)).await;
+            if !matches!(gate_now(state, next_id, fresh.as_ref()), GateNow::Run) {
                 break;
             }
-            if !state.tainted && spec.untrusted {
-                stop_for_taint = true;
-            }
+            let untrusted = spec.untrusted;
             batch.push(next_call);
+            if !state.tainted && untrusted {
+                break;
+            }
         }
+        Ok(batch)
+    }
 
+    async fn reveal_call(&self, call: &ToolCall) -> Option<serde_json::Value> {
+        let paths = self
+            .tools
+            .get(&call.name)
+            .map(|tool| tool.spec().reveal.clone())
+            .unwrap_or_default();
+        self.guard.reveal(&paths, &call.arguments).await.ok()
+    }
+
+    async fn finish_tool_call(
+        &self,
+        state: &RunState,
+        call: ToolCall,
+        mut outcome: ToolOutcome,
+        allow_untrusted: bool,
+    ) -> Event {
+        self.hooks.after_tool(state, &call, &mut outcome).await;
+        let untrusted = allow_untrusted
+            && matches!(outcome, ToolOutcome::Ok { .. })
+            && self
+                .tools
+                .get(&call.name)
+                .is_some_and(|tool| tool.spec().untrusted);
+        Event::ToolDone {
+            call: call.id,
+            outcome,
+            untrusted,
+        }
+    }
+
+    async fn execute_reads(
+        &mut self,
+        state: RunState,
+        epoch: Epoch,
+        first: ToolCall,
+        rest: &[CallId],
+    ) -> Result<RunState, WriteError> {
+        let batch = self.collect_read_batch(&state, first, rest).await?;
         let keys: Vec<IdemKey> = batch
             .iter()
             .map(|call| tool_key(&state.id, &call.id))
@@ -1127,12 +1167,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
 
         let mut revealed = Vec::with_capacity(batch.len());
         for call in &batch {
-            let paths = self
-                .tools
-                .get(&call.name)
-                .map(|tool| tool.spec().reveal.clone())
-                .unwrap_or_default();
-            revealed.push(self.guard.reveal(&paths, &call.arguments).await.ok());
+            revealed.push(self.reveal_call(call).await);
         }
 
         let mut futures = Vec::new();
@@ -1149,35 +1184,33 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 indices.push(i);
             }
         }
-        let results = join_all(futures).await;
-
-        let mut outcomes: Vec<ToolOutcome> = (0..batch.len())
-            .map(|_| ToolOutcome::Failed {
-                message: "reveal failed".into(),
-            })
-            .collect();
-        for (idx, result) in indices.into_iter().zip(results) {
-            outcomes[idx] = match result {
-                Ok(content) => ToolOutcome::Ok { content },
-                Err(err) => ToolOutcome::Failed {
-                    message: err.to_string(),
-                },
-            };
+        let mut results: Vec<Option<Result<String, crate::ToolError>>> =
+            (0..batch.len()).map(|_| None).collect();
+        for (idx, result) in indices.into_iter().zip(join_all(futures).await) {
+            results[idx] = Some(result);
         }
 
         let mut done = Vec::with_capacity(batch.len());
-        for (call, mut outcome) in batch.into_iter().zip(outcomes) {
-            self.hooks.after_tool(&state, &call, &mut outcome).await;
-            let untrusted = matches!(outcome, ToolOutcome::Ok { .. })
-                && self
-                    .tools
-                    .get(&call.name)
-                    .is_some_and(|tool| tool.spec().untrusted);
-            done.push(Event::ToolDone {
-                call: call.id,
-                outcome,
-                untrusted,
-            });
+        for (call, result) in batch.into_iter().zip(results) {
+            let (outcome, allow_untrusted) = match result {
+                Some(Ok(content)) => (ToolOutcome::Ok { content }, true),
+                Some(Err(err)) => (
+                    ToolOutcome::Failed {
+                        message: err.to_string(),
+                    },
+                    false,
+                ),
+                None => (
+                    ToolOutcome::Failed {
+                        message: "reveal failed".into(),
+                    },
+                    false,
+                ),
+            };
+            done.push(
+                self.finish_tool_call(&state, call, outcome, allow_untrusted)
+                    .await,
+            );
         }
         let done_key = step_key(&state.id, state.seq, EventKind::ToolDone);
         self.write_batch_step(state, epoch, done_key, &done).await
@@ -1198,57 +1231,31 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             key: key.clone(),
         };
         let state = self.record_step(state, epoch, started).await?;
-        let paths = self
-            .tools
-            .get(&call.name)
-            .map(|tool| tool.spec().reveal.clone())
-            .unwrap_or_default();
-        let args = match self.guard.reveal(&paths, &call.arguments).await {
-            Ok(args) => args,
-            Err(_) => {
-                let mut outcome = ToolOutcome::Failed {
-                    message: "reveal failed".into(),
-                };
-                self.hooks.after_tool(&state, &call, &mut outcome).await;
-                return self
-                    .record_step(
-                        state,
-                        epoch,
-                        Event::ToolDone {
-                            call: id,
-                            outcome,
-                            untrusted: false,
-                        },
-                    )
-                    .await;
-            }
-        };
-        let mut outcome = match self
-            .tools
-            .execute(&call.name, &id, &key, &call.arguments, &args)
-            .await
-        {
-            Ok(content) => ToolOutcome::Ok { content },
-            Err(err) => ToolOutcome::Failed {
-                message: err.to_string(),
-            },
-        };
-        self.hooks.after_tool(&state, &call, &mut outcome).await;
-        let untrusted = matches!(outcome, ToolOutcome::Ok { .. })
-            && self
+        let (outcome, allow_untrusted) = match self.reveal_call(&call).await {
+            Some(args) => match self
                 .tools
-                .get(&call.name)
-                .is_some_and(|tool| tool.spec().untrusted);
-        self.record_step(
-            state,
-            epoch,
-            Event::ToolDone {
-                call: id,
-                outcome,
-                untrusted,
+                .execute(&call.name, &id, &key, &call.arguments, &args)
+                .await
+            {
+                Ok(content) => (ToolOutcome::Ok { content }, true),
+                Err(err) => (
+                    ToolOutcome::Failed {
+                        message: err.to_string(),
+                    },
+                    false,
+                ),
             },
-        )
-        .await
+            None => (
+                ToolOutcome::Failed {
+                    message: "reveal failed".into(),
+                },
+                false,
+            ),
+        };
+        let done = self
+            .finish_tool_call(&state, call, outcome, allow_untrusted)
+            .await;
+        self.record_step(state, epoch, done).await
     }
 
     async fn execute_background(
@@ -5346,7 +5353,6 @@ mod tests {
                             barrier.order.lock().unwrap().push(label);
                             Poll::Ready(Ok(format!("res-{label}")))
                         } else {
-                            // Deliberately does NOT wake itself: deadlocks if polled serially.
                             Poll::Pending
                         }
                     } else if !second_yielded {

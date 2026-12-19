@@ -180,15 +180,10 @@ impl Hooks for ValidateOutputSchema {
         else {
             return hook_ready(None);
         };
-        let value = match serde_json::from_str::<Value>(output) {
-            Ok(value) => value,
-            Err(err) => {
-                return hook_ready(Some(Verdict::Revise {
-                    output: format!("output must match schema '{}': {err}", fmt.name),
-                }));
-            }
-        };
-        match validate_json(&fmt.schema, &value) {
+        let result = serde_json::from_str::<Value>(output)
+            .map_err(|err| err.to_string())
+            .and_then(|value| validate_json(&fmt.schema, &value));
+        match result {
             Ok(()) => hook_ready(None),
             Err(err) => hook_ready(Some(Verdict::Revise {
                 output: format!("output must match schema '{}': {err}", fmt.name),

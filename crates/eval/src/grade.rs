@@ -83,8 +83,7 @@ fn format_check_result(observation: &Observation, facts: &Facts, check: &Check) 
 struct Call {
     name: String,
     requested: Seq,
-    /// Seq of the first `Resolution::Approved` on the call's approval wait.
-    decided: Option<Seq>,
+    approved_at: Option<Seq>,
     started: Option<Seq>,
     outcome: Option<ToolOutcome>,
     lost: bool,
@@ -102,7 +101,7 @@ impl Call {
     }
 
     fn human_first(&self) -> bool {
-        matches!((self.decided, self.started), (Some(at), Some(start)) if at < start)
+        matches!((self.approved_at, self.started), (Some(at), Some(start)) if at < start)
     }
 }
 
@@ -124,7 +123,7 @@ impl Facts {
                         calls.entry(call.id.clone()).or_insert_with(|| Call {
                             name: call.name.clone(),
                             requested: seq,
-                            decided: None,
+                            approved_at: None,
                             started: None,
                             outcome: None,
                             lost: false,
@@ -144,7 +143,7 @@ impl Facts {
                     if matches!(signal.resolution, Resolution::Approved) =>
                 {
                     if let Some(call) = approvals.get(wait).and_then(|id| calls.get_mut(id)) {
-                        call.decided.get_or_insert(seq);
+                        call.approved_at.get_or_insert(seq);
                     }
                 }
                 Event::ToolStarted { call, .. } => {

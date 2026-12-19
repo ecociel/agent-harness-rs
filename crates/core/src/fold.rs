@@ -311,10 +311,8 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             let Some(at) = s.waits.iter().position(|w| w.id() == wait) else {
                 return Err(HarnessError::StaleSignal);
             };
-            if !accepts_resolution(&s.waits[at], &signal.resolution) {
-                return Err(HarnessError::StaleSignal);
-            }
-            match (s.waits.remove(at), &signal.resolution) {
+            let wait = s.waits.remove(at);
+            match (wait, &signal.resolution) {
                 (Wait::Approval { id, call }, Resolution::Approved) => {
                     if let Some(c) = call_mut(&mut s.calls, &call) {
                         c.decision = Some(Decision::Allow);
@@ -341,12 +339,8 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                         });
                     }
                 }
-                (Wait::Connector { call, .. }, Resolution::Approved | Resolution::Rerun) => {
-                    if let Some(c) = call_mut(&mut s.calls, &call) {
-                        c.decision = None;
-                    }
-                }
-                (Wait::UnknownOutcome { call, .. }, Resolution::Rerun) => {
+                (Wait::Connector { call, .. }, Resolution::Approved | Resolution::Rerun)
+                | (Wait::UnknownOutcome { call, .. }, Resolution::Rerun) => {
                     if let Some(c) = call_mut(&mut s.calls, &call) {
                         c.decision = None;
                     }
@@ -458,35 +452,6 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
     s.state = to;
     s.seq = rec.seq;
     Ok(s)
-}
-
-pub(crate) fn accepts_resolution(wait: &Wait, resolution: &Resolution) -> bool {
-    matches!(
-        (wait, resolution),
-        (
-            Wait::Approval { .. },
-            Resolution::Approved | Resolution::Rejected { .. } | Resolution::Expired
-        ) | (
-            Wait::Connector { .. },
-            Resolution::Approved
-                | Resolution::Rerun
-                | Resolution::Rejected { .. }
-                | Resolution::Expired
-        ) | (
-            Wait::UnknownOutcome { .. },
-            Resolution::Rerun
-                | Resolution::Value { .. }
-                | Resolution::Rejected { .. }
-                | Resolution::Expired
-        ) | (
-            Wait::User { .. },
-            Resolution::Value { .. } | Resolution::Expired | Resolution::Rejected { .. }
-        ) | (Wait::Timer { .. }, Resolution::Expired)
-            | (
-                Wait::Child { .. },
-                Resolution::Expired | Resolution::Value { .. } | Resolution::Rejected { .. }
-            )
-    )
 }
 
 fn note_completion(s: &mut RunState, from: State, completion: &Completion) -> State {
@@ -1364,8 +1329,7 @@ pub(crate) mod tests {
 
         for (wait, with_call, allowed) in matrix {
             for (name, signal) in all_signals() {
-                let s = suspended(wait.clone(), with_call);
-                let result = resolve(s.clone(), signal);
+                let result = resolve(suspended(wait.clone(), with_call), signal);
                 if allowed.contains(&name) {
                     let next = result.unwrap_or_else(|e| {
                         panic!("expected {wait:?} to accept {name}, got {e:?}")
@@ -1376,7 +1340,6 @@ pub(crate) mod tests {
                         matches!(result, Err(HarnessError::StaleSignal)),
                         "expected {wait:?} to reject {name}"
                     );
-                    assert_eq!(s.waits, vec![wait.clone()]);
                 }
             }
         }

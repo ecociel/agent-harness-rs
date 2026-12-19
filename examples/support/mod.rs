@@ -237,3 +237,16 @@ pub fn bare_agent<M>(
         .with_tools(tools)
         .with_hooks(hooks)
 }
+
+pub async fn yield_once() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if yielded {
+            return std::task::Poll::Ready(());
+        }
+        yielded = true;
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await;
+}

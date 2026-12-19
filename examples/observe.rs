@@ -252,16 +252,7 @@ struct Exporter(Arc<Mutex<Vec<String>>>);
 
 impl Exporter {
     async fn send(&self, line: String) {
-        let mut sent = false;
-        poll_fn(|cx| {
-            if sent {
-                return Poll::Ready(());
-            }
-            sent = true;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        })
-        .await;
+        support::yield_once().await;
         self.0.lock().unwrap().push(line);
     }
 
