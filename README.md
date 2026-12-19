@@ -1,35 +1,68 @@
 # ecociel-agent-harness
 
-`ecociel-agent-harness` runs an agent from a journal.
+`ecociel-agent-harness` runs an agent from a durable journal.
 
-The journal is the record of the run. `fold` rebuilds `RunState` from that record. `next` chooses the next `Step` from the folded state and a `Timestamp`. `fold` and `next` do no IO. A hook reads `RunState` and returns a decision. The runner writes that decision. Replay reads the journal and does not call hooks, the model, or tools.
+The journal is the record of the run.
+`fold` rebuilds `RunState` from that record.
+`next` chooses the next `Step` from the folded state and a `Timestamp`.
+`fold` and `next` perform no IO.
+A hook reads `RunState` and returns a decision that the runner appends to the journal.
+Replay reads the journal and calls no hooks, no model, and no tools.
 
-`MemJournal` keeps the record in memory. Implement `Journal` when the record must outlive the process. This crate does not include a database.
+`MemJournal` keeps the record in memory.
+Implement `Journal` when the record must outlive the process.
+This workspace includes no database driver, no HTTP client, and no async runtime.
 
-## Examples
+## Workspace crates
 
-Runnable programs are indexed in [examples/README.md](examples/README.md). `cargo run --example demo` runs the full path with no API key.
+| Crate | Purpose | Dependencies beyond workspace crates |
+|---|---|---|
+| `ecociel-agent-core` | Pure state machine, `Agent`, IO traits, `MemJournal`, `NoopEngine`, `NoCompact`, and `conformance` | `serde`, `serde_json`, `thiserror` |
+| `ecociel-agent-policies` | `DefaultRecover`, `SlidingCompactor`, `AllowRegistered`, `DenyTainted`, and `default_hooks` | None |
+| `ecociel-agent-redact` | Universal and Swiss `Rules`, fuzzy `Finders`, `Pseudonymizer`, streaming `Ring`, `Vault`, and `reveal_text` | `aho-corasick`, `hmac`, `regex`, `serde_json`, `sha2`, `thiserror` |
+| `ecociel-agent-anthropic` | `Anthropic` Messages API provider over a host `Transport` | `base64`, `serde_json` |
+| `ecociel-agent-eval` | Intent-based `Scenario`, `Check`, `grade`, `Target`, and `Local` runner | `serde`, `serde_json`, `thiserror` |
+| `ecociel-agent-harness` | Root facade re-exporting `ecociel-agent-core`, optional crates behind Cargo features, and `default_agent` | Workspace crates only |
+
+Depend directly on `ecociel-agent-core` when you want only the three-dependency state machine and runner with no feature unification from sibling crates.
+Depend on `ecociel-agent-harness` when you want the facade crate and feature selection.
+
+## Features
+
+All Cargo features on `ecociel-agent-harness` are strictly additive.
+Enabling a feature adds re-exports and helpers and never changes the behavior of `Agent::new`.
+
+| Feature | Default | Adds |
+|---|---|---|
+| `policies` | Yes | `ecociel-agent-policies` (`DefaultRecover`, `SlidingCompactor`, `AllowRegistered`, `DenyTainted`, `default_hooks`) |
+| `redact` | Yes | `ecociel-agent-redact` (`Rules`, `RuleSet`, `Finders`, `Pseudonymizer`, `Ring`, `Vault`, `MemVault`, `reveal_text`) |
+| `anthropic` | No | `ecociel-agent-anthropic` (`anthropic::Anthropic`, `anthropic::Transport`, `anthropic::classify`) |
+| `eval` | No | `ecociel-agent-eval` (`eval::Scenario`, `eval::Check`, `eval::grade`, `eval::Local`, `eval::evaluate`) |
+| `testing` | No | `ecociel-agent-core/testing` (`ScriptedProvider`) |
+
+With both default features enabled (`policies` and `redact`), `default_agent` wires `default_hooks` in the fallback tier and universal `Rules` redaction in one call.
+User hooks added with `HookList::push` always run ahead of those fallbacks.
+
+## Bare core vs default facade
+
+`Agent::new` starts with `NoopEngine`, `NoCompact`, and an empty `HookList`.
+With no hooks installed, `Agent::new` fails closed on every tool call and records `Recovery::GiveUp` on model errors.
+
+`default_agent` builds an `Agent` with universal `Rules` redaction and `default_hooks` (`DefaultRecover` and `AllowRegistered` in the fallback tier).
+Enable Swiss and DACH rules (`AHV`, Swiss phone numbers, German `passwort`) explicitly with `Rules::new().with_swiss()`.
+A redaction failure stops the run closed.
 
 ## Run one turn
 
-`Agent::run` reads the journal, folds it, asks `next`, does that step, and appends the result. The same path resumes a run. The full program is [`examples/one_turn.rs`](https://github.com/ecociel/agent-harness-rs/blob/main/examples/one_turn.rs). It supplies a one-reply model, a clock, the pin, and a poll helper. `MemJournal` and that model are ready immediately, so one poll finishes the run. A host runtime can await `Agent::run` instead.
+`Agent::run` reads the journal, folds it, asks `next`, executes that step, and appends the result.
+The full program is in [examples/one_turn.rs](https://github.com/ecociel/agent-harness-rs/blob/main/examples/one_turn.rs).
 
 ```rust,ignore
-let mut agent = Agent {
-    journal: MemJournal::new(),
-    model: Reply,
-    tools: ToolRegistry::new(),
-    hooks: HookList::new(),
-    clock: Now,
-    waker: NoopWaker,
-    sinks: Vec::new(),
-    guard: Rules::new(),
-    compactor: Box::new(NoCompact),
-};
+let mut agent = default_agent(MemJournal::new(), Reply, Now);
 let run = RunId::new("demo");
 let outcome = poll(agent.run(&input(&run))).unwrap();
 let Outcome::Done(done) = outcome else {
-    panic!("run did not finish");
+	panic!("run did not finish");
 };
 let log = poll(agent.journal.read(&run, Seq::new(0))).unwrap();
 let folded = fold(&run, &log).unwrap();
@@ -37,22 +70,16 @@ assert_eq!(folded, done);
 assert!(matches!(next(&folded, Timestamp::new(0)), Step::End));
 ```
 
-## Features
+## Examples
 
-The default feature set is empty.
+All 15 runnable programs are indexed in [examples/README.md](https://github.com/ecociel/agent-harness-rs/blob/main/examples/README.md).
+Every example runs with no API key.
 
-The `testing` feature exports `ScriptedProvider`. It returns a fixed list of model replies.
-
-The `anthropic` feature exports `Anthropic`, a `ModelProvider` for the Anthropic Messages API. The host supplies HTTP through `Transport`. The feature is off by default. It depends on `base64` 0.22. The crate tests do not call the network.
-
-## Redaction
-
-The runner scrubs every event before append and every model request before the call. The default guard is `Rules`, which applies the built-in rules. A redaction failure stops the run.
+- Run `cargo run --example demo` to run the default facade end to end.
+- Run `cargo run --no-default-features --example bare_core` to run the core crate with zero optional features.
 
 ## Crate
 
 Minimum supported Rust is 1.88.
-
 The license is MIT.
-
-Design notes are in [docs/design.md](https://github.com/ecociel/agent-harness-rs/blob/main/docs/design.md).
+State transitions are documented in [docs/state-machine.md](https://github.com/ecociel/agent-harness-rs/blob/main/docs/state-machine.md).
