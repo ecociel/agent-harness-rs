@@ -1,46 +1,146 @@
-//! Pure hooks. A hook reads state and returns a decision. It does no IO.
+//! Async decision hooks.
 //!
-//! The runner journals that decision and does not call the hook again on
+//! The runner journals each decision and does not call the hook again on
 //! replay. Hooks run in registration order. The first `Some` wins, and that
 //! hook's name is stored on the event (`hook`, or `by` for a tool gate).
 
+use std::future::Future;
+use std::pin::Pin;
+
+use crate::tool::ToolSpec;
 use crate::{
     Decision, Event, HistoryEdit, Message, ModelError, Request, RunInput, RunState, StopReason,
-    ToolCall, ToolOutcome, Verdict,
+    Tag, ToolCall, ToolOutcome, Verdict, Wait,
 };
 
-/// One pure decision point. Default methods do nothing.
-pub trait Hooks: Send + Sync {
-    fn before_run(&self, _state: &RunState, _input: &RunInput) -> Option<StopReason> {
-        None
+/// Boxed future returned by [`Hooks`] methods.
+pub type HookFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Wraps an already-computed value in a [`HookFuture`].
+pub fn hook_ready<'a, T: Send + 'a>(value: T) -> HookFuture<'a, T> {
+    Box::pin(std::future::ready(value))
+}
+
+/// A tool gate ruling together with journaled audit tags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gate {
+    pub decision: Decision,
+    pub tags: Vec<Tag>,
+}
+
+impl Gate {
+    pub fn new(decision: Decision) -> Self {
+        Self {
+            decision,
+            tags: Vec::new(),
+        }
     }
 
-    fn context(&self, _state: &RunState, _history: &[Message]) -> Option<HistoryEdit> {
-        None
+    pub fn allow() -> Self {
+        Self::new(Decision::Allow)
+    }
+
+    pub fn deny(reason: impl Into<String>) -> Self {
+        Self::new(Decision::Deny {
+            reason: reason.into(),
+        })
+    }
+
+    pub fn await_wait(wait: Wait) -> Self {
+        Self::new(Decision::Await { wait })
+    }
+
+    pub fn halt(reason: StopReason) -> Self {
+        Self::new(Decision::Halt { reason })
+    }
+
+    pub fn with_tag(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.tags.push(Tag {
+            key: key.into(),
+            value: value.into(),
+        });
+        self
+    }
+}
+
+impl From<Decision> for Gate {
+    fn from(decision: Decision) -> Self {
+        Self::new(decision)
+    }
+}
+
+/// One async decision point. Default methods do nothing.
+pub trait Hooks: Send + Sync {
+    fn before_run<'a>(
+        &'a self,
+        _state: &'a RunState,
+        _input: &'a RunInput,
+    ) -> HookFuture<'a, Option<StopReason>> {
+        hook_ready(None)
+    }
+
+    fn context<'a>(
+        &'a self,
+        _state: &'a RunState,
+        _history: &'a [Message],
+    ) -> HookFuture<'a, Option<HistoryEdit>> {
+        hook_ready(None)
     }
 
     /// Mutates the request in place. The runner journals the final request
     /// on `ModelStarted`, not a separate hook event.
-    fn before_model(&self, _state: &RunState, _request: &mut Request) {}
+    fn before_model<'a>(
+        &'a self,
+        _state: &'a RunState,
+        _request: &'a mut Request,
+    ) -> HookFuture<'a, ()> {
+        hook_ready(())
+    }
 
     /// Mutates the reply in place. The runner journals the final reply
     /// on `ModelDone`, not a separate hook event.
-    fn after_model(&self, _state: &RunState, _reply: &mut Message) {}
-
-    fn recover(&self, _state: &RunState, _err: &ModelError) -> Option<crate::Recovery> {
-        None
+    fn after_model<'a>(
+        &'a self,
+        _state: &'a RunState,
+        _reply: &'a mut Message,
+    ) -> HookFuture<'a, ()> {
+        hook_ready(())
     }
 
-    fn before_tool(&self, _state: &RunState, _call: &ToolCall) -> Option<Decision> {
-        None
+    fn recover<'a>(
+        &'a self,
+        _state: &'a RunState,
+        _err: &'a ModelError,
+    ) -> HookFuture<'a, Option<crate::Recovery>> {
+        hook_ready(None)
+    }
+
+    fn before_tool<'a>(
+        &'a self,
+        _state: &'a RunState,
+        _call: &'a ToolCall,
+        _spec: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        hook_ready(None)
     }
 
     /// Mutates the outcome in place. The runner journals the final outcome
     /// on `ToolDone`, not a separate hook event.
-    fn after_tool(&self, _state: &RunState, _call: &ToolCall, _outcome: &mut ToolOutcome) {}
+    fn after_tool<'a>(
+        &'a self,
+        _state: &'a RunState,
+        _call: &'a ToolCall,
+        _outcome: &'a mut ToolOutcome,
+    ) -> HookFuture<'a, ()> {
+        hook_ready(())
+    }
 
-    fn check_output(&self, _state: &RunState, _output: &str) -> Option<Verdict> {
-        None
+    fn check_output<'a>(
+        &'a self,
+        _state: &'a RunState,
+        _output: &'a str,
+    ) -> HookFuture<'a, Option<Verdict>> {
+        hook_ready(None)
     }
 }
 
@@ -68,85 +168,122 @@ impl HookList {
         self.fallbacks.clear();
     }
 
-    fn first<T>(&self, pick: impl Fn(&dyn Hooks) -> Option<T>) -> Option<(&str, T)> {
+    fn iter(&self) -> impl Iterator<Item = (&str, &dyn Hooks)> {
         self.hooks
             .iter()
             .chain(self.fallbacks.iter())
-            .find_map(|(name, hook)| pick(hook.as_ref()).map(|value| (name.as_str(), value)))
+            .map(|(name, hook)| (name.as_str(), hook.as_ref()))
     }
 
     /// Returns `RunStopping`. The runner calls this after `RunStarted` is
     /// appended, in `Compose`, where that event is legal.
-    pub fn before_run(&self, state: &RunState, input: &RunInput) -> Option<Event> {
-        let (hook, reason) = self.first(|hook| hook.before_run(state, input))?;
-        Some(Event::RunStopping {
-            reason,
-            hook: Some(hook.to_owned()),
-        })
+    pub async fn before_run(&self, state: &RunState, input: &RunInput) -> Option<Event> {
+        for (hook, entry) in self.iter() {
+            if let Some(reason) = entry.before_run(state, input).await {
+                return Some(Event::RunStopping {
+                    reason,
+                    hook: Some(hook.to_owned()),
+                });
+            }
+        }
+        None
     }
 
-    pub fn context(&self, state: &RunState, history: &[Message]) -> Option<Event> {
-        let (hook, edit) = self.first(|hook| hook.context(state, history))?;
-        Some(Event::HistoryEdited {
-            hook: hook.to_owned(),
-            edit,
-        })
+    pub async fn context(&self, state: &RunState, history: &[Message]) -> Option<Event> {
+        for (hook, entry) in self.iter() {
+            if let Some(edit) = entry.context(state, history).await {
+                return Some(Event::HistoryEdited {
+                    hook: hook.to_owned(),
+                    edit,
+                });
+            }
+        }
+        None
     }
 
-    pub fn before_model(&self, state: &RunState, request: &mut Request) {
-        for (_, hook) in self.hooks.iter().chain(self.fallbacks.iter()) {
-            hook.before_model(state, request);
+    pub async fn before_model(&self, state: &RunState, request: &mut Request) {
+        for (_, entry) in self.iter() {
+            entry.before_model(state, request).await;
         }
     }
 
-    pub fn after_model(&self, state: &RunState, reply: &mut Message) {
-        for (_, hook) in self.hooks.iter().chain(self.fallbacks.iter()) {
-            hook.after_model(state, reply);
+    pub async fn after_model(&self, state: &RunState, reply: &mut Message) {
+        for (_, entry) in self.iter() {
+            entry.after_model(state, reply).await;
         }
     }
 
-    pub fn recover(&self, state: &RunState, err: &ModelError) -> Option<Event> {
-        let (hook, recovery) = self.first(|hook| hook.recover(state, err))?;
-        Some(Event::ModelFailed {
-            turn: state.turn,
-            class: err.class,
-            recovery,
-            hook: Some(hook.to_owned()),
-            usage: err.usage,
-        })
+    pub async fn recover(&self, state: &RunState, err: &ModelError) -> Option<Event> {
+        for (hook, entry) in self.iter() {
+            if let Some(recovery) = entry.recover(state, err).await {
+                return Some(Event::ModelFailed {
+                    turn: state.turn,
+                    class: err.class,
+                    recovery,
+                    hook: Some(hook.to_owned()),
+                    usage: err.usage,
+                });
+            }
+        }
+        None
     }
 
-    pub fn before_tool(&self, state: &RunState, call: &ToolCall) -> Option<Event> {
-        let (hook, decision) = self.first(|hook| hook.before_tool(state, call))?;
-        Some(Event::ToolGated {
-            call: call.id.clone(),
-            decision,
-            by: Some(hook.to_owned()),
-            tags: Vec::new(),
-        })
+    pub async fn before_tool(
+        &self,
+        state: &RunState,
+        call: &ToolCall,
+        spec: Option<&ToolSpec>,
+    ) -> Option<Event> {
+        for (hook, entry) in self.iter() {
+            if let Some(gate) = entry.before_tool(state, call, spec).await {
+                return Some(Event::ToolGated {
+                    call: call.id.clone(),
+                    decision: gate.decision,
+                    by: Some(hook.to_owned()),
+                    tags: gate.tags,
+                });
+            }
+        }
+        None
     }
 
-    pub fn after_tool(&self, state: &RunState, call: &ToolCall, outcome: &mut ToolOutcome) {
-        for (_, hook) in self.hooks.iter().chain(self.fallbacks.iter()) {
-            hook.after_tool(state, call, outcome);
+    pub async fn after_tool(&self, state: &RunState, call: &ToolCall, outcome: &mut ToolOutcome) {
+        for (_, entry) in self.iter() {
+            entry.after_tool(state, call, outcome).await;
         }
     }
 
-    pub fn check_output(&self, state: &RunState, output: &str) -> Option<Event> {
-        let (hook, verdict) = self.first(|hook| hook.check_output(state, output))?;
-        Some(Event::OutputChecked {
-            verdict,
-            hook: Some(hook.to_owned()),
-        })
+    pub async fn check_output(&self, state: &RunState, output: &str) -> Option<Event> {
+        for (hook, entry) in self.iter() {
+            if let Some(verdict) = entry.check_output(state, output).await {
+                return Some(Event::OutputChecked {
+                    verdict,
+                    hook: Some(hook.to_owned()),
+                });
+            }
+        }
+        None
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
 
     use super::*;
     use crate::{CallId, CallState, Recorded, SCHEMA_VERSION, Seq, State, Timestamp, fold_one};
+
+    fn block<F: Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..100 {
+            if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
+                return value;
+            }
+        }
+        panic!("hook future stayed pending");
+    }
 
     struct Named {
         name: &'static str,
@@ -156,49 +293,89 @@ mod tests {
     }
 
     impl Hooks for Named {
-        fn context(&self, _: &RunState, _: &[Message]) -> Option<HistoryEdit> {
+        fn context<'a>(
+            &'a self,
+            _: &'a RunState,
+            _: &'a [Message],
+        ) -> HookFuture<'a, Option<HistoryEdit>> {
             self.seen.lock().unwrap().push(self.name);
-            self.edit.then(|| HistoryEdit {
+            hook_ready(self.edit.then(|| HistoryEdit {
                 from: 0,
                 to: 0,
                 insert: Vec::new(),
                 source: None,
                 usage: crate::Usage::default(),
-            })
+            }))
         }
 
-        fn before_model(&self, _: &RunState, request: &mut Request) {
+        fn before_model<'a>(
+            &'a self,
+            _: &'a RunState,
+            request: &'a mut Request,
+        ) -> HookFuture<'a, ()> {
             request.model.push_str(self.name);
+            hook_ready(())
         }
 
-        fn after_model(&self, _: &RunState, reply: &mut Message) {
+        fn after_model<'a>(
+            &'a self,
+            _: &'a RunState,
+            reply: &'a mut Message,
+        ) -> HookFuture<'a, ()> {
             reply.content.push_str(self.name);
+            hook_ready(())
         }
 
-        fn after_tool(&self, _: &RunState, _: &ToolCall, outcome: &mut ToolOutcome) {
+        fn after_tool<'a>(
+            &'a self,
+            _: &'a RunState,
+            _: &'a ToolCall,
+            outcome: &'a mut ToolOutcome,
+        ) -> HookFuture<'a, ()> {
             if let ToolOutcome::Ok { content } = outcome {
                 content.push_str(self.name);
             }
+            hook_ready(())
         }
 
-        fn before_tool(&self, _: &RunState, _: &ToolCall) -> Option<Decision> {
+        fn before_tool<'a>(
+            &'a self,
+            _: &'a RunState,
+            _: &'a ToolCall,
+            _: Option<&'a ToolSpec>,
+        ) -> HookFuture<'a, Option<Gate>> {
             self.seen.lock().unwrap().push(self.name);
-            self.allow.then_some(Decision::Allow)
+            hook_ready(
+                self.allow
+                    .then(|| Gate::allow().with_tag("hook", self.name)),
+            )
         }
 
-        fn before_run(&self, _: &RunState, _: &RunInput) -> Option<crate::StopReason> {
+        fn before_run<'a>(
+            &'a self,
+            _: &'a RunState,
+            _: &'a RunInput,
+        ) -> HookFuture<'a, Option<crate::StopReason>> {
             self.seen.lock().unwrap().push(self.name);
-            self.allow.then_some(crate::StopReason::Policy)
+            hook_ready(self.allow.then_some(crate::StopReason::Policy))
         }
 
-        fn recover(&self, _: &RunState, _: &ModelError) -> Option<crate::Recovery> {
+        fn recover<'a>(
+            &'a self,
+            _: &'a RunState,
+            _: &'a ModelError,
+        ) -> HookFuture<'a, Option<crate::Recovery>> {
             self.seen.lock().unwrap().push(self.name);
-            self.allow.then_some(crate::Recovery::GiveUp)
+            hook_ready(self.allow.then_some(crate::Recovery::GiveUp))
         }
 
-        fn check_output(&self, _: &RunState, _: &str) -> Option<Verdict> {
+        fn check_output<'a>(
+            &'a self,
+            _: &'a RunState,
+            _: &'a str,
+        ) -> HookFuture<'a, Option<Verdict>> {
             self.seen.lock().unwrap().push(self.name);
-            self.allow.then_some(Verdict::Accept)
+            hook_ready(self.allow.then_some(Verdict::Accept))
         }
     }
 
@@ -230,13 +407,13 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let list = pair(&seen, false);
         let state = RunState::new(crate::RunId::new("r"));
-        let event = list.context(&state, &[]).unwrap();
+        let event = block(list.context(&state, &[])).unwrap();
         assert!(matches!(event, Event::HistoryEdited { hook, .. } if hook == "b"));
         assert_eq!(seen.lock().unwrap().as_slice(), ["a", "b"]);
 
         seen.lock().unwrap().clear();
         let list = pair(&seen, true);
-        let event = list.context(&state, &[]).unwrap();
+        let event = block(list.context(&state, &[])).unwrap();
         assert!(matches!(event, Event::HistoryEdited { hook, .. } if hook == "a"));
         assert_eq!(seen.lock().unwrap().as_slice(), ["a"]);
 
@@ -245,15 +422,20 @@ mod tests {
             name: "grep".into(),
             arguments: serde_json::json!({}),
         };
-        let event = list.before_tool(&state, &call).unwrap();
+        let event = block(list.before_tool(&state, &call, None)).unwrap();
         assert!(matches!(
             event,
-            Event::ToolGated { by: Some(hook), decision: Decision::Allow, .. } if hook == "a"
+            Event::ToolGated {
+                by: Some(hook),
+                decision: Decision::Allow,
+                tags,
+                ..
+            } if hook == "a" && tags == vec![Tag { key: "hook".into(), value: "a".into() }]
         ));
 
         seen.lock().unwrap().clear();
         let input = crate::RunInput { messages: vec![] };
-        let event = list.before_run(&state, &input).unwrap();
+        let event = block(list.before_run(&state, &input)).unwrap();
         assert!(matches!(event, Event::RunStopping { hook: Some(h), .. } if h == "a"));
         let err = crate::ModelError {
             class: crate::ErrorClass::Transient,
@@ -261,12 +443,12 @@ mod tests {
             usage: crate::Usage::default(),
             message: "down".into(),
         };
-        let event = list.recover(&state, &err).unwrap();
+        let event = block(list.recover(&state, &err)).unwrap();
         assert!(matches!(
             event,
             Event::ModelFailed { hook: Some(h), recovery: crate::Recovery::GiveUp, .. } if h == "a"
         ));
-        let event = list.check_output(&state, "answer").unwrap();
+        let event = block(list.check_output(&state, "answer")).unwrap();
         assert!(matches!(
             event,
             Event::OutputChecked { hook: Some(h), verdict: Verdict::Accept, .. } if h == "a"
@@ -287,10 +469,10 @@ mod tests {
             response_format: None,
         };
         let state = RunState::new(crate::RunId::new("r"));
-        list.before_model(&state, &mut request);
+        block(list.before_model(&state, &mut request));
         assert_eq!(request.model, "ab");
 
-        let event = list.context(&state, &[]).unwrap();
+        let event = block(list.context(&state, &[])).unwrap();
         let calls = seen.lock().unwrap().len();
         let mut folded = state;
         folded.state = State::Compose;
@@ -348,31 +530,43 @@ mod tests {
         assert_eq!(
             fold(
                 State::Compose,
-                list.before_run(&base, &input).unwrap(),
+                block(list.before_run(&base, &input)).unwrap(),
                 vec![]
             ),
             State::Closing
         );
         assert_eq!(
-            fold(State::Compose, list.context(&base, &[]).unwrap(), vec![]),
+            fold(
+                State::Compose,
+                block(list.context(&base, &[])).unwrap(),
+                vec![]
+            ),
             State::Compose
         );
         let mut model = base.clone();
         model.state = State::Model;
         assert_eq!(
-            fold(State::Model, list.recover(&model, &err).unwrap(), vec![]),
+            fold(
+                State::Model,
+                block(list.recover(&model, &err)).unwrap(),
+                vec![]
+            ),
             State::Closing
         );
         let mut gate = base.clone();
         gate.state = State::Gate;
         assert_eq!(
-            fold(State::Gate, list.before_tool(&gate, &call).unwrap(), open),
+            fold(
+                State::Gate,
+                block(list.before_tool(&gate, &call, None)).unwrap(),
+                open
+            ),
             State::Tools
         );
         assert_eq!(
             fold(
                 State::Verify,
-                list.check_output(&base, "answer").unwrap(),
+                block(list.check_output(&base, "answer")).unwrap(),
                 vec![]
             ),
             State::Closing
@@ -408,12 +602,12 @@ mod tests {
             arguments: serde_json::json!({}),
         };
 
-        let event = list.before_tool(&state, &call).unwrap();
+        let event = block(list.before_tool(&state, &call, None)).unwrap();
         assert!(matches!(event, Event::ToolGated { by: Some(h), .. } if h == "primary"));
         assert_eq!(seen.lock().unwrap().as_slice(), ["primary"]);
 
         seen.lock().unwrap().clear();
-        let event = list.context(&state, &[]).unwrap();
+        let event = block(list.context(&state, &[])).unwrap();
         assert!(matches!(event, Event::HistoryEdited { hook, .. } if hook == "fb"));
         assert_eq!(seen.lock().unwrap().as_slice(), ["primary", "fb"]);
 
@@ -425,7 +619,7 @@ mod tests {
             temperature: None,
             response_format: None,
         };
-        list.before_model(&state, &mut request);
+        block(list.before_model(&state, &mut request));
         assert_eq!(request.model, "primaryfb");
 
         let mut reply = Message {
@@ -438,13 +632,13 @@ mod tests {
             source: None,
             opaque: None,
         };
-        list.after_model(&state, &mut reply);
+        block(list.after_model(&state, &mut reply));
         assert_eq!(reply.content, "primaryfb");
 
         let mut outcome = ToolOutcome::Ok {
             content: String::new(),
         };
-        list.after_tool(&state, &call, &mut outcome);
+        block(list.after_tool(&state, &call, &mut outcome));
         assert_eq!(
             outcome,
             ToolOutcome::Ok {
@@ -453,7 +647,7 @@ mod tests {
         );
 
         list.clear_fallbacks();
-        assert!(list.context(&state, &[]).is_none());
-        assert!(list.before_tool(&state, &call).is_some());
+        assert!(block(list.context(&state, &[])).is_none());
+        assert!(block(list.before_tool(&state, &call, None)).is_some());
     }
 }

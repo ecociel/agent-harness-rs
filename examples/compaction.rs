@@ -12,9 +12,9 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use ecociel_agent_harness::{
-    Agent, ErrorClass, Event, FinishReason, Input, Journal, MemJournal, Message, ModelError,
-    ModelProvider, Outcome, Part, PartKind, Recovery, Request, Response, Role, RunId, RunInput,
-    Seq, SlidingCompactor, StopReason, default_hooks,
+    Agent, ErrorClass, Event, FinishReason, Input, Journal, MemJournal, Message, ModelContext,
+    ModelError, ModelProvider, Outcome, Part, PartKind, Recovery, Request, Response, Role, RunId,
+    RunInput, Seq, SlidingCompactor, StopReason, default_hooks,
 };
 
 fn main() {
@@ -153,7 +153,7 @@ fn history_with_attachment(count: usize) -> Vec<Message> {
 struct Summarize(Arc<Mutex<String>>);
 
 impl ModelProvider for Summarize {
-    async fn complete(&self, req: Request) -> Result<Response, ModelError> {
+    async fn complete(&self, _ctx: &ModelContext, req: Request) -> Result<Response, ModelError> {
         *self.0.lock().unwrap() = req
             .messages
             .iter()

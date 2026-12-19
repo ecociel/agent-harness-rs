@@ -24,7 +24,9 @@
 //!
 //! [`crate::Engine`] redacts payloads before append and before the model call.
 
+use std::borrow::Cow;
 use std::future::Future;
+use std::pin;
 use std::time::Duration;
 
 use serde_json::json;
@@ -35,10 +37,10 @@ use crate::tool::{Effect, Risk, ToolSpec};
 use crate::wake::{NoopWaker, Waker};
 use crate::{
     CallId, ChildTask, CompactionPlan, Completion, Decision, Epoch, Event, EventKind, EventSink,
-    HookList, Hooks, IdemKey, Journal, Message, ModelProvider, NoCompact, Pin, Recorded, Request,
-    Role, RunId, RunInput, RunMeta, RunState, Seq, Signal, Started, Step, StopReason, Timestamp,
-    ToolCall, ToolOutcome, ToolRegistry, Verdict, Wait, WaitId, fold, fold_one, legal, next,
-    observe, start_child,
+    HookList, Hooks, IdemKey, Journal, Message, ModelContext, ModelProvider, NoCompact, Pin,
+    Recorded, Request, Role, RunId, RunInput, RunMeta, RunState, Seq, Signal, Started, Step,
+    StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Verdict, Wait, WaitId, fold,
+    fold_one, legal, next, observe, start_child,
 };
 
 /// Builtin that starts a durable child. Enabled when `Pin.tools` has this key.
@@ -480,15 +482,21 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         input: &Input,
         max_steps: u32,
     ) -> Result<Outcome, crate::HarnessError> {
-        let higher = self.load(&input.run).await?.epoch.as_u64();
-        let epoch = Epoch::new(higher.saturating_add(1));
+        let mut state = self.load(&input.run).await?;
+        let epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
         for _ in 0..max_steps {
-            let state = self.load(&input.run).await?;
             let claim = Event::RunClaimed { epoch };
             if state.epoch < epoch && legal(state.state, &claim) {
-                match self.record(state, epoch, claim).await {
-                    Ok(_) | Err(crate::HarnessError::Conflict(_)) => continue,
-                    Err(err) => return Err(err),
+                match self.record_step(state, epoch, claim).await {
+                    Ok(next_state) => {
+                        state = next_state;
+                        continue;
+                    }
+                    Err(WriteError::Conflict(s, _)) => {
+                        state = self.sync(*s).await?;
+                        continue;
+                    }
+                    Err(err) => return Err(err.into_harness()),
                 }
             }
             match next(&state, self.clock.now()) {
@@ -503,11 +511,16 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                             wait,
                             signal: Signal::expired(),
                         };
-                        match self.write(state, epoch, key, event).await {
-                            Ok(_)
-                            | Err(crate::HarnessError::Idempotency)
-                            | Err(crate::HarnessError::Conflict(_)) => continue,
-                            Err(err) => return Err(err),
+                        match self.write_step(state, epoch, key, event).await {
+                            Ok(next_state) => {
+                                state = next_state;
+                                continue;
+                            }
+                            Err(WriteError::Idempotency(s)) | Err(WriteError::Conflict(s, _)) => {
+                                state = self.sync(*s).await?;
+                                continue;
+                            }
+                            Err(WriteError::Other(err)) => return Err(err),
                         }
                     }
                     self.complete_parent(&state, true).await?;
@@ -522,19 +535,28 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                         return Ok(Outcome::Parked(state));
                     }
                     self.clock.sleep_until(until).await;
+                    state = self.sync(state).await?;
                 }
                 step => match self.act(state, step, epoch, input).await {
-                    Ok(()) => {}
-                    Err(crate::HarnessError::Conflict(_)) => {}
-                    Err(err) => return Err(err),
+                    Ok(next_state) => state = next_state,
+                    Err(WriteError::Conflict(s, _)) => state = self.sync(*s).await?,
+                    Err(err) => return Err(err.into_harness()),
                 },
             }
         }
-        Ok(Outcome::Budget(self.load(&input.run).await?))
+        Ok(Outcome::Budget(state))
     }
 
     async fn load(&self, run: &RunId) -> Result<RunState, crate::HarnessError> {
         fold(run, &self.journal.read(run, Seq::new(0)).await?)
+    }
+
+    async fn sync(&self, mut state: RunState) -> Result<RunState, crate::HarnessError> {
+        let fresh = self.journal.read(&state.id, state.seq).await?;
+        for rec in fresh {
+            state = fold_one(state, &rec)?;
+        }
+        Ok(state)
     }
 
     async fn continue_run(
@@ -644,24 +666,38 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         key: IdemKey,
         event: Event,
     ) -> Result<RunState, crate::HarnessError> {
-        self.write_batch(state, epoch, key, &[event]).await
+        self.write_step(state, epoch, key, event)
+            .await
+            .map_err(WriteError::into_harness)
     }
 
-    async fn write_batch(
+    async fn write_step(
+        &mut self,
+        state: RunState,
+        epoch: Epoch,
+        key: IdemKey,
+        event: Event,
+    ) -> Result<RunState, WriteError> {
+        self.write_batch_step(state, epoch, key, &[event]).await
+    }
+
+    async fn write_batch_step(
         &mut self,
         state: RunState,
         epoch: Epoch,
         key: IdemKey,
         events: &[Event],
-    ) -> Result<RunState, crate::HarnessError> {
+    ) -> Result<RunState, WriteError> {
         let clean = match scrub::scrub_events(&self.guard, events).await {
             Ok(clean) => clean,
             Err(crate::HarnessError::Redaction) => {
-                return self.stop_for_redaction(state, epoch, key, events).await;
+                return Err(WriteError::Other(
+                    self.stop_for_redaction(state, epoch, key, events).await,
+                ));
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(WriteError::Other(err)),
         };
-        self.append_plain(state, epoch, key, &clean).await
+        self.append_plain_step(state, epoch, key, &clean).await
     }
 
     async fn stop_for_redaction(
@@ -670,29 +706,31 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         epoch: Epoch,
         key: IdemKey,
         failed: &[Event],
-    ) -> Result<RunState, crate::HarnessError> {
+    ) -> crate::HarnessError {
         let batch = failure_batch(&state, failed);
-        if !batch.is_empty() {
-            self.append_plain(state, epoch, key, &batch).await?;
+        if !batch.is_empty()
+            && let Err(err) = self
+                .append_plain_step(state, epoch, key, &batch)
+                .await
+                .map_err(WriteError::into_harness)
+        {
+            return err;
         }
-        Err(crate::HarnessError::Redaction)
+        crate::HarnessError::Redaction
     }
 
     async fn fail_redaction(&mut self, state: RunState, epoch: Epoch) -> crate::HarnessError {
         let key = step_key(&state.id, state.seq, EventKind::RunStopping);
-        match self.stop_for_redaction(state, epoch, key, &[]).await {
-            Ok(_) => crate::HarnessError::Redaction,
-            Err(err) => err,
-        }
+        self.stop_for_redaction(state, epoch, key, &[]).await
     }
 
-    async fn append_plain(
+    async fn append_plain_step(
         &mut self,
         mut state: RunState,
         epoch: Epoch,
         key: IdemKey,
         events: &[Event],
-    ) -> Result<RunState, crate::HarnessError> {
+    ) -> Result<RunState, WriteError> {
         for _ in 0..32 {
             let expected = state.seq;
             let at = self.clock.now();
@@ -701,17 +739,45 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 .append(&state.id, expected, epoch, &key, at, events)
                 .await
             {
-                Ok(_) => return self.catch_up(state, expected).await,
+                Ok(end) => {
+                    if expected.as_u64().checked_add(events.len() as u64) == Some(end.as_u64()) {
+                        let mut fresh = Vec::with_capacity(events.len());
+                        for (i, event) in events.iter().enumerate() {
+                            fresh.push(Recorded {
+                                schema: crate::SCHEMA_VERSION,
+                                seq: Seq::new(expected.as_u64() + i as u64 + 1),
+                                at,
+                                event: event.clone(),
+                            });
+                        }
+                        emit(&mut self.sinks, &fresh).await;
+                        for rec in fresh {
+                            state = fold_one(state, &rec).map_err(WriteError::Other)?;
+                        }
+                        return Ok(state);
+                    }
+                    return self
+                        .catch_up(state, expected)
+                        .await
+                        .map_err(WriteError::Other);
+                }
                 Err(crate::HarnessError::Conflict(seq)) => {
-                    state = self.catch_up(state, expected).await?;
+                    state = self
+                        .catch_up(state, expected)
+                        .await
+                        .map_err(WriteError::Other)?;
                     if !still_legal(&state, events, at) {
-                        return Err(crate::HarnessError::Conflict(seq));
+                        return Err(WriteError::Conflict(Box::new(state), seq));
                     }
                 }
-                Err(err) => return Err(err),
+                Err(crate::HarnessError::Idempotency) => {
+                    return Err(WriteError::Idempotency(Box::new(state)));
+                }
+                Err(err) => return Err(WriteError::Other(err)),
             }
         }
-        Err(crate::HarnessError::Conflict(state.seq))
+        let seq = state.seq;
+        Err(WriteError::Conflict(Box::new(state), seq))
     }
 
     async fn catch_up(
@@ -727,14 +793,14 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         Ok(state)
     }
 
-    async fn record(
+    async fn record_step(
         &mut self,
         state: RunState,
         epoch: Epoch,
         event: Event,
-    ) -> Result<RunState, crate::HarnessError> {
+    ) -> Result<RunState, WriteError> {
         let key = step_key(&state.id, state.seq, event.kind());
-        self.write(state, epoch, key, event).await
+        self.write_step(state, epoch, key, event).await
     }
 
     async fn act(
@@ -743,7 +809,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         step: Step,
         epoch: Epoch,
         input: &Input,
-    ) -> Result<(), crate::HarnessError> {
+    ) -> Result<RunState, WriteError> {
         match step {
             Step::Start => {
                 let event = Event::RunStarted {
@@ -752,43 +818,43 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     parent: None,
                     tainted: false,
                 };
-                self.record(state, epoch, event).await?;
+                self.record_step(state, epoch, event).await
             }
-            Step::Compose { model } => self.compose(state, epoch, input, &model).await?,
+            Step::Compose { model } => self.compose(state, epoch, input, &model).await,
             Step::LoseModel => {
                 let turn = state.turn;
-                self.record(state, epoch, Event::ModelLost { turn }).await?;
+                self.record_step(state, epoch, Event::ModelLost { turn })
+                    .await
             }
-            Step::Gate { calls } => self.gate(state, epoch, &calls).await?,
-            Step::Execute { calls } => self.execute(state, epoch, &calls).await?,
+            Step::Gate { calls } => self.gate(state, epoch, &calls).await,
+            Step::Execute { calls } => self.execute(state, epoch, &calls).await,
             Step::LoseTools { calls } => {
-                let call = required(&calls)?;
-                self.record(state, epoch, Event::ToolLost { call }).await?;
+                let call = required(&calls).map_err(WriteError::Other)?;
+                self.record_step(state, epoch, Event::ToolLost { call })
+                    .await
             }
             Step::Verify { output } => {
-                let event =
-                    self.hooks
-                        .check_output(&state, &output)
-                        .unwrap_or(Event::OutputChecked {
-                            verdict: Verdict::Accept,
-                            hook: None,
-                        });
-                self.record(state, epoch, event).await?;
+                let event = self.hooks.check_output(&state, &output).await.unwrap_or(
+                    Event::OutputChecked {
+                        verdict: Verdict::Accept,
+                        hook: None,
+                    },
+                );
+                self.record_step(state, epoch, event).await
             }
             Step::Close => {
                 let event = Event::RunEnded {
                     reason: state.stop.unwrap_or(StopReason::Completed),
                     output: answer(&state),
                 };
-                self.record(state, epoch, event).await?;
+                self.record_step(state, epoch, event).await
             }
             Step::Limit { reason } => {
-                self.record(state, epoch, Event::RunStopping { reason, hook: None })
-                    .await?;
+                self.record_step(state, epoch, Event::RunStopping { reason, hook: None })
+                    .await
             }
-            Step::Sleep { .. } | Step::Park | Step::End => {}
+            Step::Sleep { .. } | Step::Park | Step::End => Ok(state),
         }
-        Ok(())
     }
 
     async fn compose(
@@ -797,10 +863,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         epoch: Epoch,
         input: &Input,
         model: &str,
-    ) -> Result<(), crate::HarnessError> {
-        if let Some(event) = self.hooks.before_run(&state, &input.input) {
-            self.record(state, epoch, event).await?;
-            return Ok(());
+    ) -> Result<RunState, WriteError> {
+        if let Some(event) = self.hooks.before_run(&state, &input.input).await {
+            return self.record_step(state, epoch, event).await;
         }
         if let Some(pending) = state.undelivered.first().cloned() {
             let key = IdemKey::new(format!(
@@ -813,8 +878,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 child: pending.child,
                 completion: pending.end_seq,
             };
-            self.write(state, epoch, key, event).await?;
-            return Ok(());
+            return self.write_step(state, epoch, key, event).await;
         }
         let opens_turn = state.retry.is_none() && state.pending_model.is_none();
         let target_turn = if state.compact_now {
@@ -827,20 +891,18 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             && (state.compact_now || opens_turn)
             && let Some(plan) = self.compactor.plan(&state, state.compact_now)
         {
-            self.compact(state, epoch, plan).await?;
-            return Ok(());
+            return self.compact(state, epoch, plan).await;
         }
-        if let Some(event) = self.hooks.context(&state, &state.history) {
-            self.record(state, epoch, event).await?;
-            return Ok(());
+        if let Some(event) = self.hooks.context(&state, &state.history).await {
+            return self.record_step(state, epoch, event).await;
         }
         let mut request = self.request(&state, model);
-        self.hooks.before_model(&state, &mut request);
+        self.hooks.before_model(&state, &mut request).await;
         if scrub::scrub_request(&self.guard, &mut request)
             .await
             .is_err()
         {
-            return Err(self.fail_redaction(state, epoch).await);
+            return Err(WriteError::Other(self.fail_redaction(state, epoch).await));
         }
         let (turn, attempt) = turn_attempt(&state);
         let started = Event::ModelStarted {
@@ -848,11 +910,12 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             attempt,
             request: request.clone(),
         };
-        let state = self.record(state, epoch, started).await?;
-        let event = match self.model.complete(request).await {
+        let state = self.record_step(state, epoch, started).await?;
+        let ctx = model_context(&state, turn, attempt);
+        let event = match self.model.complete(&ctx, request).await {
             Ok(response) => {
                 let mut reply = response.message();
-                self.hooks.after_model(&state, &mut reply);
+                self.hooks.after_model(&state, &mut reply).await;
                 Event::ModelDone {
                     turn,
                     reply,
@@ -862,6 +925,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             Err(err) => self
                 .hooks
                 .recover(&state, &err)
+                .await
                 .unwrap_or(Event::ModelFailed {
                     turn,
                     class: err.class,
@@ -870,8 +934,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     usage: err.usage,
                 }),
         };
-        self.record(state, epoch, event).await?;
-        Ok(())
+        self.record_step(state, epoch, event).await
     }
 
     async fn compact(
@@ -879,26 +942,27 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         state: RunState,
         epoch: Epoch,
         mut plan: CompactionPlan,
-    ) -> Result<(), crate::HarnessError> {
+    ) -> Result<RunState, WriteError> {
         if scrub::scrub_request(&self.guard, &mut plan.request)
             .await
             .is_err()
         {
-            return Err(self.fail_redaction(state, epoch).await);
+            return Err(WriteError::Other(self.fail_redaction(state, epoch).await));
         }
-        let response = match self.compactor.summarize(plan.request).await {
+        let ctx = model_context(&state, state.turn, 0);
+        let response = match self.compactor.summarize(&ctx, plan.request).await {
             Ok(response) => response,
             Err(_) => {
-                self.record(
-                    state,
-                    epoch,
-                    Event::RunStopping {
-                        reason: StopReason::Failed,
-                        hook: None,
-                    },
-                )
-                .await?;
-                return Ok(());
+                return self
+                    .record_step(
+                        state,
+                        epoch,
+                        Event::RunStopping {
+                            reason: StopReason::Failed,
+                            hook: None,
+                        },
+                    )
+                    .await;
             }
         };
         let insert = self.compactor.finish(&response);
@@ -910,7 +974,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             usage: response.usage,
         };
         let key = compact_key(&state.id, state.turn);
-        self.write(
+        self.write_step(
             state,
             epoch,
             key,
@@ -919,8 +983,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 edit,
             },
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     async fn gate(
@@ -928,11 +991,12 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         state: RunState,
         epoch: Epoch,
         calls: &[CallId],
-    ) -> Result<(), crate::HarnessError> {
-        let id = required(calls)?;
-        let call = find_call(&state, &id)?;
-        let hook = self.hooks.before_tool(&state, &call);
-        let event = if !self.knows_tool(&state, &call.name) {
+    ) -> Result<RunState, WriteError> {
+        let id = required(calls).map_err(WriteError::Other)?;
+        let call = find_call(&state, &id).map_err(WriteError::Other)?;
+        let spec = self.tool_spec(&state, &call.name);
+        let hook = self.hooks.before_tool(&state, &call, spec.as_deref()).await;
+        let event = if spec.is_none() {
             match hook {
                 Some(
                     event @ Event::ToolGated {
@@ -959,8 +1023,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 tags: Vec::new(),
             })
         };
-        self.record(state, epoch, event).await?;
-        Ok(())
+        self.record_step(state, epoch, event).await
     }
 
     async fn execute(
@@ -968,10 +1031,11 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         state: RunState,
         epoch: Epoch,
         calls: &[CallId],
-    ) -> Result<(), crate::HarnessError> {
-        let id = required(calls)?;
-        let call = find_call(&state, &id)?;
-        let fresh = self.hooks.before_tool(&state, &call);
+    ) -> Result<RunState, WriteError> {
+        let id = required(calls).map_err(WriteError::Other)?;
+        let call = find_call(&state, &id).map_err(WriteError::Other)?;
+        let spec = self.tool_spec(&state, &call.name);
+        let fresh = self.hooks.before_tool(&state, &call, spec.as_deref()).await;
         match gate_now(&state, &id, fresh.as_ref()) {
             GateNow::Run => {}
             GateNow::Refuse(reason) => {
@@ -979,10 +1043,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             }
             GateNow::Ask | GateNow::Halt => {
                 let Some(event) = fresh else {
-                    return Ok(());
+                    return Ok(state);
                 };
-                self.record(state, epoch, event).await?;
-                return Ok(());
+                return self.record_step(state, epoch, event).await;
             }
         }
         if call.name == START_BACKGROUND {
@@ -993,15 +1056,148 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             .get(&call.name)
             .map(|tool| tool.spec().effect)
             .ok_or_else(|| {
-                crate::HarnessError::Unavailable(format!("unknown tool: {}", call.name))
+                WriteError::Other(crate::HarnessError::Unavailable(format!(
+                    "unknown tool: {}",
+                    call.name
+                )))
             })?;
+        if effect == Effect::Read {
+            return self.execute_reads(state, epoch, call, &calls[1..]).await;
+        }
+        self.execute_one(state, epoch, id, call, effect).await
+    }
+
+    async fn execute_reads(
+        &mut self,
+        state: RunState,
+        epoch: Epoch,
+        first: ToolCall,
+        rest: &[CallId],
+    ) -> Result<RunState, WriteError> {
+        let mut batch = vec![first];
+        // An untrusted read can set `state.tainted` on completion, so later calls
+        // must re-check `before_tool` against the tainted state on the next step.
+        let mut stop_for_taint = !state.tainted
+            && self
+                .tools
+                .get(&batch[0].name)
+                .is_some_and(|tool| tool.spec().untrusted);
+        for next_id in rest {
+            if stop_for_taint {
+                break;
+            }
+            let next_call = find_call(&state, next_id).map_err(WriteError::Other)?;
+            if next_call.name == START_BACKGROUND {
+                break;
+            }
+            let Some(tool) = self.tools.get(&next_call.name) else {
+                break;
+            };
+            let spec = tool.spec();
+            if spec.effect != Effect::Read {
+                break;
+            }
+            let fresh = self.hooks.before_tool(&state, &next_call, Some(spec)).await;
+            if !matches!(gate_now(&state, next_id, fresh.as_ref()), GateNow::Run) {
+                break;
+            }
+            if !state.tainted && spec.untrusted {
+                stop_for_taint = true;
+            }
+            batch.push(next_call);
+        }
+
+        let keys: Vec<IdemKey> = batch
+            .iter()
+            .map(|call| tool_key(&state.id, &call.id))
+            .collect();
+        let started: Vec<Event> = batch
+            .iter()
+            .zip(&keys)
+            .map(|(call, key)| Event::ToolStarted {
+                call: call.id.clone(),
+                effect: Effect::Read,
+                key: key.clone(),
+            })
+            .collect();
+        let start_key = step_key(&state.id, state.seq, EventKind::ToolStarted);
+        let state = self
+            .write_batch_step(state, epoch, start_key, &started)
+            .await?;
+
+        let mut revealed = Vec::with_capacity(batch.len());
+        for call in &batch {
+            let paths = self
+                .tools
+                .get(&call.name)
+                .map(|tool| tool.spec().reveal.clone())
+                .unwrap_or_default();
+            revealed.push(self.guard.reveal(&paths, &call.arguments).await.ok());
+        }
+
+        let mut futures = Vec::new();
+        let mut indices = Vec::new();
+        for (i, ((call, key), args)) in batch.iter().zip(&keys).zip(&revealed).enumerate() {
+            if let Some(args) = args {
+                let tool = self.tools.get(&call.name).ok_or_else(|| {
+                    WriteError::Other(crate::HarnessError::Unavailable(format!(
+                        "unknown tool: {}",
+                        call.name
+                    )))
+                })?;
+                futures.push(tool.execute(&call.id, key, &call.arguments, args));
+                indices.push(i);
+            }
+        }
+        let results = join_all(futures).await;
+
+        let mut outcomes: Vec<ToolOutcome> = (0..batch.len())
+            .map(|_| ToolOutcome::Failed {
+                message: "reveal failed".into(),
+            })
+            .collect();
+        for (idx, result) in indices.into_iter().zip(results) {
+            outcomes[idx] = match result {
+                Ok(content) => ToolOutcome::Ok { content },
+                Err(err) => ToolOutcome::Failed {
+                    message: err.to_string(),
+                },
+            };
+        }
+
+        let mut done = Vec::with_capacity(batch.len());
+        for (call, mut outcome) in batch.into_iter().zip(outcomes) {
+            self.hooks.after_tool(&state, &call, &mut outcome).await;
+            let untrusted = matches!(outcome, ToolOutcome::Ok { .. })
+                && self
+                    .tools
+                    .get(&call.name)
+                    .is_some_and(|tool| tool.spec().untrusted);
+            done.push(Event::ToolDone {
+                call: call.id,
+                outcome,
+                untrusted,
+            });
+        }
+        let done_key = step_key(&state.id, state.seq, EventKind::ToolDone);
+        self.write_batch_step(state, epoch, done_key, &done).await
+    }
+
+    async fn execute_one(
+        &mut self,
+        state: RunState,
+        epoch: Epoch,
+        id: CallId,
+        call: ToolCall,
+        effect: Effect,
+    ) -> Result<RunState, WriteError> {
         let key = tool_key(&state.id, &id);
         let started = Event::ToolStarted {
             call: id.clone(),
             effect,
             key: key.clone(),
         };
-        let state = self.record(state, epoch, started).await?;
+        let state = self.record_step(state, epoch, started).await?;
         let paths = self
             .tools
             .get(&call.name)
@@ -1013,18 +1209,18 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 let mut outcome = ToolOutcome::Failed {
                     message: "reveal failed".into(),
                 };
-                self.hooks.after_tool(&state, &call, &mut outcome);
-                self.record(
-                    state,
-                    epoch,
-                    Event::ToolDone {
-                        call: id,
-                        outcome,
-                        untrusted: false,
-                    },
-                )
-                .await?;
-                return Ok(());
+                self.hooks.after_tool(&state, &call, &mut outcome).await;
+                return self
+                    .record_step(
+                        state,
+                        epoch,
+                        Event::ToolDone {
+                            call: id,
+                            outcome,
+                            untrusted: false,
+                        },
+                    )
+                    .await;
             }
         };
         let mut outcome = match self
@@ -1037,13 +1233,13 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 message: err.to_string(),
             },
         };
-        self.hooks.after_tool(&state, &call, &mut outcome);
+        self.hooks.after_tool(&state, &call, &mut outcome).await;
         let untrusted = matches!(outcome, ToolOutcome::Ok { .. })
             && self
                 .tools
                 .get(&call.name)
                 .is_some_and(|tool| tool.spec().untrusted);
-        self.record(
+        self.record_step(
             state,
             epoch,
             Event::ToolDone {
@@ -1052,8 +1248,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 untrusted,
             },
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     async fn execute_background(
@@ -1062,27 +1257,30 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         epoch: Epoch,
         id: &CallId,
         call: &ToolCall,
-    ) -> Result<(), crate::HarnessError> {
-        let pin = state
-            .pin
-            .clone()
-            .ok_or_else(|| crate::HarnessError::Unavailable("run has no pin".into()))?;
+    ) -> Result<RunState, WriteError> {
+        let pin = state.pin.clone().ok_or_else(|| {
+            WriteError::Other(crate::HarnessError::Unavailable("run has no pin".into()))
+        })?;
         if !pin.tools.contains_key(START_BACKGROUND) {
-            return Err(crate::HarnessError::Unavailable(
+            return Err(WriteError::Other(crate::HarnessError::Unavailable(
                 "start_background is not pinned".into(),
-            ));
+            )));
         }
         let Some(mut task) = child_task(&call.arguments) else {
             return self
                 .reject_tool(state, epoch, call, id, "start_background requires prompt")
                 .await;
         };
-        if let Some(message) = self.child_cap(&state, &pin).await? {
+        if let Some(message) = self
+            .child_cap(&state, &pin)
+            .await
+            .map_err(WriteError::Other)?
+        {
             return self.reject_tool(state, epoch, call, id, message).await;
         }
         task.prompt = match self.guard.text(&task.prompt).await {
             Ok(prompt) => prompt,
-            Err(_) => return Err(self.fail_redaction(state, epoch).await),
+            Err(_) => return Err(WriteError::Other(self.fail_redaction(state, epoch).await)),
         };
         let key = tool_key(&state.id, id);
         let started = Event::ToolStarted {
@@ -1094,7 +1292,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             pin: narrow_pin(&pin, state.usage.total(), &child_limits(&call.arguments)),
             tainted: state.tainted,
         };
-        let state = self.record(state, epoch, started).await?;
+        let state = self.record_step(state, epoch, started).await?;
         let Started { child, spawned } = start_child(
             &self.journal,
             &state.id,
@@ -1104,19 +1302,19 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             &child_pin,
             self.clock.now(),
         )
-        .await?;
+        .await
+        .map_err(WriteError::Other)?;
         let mut outcome = ToolOutcome::Ok {
             content: child.as_str().to_owned(),
         };
-        self.hooks.after_tool(&state, call, &mut outcome);
+        self.hooks.after_tool(&state, call, &mut outcome).await;
         let done = Event::ToolDone {
             call: id.clone(),
             outcome,
             untrusted: child_pin.tainted,
         };
-        self.write_batch(state, epoch, key, &[spawned, done])
-            .await?;
-        Ok(())
+        self.write_batch_step(state, epoch, key, &[spawned, done])
+            .await
     }
 
     async fn reject_tool(
@@ -1126,12 +1324,12 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         call: &ToolCall,
         id: &CallId,
         message: &str,
-    ) -> Result<(), crate::HarnessError> {
+    ) -> Result<RunState, WriteError> {
         let mut outcome = ToolOutcome::Failed {
             message: message.into(),
         };
-        self.hooks.after_tool(&state, call, &mut outcome);
-        self.record(
+        self.hooks.after_tool(&state, call, &mut outcome).await;
+        self.record_step(
             state,
             epoch,
             Event::ToolDone {
@@ -1140,8 +1338,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 untrusted: false,
             },
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     async fn child_cap(
@@ -1166,11 +1363,11 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         Ok(None)
     }
 
-    fn knows_tool(&self, state: &RunState, name: &str) -> bool {
+    fn tool_spec<'a>(&'a self, state: &RunState, name: &str) -> Option<Cow<'a, ToolSpec>> {
         if name == START_BACKGROUND {
-            return background_enabled(state);
+            return background_enabled(state).then(|| Cow::Owned(background_spec()));
         }
-        self.tools.get(name).is_some()
+        self.tools.get(name).map(|tool| Cow::Borrowed(tool.spec()))
     }
 
     fn request(&self, state: &RunState, model: &str) -> Request {
@@ -1199,6 +1396,71 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 .and_then(|pin| pin.response_format.clone()),
         }
     }
+}
+
+enum WriteError {
+    Conflict(Box<RunState>, Seq),
+    Idempotency(Box<RunState>),
+    Other(crate::HarnessError),
+}
+
+impl WriteError {
+    fn into_harness(self) -> crate::HarnessError {
+        match self {
+            WriteError::Conflict(_, seq) => crate::HarnessError::Conflict(seq),
+            WriteError::Idempotency(_) => crate::HarnessError::Idempotency,
+            WriteError::Other(err) => err,
+        }
+    }
+}
+
+fn model_context(state: &RunState, turn: u32, attempt: u32) -> ModelContext {
+    ModelContext {
+        run: Some(state.id.clone()),
+        turn,
+        attempt,
+        meta: state
+            .pin
+            .as_ref()
+            .map(|pin| pin.meta.clone())
+            .unwrap_or_default(),
+    }
+}
+
+async fn join_all<T: Send>(
+    futures: Vec<pin::Pin<Box<dyn Future<Output = T> + Send + '_>>>,
+) -> Vec<T> {
+    let len = futures.len();
+    let mut pending: Vec<Option<_>> = futures.into_iter().map(Some).collect();
+    let mut results: Vec<Option<T>> = (0..len).map(|_| None).collect();
+    let mut remaining = len;
+
+    std::future::poll_fn(|cx| {
+        loop {
+            let mut progressed = false;
+            for (slot, result) in pending.iter_mut().zip(results.iter_mut()) {
+                if let Some(fut) = slot.as_mut()
+                    && let std::task::Poll::Ready(value) = fut.as_mut().poll(cx)
+                {
+                    *result = Some(value);
+                    *slot = None;
+                    remaining -= 1;
+                    progressed = true;
+                }
+            }
+            if remaining == 0 {
+                let done = results
+                    .iter_mut()
+                    .map(|r| r.take().expect("all joined futures completed"))
+                    .collect();
+                return std::task::Poll::Ready(done);
+            }
+            if !progressed {
+                return std::task::Poll::Pending;
+            }
+        }
+    })
+    .await
 }
 
 /// How many `ParentRef` links sit between `state` and a root.
@@ -1475,9 +1737,9 @@ mod tests {
     use crate::testing::ScriptedProvider;
     use crate::tool::ToolSpec;
     use crate::{
-        Effect, ErrorClass, FinishReason, HarnessError, Hooks, Journal, MemJournal, ModelError,
-        Part, PartKind, Recovery, Resolution, Response, ResponseFormat, Risk, State, Tool,
-        ToolError, Usage,
+        Effect, ErrorClass, FinishReason, Gate, HarnessError, HookFuture, Hooks, Journal,
+        MemJournal, ModelError, Part, PartKind, Recovery, Resolution, Response, ResponseFormat,
+        Risk, State, Tool, ToolError, Usage, hook_ready,
     };
 
     type TestAgent<J = MemJournal> = Agent<J, ScriptedProvider, Manual, NoopWaker, NoopEngine>;
@@ -1485,8 +1747,13 @@ mod tests {
     struct AllowAll;
 
     impl Hooks for AllowAll {
-        fn before_tool(&self, _: &RunState, _: &ToolCall) -> Option<Decision> {
-            Some(Decision::Allow)
+        fn before_tool<'a>(
+            &'a self,
+            _: &'a RunState,
+            _: &'a ToolCall,
+            _: Option<&'a ToolSpec>,
+        ) -> HookFuture<'a, Option<Gate>> {
+            hook_ready(Some(Gate::allow()))
         }
     }
 
@@ -1553,8 +1820,12 @@ mod tests {
     struct Retry(Duration);
 
     impl Hooks for Retry {
-        fn recover(&self, _: &RunState, _: &ModelError) -> Option<Recovery> {
-            Some(Recovery::Retry { after: self.0 })
+        fn recover<'a>(
+            &'a self,
+            _: &'a RunState,
+            _: &'a ModelError,
+        ) -> HookFuture<'a, Option<Recovery>> {
+            hook_ready(Some(Recovery::Retry { after: self.0 }))
         }
     }
 
@@ -1565,13 +1836,18 @@ mod tests {
     }
 
     impl Hooks for AwaitApproval {
-        fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
-            match &self.wait {
-                Wait::Approval { call: id, .. } if id == &call.id => Some(Decision::Await {
-                    wait: self.wait.clone(),
-                }),
-                _ => Some(Decision::Allow),
-            }
+        fn before_tool<'a>(
+            &'a self,
+            _: &'a RunState,
+            call: &'a ToolCall,
+            _: Option<&'a ToolSpec>,
+        ) -> HookFuture<'a, Option<Gate>> {
+            hook_ready(Some(match &self.wait {
+                Wait::Approval { call: id, .. } if id == &call.id => {
+                    Gate::await_wait(self.wait.clone())
+                }
+                _ => Gate::allow(),
+            }))
         }
     }
 
@@ -1658,10 +1934,13 @@ mod tests {
     struct AlwaysAwait(Wait);
 
     impl Hooks for AlwaysAwait {
-        fn before_tool(&self, _: &RunState, _: &ToolCall) -> Option<Decision> {
-            Some(Decision::Await {
-                wait: self.0.clone(),
-            })
+        fn before_tool<'a>(
+            &'a self,
+            _: &'a RunState,
+            _: &'a ToolCall,
+            _: Option<&'a ToolSpec>,
+        ) -> HookFuture<'a, Option<Gate>> {
+            hook_ready(Some(Gate::await_wait(self.0.clone())))
         }
     }
 
@@ -1856,16 +2135,21 @@ mod tests {
     }
 
     impl Hooks for TaintPolicy {
-        fn before_tool(&self, state: &RunState, call: &ToolCall) -> Option<Decision> {
+        fn before_tool<'a>(
+            &'a self,
+            state: &'a RunState,
+            call: &'a ToolCall,
+            _: Option<&'a ToolSpec>,
+        ) -> HookFuture<'a, Option<Gate>> {
             self.seen.fetch_add(1, Ordering::Relaxed);
             if call.name != "shell" {
-                return Some(Decision::Allow);
+                return hook_ready(Some(Gate::allow()));
             }
             let ask = || Wait::Approval {
                 id: WaitId::new("approve"),
                 call: call.id.clone(),
             };
-            Some(match (state.tainted, self.mode) {
+            hook_ready(Some(Gate::from(match (state.tainted, self.mode) {
                 (true, Mode::Halt) => Decision::Halt {
                     reason: StopReason::Policy,
                 },
@@ -1880,7 +2164,7 @@ mod tests {
                 },
                 (false, Mode::Ask | Mode::Again | Mode::Halt) => Decision::Await { wait: ask() },
                 _ => Decision::Allow,
-            })
+            })))
         }
     }
 
@@ -3070,10 +3354,13 @@ mod tests {
     struct AwaitChild(Wait);
 
     impl Hooks for AwaitChild {
-        fn before_tool(&self, _: &RunState, _: &ToolCall) -> Option<Decision> {
-            Some(Decision::Await {
-                wait: self.0.clone(),
-            })
+        fn before_tool<'a>(
+            &'a self,
+            _: &'a RunState,
+            _: &'a ToolCall,
+            _: Option<&'a ToolSpec>,
+        ) -> HookFuture<'a, Option<Gate>> {
+            hook_ready(Some(Gate::await_wait(self.0.clone())))
         }
     }
 
@@ -3344,24 +3631,34 @@ mod tests {
     struct AwaitNamed(&'static str);
 
     impl Hooks for AwaitNamed {
-        fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
-            (call.name == self.0).then(|| Decision::Await {
-                wait: Wait::User {
+        fn before_tool<'a>(
+            &'a self,
+            _: &'a RunState,
+            call: &'a ToolCall,
+            _: Option<&'a ToolSpec>,
+        ) -> HookFuture<'a, Option<Gate>> {
+            hook_ready((call.name == self.0).then(|| {
+                Gate::await_wait(Wait::User {
                     id: WaitId::new("user"),
-                },
-            })
+                })
+            }))
         }
     }
 
     struct AwaitSeq(&'static str);
 
     impl Hooks for AwaitSeq {
-        fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
-            (call.name == self.0).then(|| Decision::Await {
-                wait: Wait::User {
+        fn before_tool<'a>(
+            &'a self,
+            _: &'a RunState,
+            call: &'a ToolCall,
+            _: Option<&'a ToolSpec>,
+        ) -> HookFuture<'a, Option<Gate>> {
+            hook_ready((call.name == self.0).then(|| {
+                Gate::await_wait(Wait::User {
                     id: WaitId::new(format!("user-{}", call.id)),
-                },
-            })
+                })
+            }))
         }
     }
 
@@ -3770,10 +4067,13 @@ mod tests {
     struct Deny(&'static str);
 
     impl Hooks for Deny {
-        fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
-            (call.name == self.0).then(|| Decision::Deny {
-                reason: "no".into(),
-            })
+        fn before_tool<'a>(
+            &'a self,
+            _: &'a RunState,
+            call: &'a ToolCall,
+            _: Option<&'a ToolSpec>,
+        ) -> HookFuture<'a, Option<Gate>> {
+            hook_ready((call.name == self.0).then(|| Gate::deny("no")))
         }
     }
 
@@ -4046,10 +4346,13 @@ mod tests {
 
         struct HaltUnknown;
         impl Hooks for HaltUnknown {
-            fn before_tool(&self, _: &RunState, _: &ToolCall) -> Option<Decision> {
-                Some(Decision::Halt {
-                    reason: StopReason::Policy,
-                })
+            fn before_tool<'a>(
+                &'a self,
+                _: &'a RunState,
+                _: &'a ToolCall,
+                _: Option<&'a ToolSpec>,
+            ) -> HookFuture<'a, Option<Gate>> {
+                hook_ready(Some(Gate::halt(StopReason::Policy)))
             }
         }
         let mut worker = test_agent(
@@ -4528,6 +4831,691 @@ mod tests {
             ))
             .unwrap()
             .is_empty()
+        );
+    }
+
+    fn block<F: Future>(fut: F) -> F::Output {
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct Flag(AtomicBool);
+        impl Wake for Flag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let flag = Arc::new(Flag(AtomicBool::new(true)));
+        let waker = Waker::from(flag.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
+        for _ in 0..1_000 {
+            if !flag.0.swap(false, Ordering::SeqCst) {
+                panic!("future deadlocked: returned Pending without waking");
+            }
+            if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
+                return value;
+            }
+        }
+        panic!("future exceeded poll budget");
+    }
+
+    async fn yield_once() {
+        let mut yielded = false;
+        std::future::poll_fn(|cx| {
+            if yielded {
+                std::task::Poll::Ready(())
+            } else {
+                yielded = true;
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    #[test]
+    fn async_hooks_yield_pending_and_persist_gate_tags_and_verdict() {
+        struct AsyncPolicy;
+
+        impl Hooks for AsyncPolicy {
+            fn before_tool<'a>(
+                &'a self,
+                _: &'a RunState,
+                call: &'a ToolCall,
+                _: Option<&'a ToolSpec>,
+            ) -> HookFuture<'a, Option<Gate>> {
+                Box::pin(async move {
+                    yield_once().await;
+                    Some(
+                        Gate::allow()
+                            .with_tag("policy", "async-check")
+                            .with_tag("tool", call.name.clone()),
+                    )
+                })
+            }
+
+            fn check_output<'a>(
+                &'a self,
+                _: &'a RunState,
+                output: &'a str,
+            ) -> HookFuture<'a, Option<Verdict>> {
+                let ok = output == "final";
+                Box::pin(async move {
+                    yield_once().await;
+                    Some(if ok {
+                        Verdict::Accept
+                    } else {
+                        Verdict::Block {
+                            reason: "unexpected".into(),
+                        }
+                    })
+                })
+            }
+        }
+
+        let mut tools = ToolRegistry::new();
+        tools.add(Box::new(Ping)).unwrap();
+        let mut hooks = HookList::new();
+        hooks.push("async_policy", AsyncPolicy);
+        let mut worker = Agent::new(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![Ok(call("c1", "ping")), Ok(text("final"))]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_tools(tools)
+        .with_hooks(hooks);
+
+        let input = input("async-hooks");
+        let Outcome::Done(done) = block(worker.run(&input)).unwrap() else {
+            panic!("async hook run did not finish");
+        };
+        assert_eq!(done.state, State::Done);
+        assert_eq!(done.stop, Some(StopReason::Completed));
+        assert_eq!(answer(&done).as_deref(), Some("final"));
+
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        assert!(log.iter().any(|rec| matches!(
+            &rec.event,
+            Event::ToolGated {
+                call,
+                decision: Decision::Allow,
+                by: Some(hook),
+                tags,
+            } if call.as_str() == "c1"
+                && hook == "async_policy"
+                && tags == &[
+                    crate::Tag { key: "policy".into(), value: "async-check".into() },
+                    crate::Tag { key: "tool".into(), value: "ping".into() },
+                ]
+        )));
+        assert!(log.iter().any(|rec| matches!(
+            &rec.event,
+            Event::OutputChecked {
+                verdict: Verdict::Accept,
+                hook: Some(hook),
+            } if hook == "async_policy"
+        )));
+    }
+
+    #[test]
+    fn before_tool_receives_tool_spec_and_gates_by_risk() {
+        struct RiskGate {
+            seen_none: Arc<AtomicUsize>,
+        }
+
+        impl Hooks for RiskGate {
+            fn before_tool<'a>(
+                &'a self,
+                _: &'a RunState,
+                call: &'a ToolCall,
+                spec: Option<&'a ToolSpec>,
+            ) -> HookFuture<'a, Option<Gate>> {
+                let Some(spec) = spec else {
+                    self.seen_none.fetch_add(1, Ordering::Relaxed);
+                    return hook_ready(None);
+                };
+                let gate = match spec.risk {
+                    Risk::Read => Gate::allow().with_tag("risk", "read"),
+                    Risk::Write | Risk::Dangerous => Gate::await_wait(Wait::Approval {
+                        id: WaitId::new(format!("approve-{}", call.id)),
+                        call: call.id.clone(),
+                    })
+                    .with_tag("risk", spec.risk.to_string()),
+                };
+                hook_ready(Some(gate))
+            }
+        }
+
+        let (read_hits, write_hits, seen_none) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let mut tools = ToolRegistry::new();
+        tools
+            .add(Box::new(named("reader", Risk::Read, false, &read_hits)))
+            .unwrap();
+        tools
+            .add(Box::new(NamedTool {
+                spec: ToolSpec {
+                    name: "writer".into(),
+                    description: "write".into(),
+                    parameters: None,
+                    risk: Risk::Write,
+                    effect: Effect::Once,
+                    reveal: crate::RevealPaths::default(),
+                    untrusted: false,
+                },
+                hits: write_hits.clone(),
+            }))
+            .unwrap();
+
+        let mut hooks = HookList::new();
+        hooks.push(
+            "risk_gate",
+            RiskGate {
+                seen_none: seen_none.clone(),
+            },
+        );
+        let mut worker = Agent::new(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![
+                Ok(call("c1", "reader")),
+                Ok(call("c2", "ghost")),
+                Ok(call("c3", "writer")),
+                Ok(text("done")),
+            ]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_tools(tools)
+        .with_hooks(hooks);
+
+        let input = input("risk-spec");
+        let Outcome::Parked(parked) = ready(worker.run(&input)).unwrap() else {
+            panic!("write tool should require approval");
+        };
+        assert_eq!(
+            (
+                read_hits.load(Ordering::Relaxed),
+                write_hits.load(Ordering::Relaxed),
+                seen_none.load(Ordering::Relaxed),
+                parked.waits[0].id().as_str(),
+            ),
+            (1, 0, 1, "approve-c3")
+        );
+
+        let done = ready(worker.signal(
+            &input.run,
+            &WaitId::new("approve-c3"),
+            Signal::approved(Some("ops".into())),
+        ))
+        .unwrap();
+        assert_eq!(
+            (
+                done.state,
+                write_hits.load(Ordering::Relaxed),
+                answer(&done).as_deref()
+            ),
+            (State::Done, 1, Some("done"))
+        );
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        assert!(log.iter().any(|rec| matches!(
+            &rec.event,
+            Event::ToolGated {
+                call,
+                decision: Decision::Await { .. },
+                tags,
+                ..
+            } if call.as_str() == "c3"
+                && tags == &[crate::Tag { key: "risk".into(), value: "write".into() }]
+        )));
+    }
+
+    #[test]
+    fn model_and_tool_observers_receive_context_and_meta() {
+        use crate::{ModelObserve, ToolCallMeta, ToolObserve, WrapModel, WrapTool};
+
+        #[derive(Default)]
+        struct RecordedModel {
+            before: Mutex<Vec<(ModelContext, String)>>,
+            after: Mutex<Vec<(ModelContext, bool)>>,
+        }
+
+        impl ModelObserve for Arc<RecordedModel> {
+            async fn before(&self, ctx: &ModelContext, req: &Request) {
+                self.before
+                    .lock()
+                    .unwrap()
+                    .push((ctx.clone(), req.model.clone()));
+            }
+
+            async fn after(&self, ctx: &ModelContext, result: &Result<Response, ModelError>) {
+                self.after
+                    .lock()
+                    .unwrap()
+                    .push((ctx.clone(), result.is_ok()));
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordedTool {
+            before: Mutex<Vec<(String, CallId, IdemKey, serde_json::Value)>>,
+            after: Mutex<Vec<(String, CallId, IdemKey, bool)>>,
+        }
+
+        impl ToolObserve for Arc<RecordedTool> {
+            async fn before(&self, meta: ToolCallMeta<'_>, redacted: &serde_json::Value) {
+                self.before.lock().unwrap().push((
+                    meta.name.to_owned(),
+                    meta.call.clone(),
+                    meta.key.clone(),
+                    redacted.clone(),
+                ));
+            }
+
+            async fn after(&self, meta: ToolCallMeta<'_>, result: &Result<String, ToolError>) {
+                self.after.lock().unwrap().push((
+                    meta.name.to_owned(),
+                    meta.call.clone(),
+                    meta.key.clone(),
+                    result.is_ok(),
+                ));
+            }
+        }
+
+        let model_obs = Arc::new(RecordedModel::default());
+        let tool_obs = Arc::new(RecordedTool::default());
+        let mut tools = ToolRegistry::new();
+        tools
+            .add(Box::new(WrapTool::new(Ping, tool_obs.clone())))
+            .unwrap();
+        let model = WrapModel::new(
+            ScriptedProvider::new(vec![
+                Err(boom()),
+                Ok(Response {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: CallId::new("c1"),
+                        name: "ping".into(),
+                        arguments: json!({"q": "hi"}),
+                    }],
+                    finish: FinishReason::ToolCalls,
+                    usage: Usage::default(),
+                    opaque: None,
+                    source: None,
+                }),
+                Ok(text("done")),
+            ]),
+            model_obs.clone(),
+        );
+
+        let mut input = input("obs-run");
+        input.pin.meta = RunMeta {
+            owner: Some("alice".into()),
+            tenant: Some("acme".into()),
+            tags: std::collections::BTreeMap::from([("env".into(), "prod".into())]),
+        };
+
+        let mut hooks = allow_hooks();
+        hooks.push("retry", Retry(Duration::ZERO));
+        let mut worker = Agent::new(
+            MemJournal::new(),
+            model,
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_tools(tools)
+        .with_hooks(hooks);
+
+        let Outcome::Done(done) = ready(worker.run(&input)).unwrap() else {
+            panic!("observe run did not finish");
+        };
+        assert_eq!(done.state, State::Done);
+
+        let before_model = model_obs.before.lock().unwrap().clone();
+        let after_model = model_obs.after.lock().unwrap().clone();
+        let want_meta = input.pin.meta.clone();
+        let expected_contexts = vec![
+            ModelContext {
+                run: Some(RunId::new("obs-run")),
+                turn: 1,
+                attempt: 0,
+                meta: want_meta.clone(),
+            },
+            ModelContext {
+                run: Some(RunId::new("obs-run")),
+                turn: 1,
+                attempt: 1,
+                meta: want_meta.clone(),
+            },
+            ModelContext {
+                run: Some(RunId::new("obs-run")),
+                turn: 2,
+                attempt: 0,
+                meta: want_meta,
+            },
+        ];
+        assert_eq!(
+            before_model
+                .iter()
+                .map(|(ctx, _)| ctx.clone())
+                .collect::<Vec<_>>(),
+            expected_contexts
+        );
+        assert_eq!(
+            after_model,
+            vec![
+                (expected_contexts[0].clone(), false),
+                (expected_contexts[1].clone(), true),
+                (expected_contexts[2].clone(), true),
+            ]
+        );
+        assert_eq!(worker.model.inner().contexts(), expected_contexts);
+
+        let before_tool = tool_obs.before.lock().unwrap().clone();
+        let after_tool = tool_obs.after.lock().unwrap().clone();
+        let want_key = tool_key(&input.run, &CallId::new("c1"));
+        assert_eq!(
+            before_tool,
+            vec![(
+                "ping".into(),
+                CallId::new("c1"),
+                want_key.clone(),
+                json!({"q": "hi"}),
+            )]
+        );
+        assert_eq!(
+            after_tool,
+            vec![("ping".into(), CallId::new("c1"), want_key, true)]
+        );
+    }
+
+    #[test]
+    fn drive_reads_from_seq_zero_only_once_across_a_multi_turn_tool_run() {
+        struct CountingJournal {
+            inner: MemJournal,
+            reads: Mutex<Vec<Seq>>,
+        }
+
+        impl Journal for CountingJournal {
+            fn append(
+                &self,
+                run: &RunId,
+                expected: Seq,
+                epoch: Epoch,
+                idem: &IdemKey,
+                at: Timestamp,
+                events: &[Event],
+            ) -> impl Future<Output = Result<Seq, HarnessError>> + Send {
+                self.inner.append(run, expected, epoch, idem, at, events)
+            }
+
+            fn read(
+                &self,
+                run: &RunId,
+                after: Seq,
+            ) -> impl Future<Output = Result<Vec<Recorded>, HarnessError>> + Send {
+                self.reads.lock().unwrap().push(after);
+                self.inner.read(run, after)
+            }
+        }
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut tools = grep(&hits);
+        tools.add(Box::new(Ping)).unwrap();
+        let mut hooks = allow_hooks();
+        hooks.push("retry", Retry(Duration::from_secs(1)));
+
+        let mut worker = Agent::new(
+            CountingJournal {
+                inner: MemJournal::new(),
+                reads: Mutex::new(Vec::new()),
+            },
+            ScriptedProvider::new(vec![
+                Err(boom()),
+                Ok(call("c1", "grep")),
+                Ok(call("c2", "ping")),
+                Ok(text("done")),
+            ]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_tools(tools)
+        .with_hooks(hooks);
+
+        let input = input("inc-fold");
+        let Outcome::Done(done) = ready(worker.run(&input)).unwrap() else {
+            panic!("incremental fold run did not finish");
+        };
+        assert_eq!(done.state, State::Done);
+        assert_eq!(answer(&done).as_deref(), Some("done"));
+
+        let reads = worker.journal.reads.lock().unwrap().clone();
+        let zero_reads = reads.iter().filter(|&&seq| seq == Seq::new(0)).count();
+        assert_eq!(zero_reads, 1, "expected exactly one Seq(0) read: {reads:?}");
+        assert!(
+            reads.iter().skip(1).all(|&seq| seq > Seq::new(0)),
+            "subsequent reads must be incremental deltas: {reads:?}"
+        );
+
+        let full = ready(worker.journal.inner.read(&input.run, Seq::new(0))).unwrap();
+        assert_eq!(fold(&input.run, &full).unwrap(), done);
+    }
+
+    #[test]
+    fn contiguous_read_tools_run_concurrently_while_non_reads_stay_serial() {
+        use std::sync::atomic::AtomicBool;
+        use std::task::Poll;
+
+        struct BarrierState {
+            arrived: AtomicUsize,
+            second_done: AtomicBool,
+            order: Mutex<Vec<&'static str>>,
+        }
+
+        struct BarrierRead {
+            spec: ToolSpec,
+            is_first: bool,
+            label: &'static str,
+            barrier: Arc<BarrierState>,
+        }
+
+        impl Tool for BarrierRead {
+            fn spec(&self) -> &ToolSpec {
+                &self.spec
+            }
+
+            fn call<'a>(
+                &'a self,
+                _: &'a CallId,
+                _: &'a IdemKey,
+                _: &'a serde_json::Value,
+            ) -> pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>
+            {
+                let is_first = self.is_first;
+                let label = self.label;
+                let barrier = self.barrier.clone();
+                let mut registered = false;
+                let mut second_yielded = false;
+                Box::pin(std::future::poll_fn(move |cx| {
+                    if !registered {
+                        registered = true;
+                        barrier.arrived.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if is_first {
+                        if barrier.second_done.load(Ordering::SeqCst) {
+                            barrier.order.lock().unwrap().push(label);
+                            Poll::Ready(Ok(format!("res-{label}")))
+                        } else {
+                            // Deliberately does NOT wake itself: deadlocks if polled serially.
+                            Poll::Pending
+                        }
+                    } else if !second_yielded {
+                        second_yielded = true;
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    } else if barrier.arrived.load(Ordering::SeqCst) >= 2 {
+                        barrier.order.lock().unwrap().push(label);
+                        barrier.second_done.store(true, Ordering::SeqCst);
+                        cx.waker().wake_by_ref();
+                        Poll::Ready(Ok(format!("res-{label}")))
+                    } else {
+                        Poll::Pending
+                    }
+                }))
+            }
+        }
+
+        let barrier = Arc::new(BarrierState {
+            arrived: AtomicUsize::new(0),
+            second_done: AtomicBool::new(false),
+            order: Mutex::new(Vec::new()),
+        });
+        let read_spec = |name: &str| ToolSpec {
+            name: name.into(),
+            description: name.into(),
+            parameters: None,
+            risk: Risk::Read,
+            effect: Effect::Read,
+            reveal: crate::RevealPaths::default(),
+            untrusted: false,
+        };
+        let once_hits = Arc::new(AtomicUsize::new(0));
+        let idem_hits = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolRegistry::new();
+        tools
+            .add(Box::new(BarrierRead {
+                spec: read_spec("read_a"),
+                is_first: true,
+                label: "a",
+                barrier: barrier.clone(),
+            }))
+            .unwrap();
+        tools
+            .add(Box::new(BarrierRead {
+                spec: read_spec("read_b"),
+                is_first: false,
+                label: "b",
+                barrier: barrier.clone(),
+            }))
+            .unwrap();
+        tools
+            .add(Box::new(NamedTool {
+                spec: ToolSpec {
+                    name: "write_once".into(),
+                    description: "once".into(),
+                    parameters: None,
+                    risk: Risk::Write,
+                    effect: Effect::Once,
+                    reveal: crate::RevealPaths::default(),
+                    untrusted: false,
+                },
+                hits: once_hits.clone(),
+            }))
+            .unwrap();
+        tools
+            .add(Box::new(NamedTool {
+                spec: ToolSpec {
+                    name: "write_idem".into(),
+                    description: "idem".into(),
+                    parameters: None,
+                    risk: Risk::Write,
+                    effect: Effect::Idempotent,
+                    reveal: crate::RevealPaths::default(),
+                    untrusted: false,
+                },
+                hits: idem_hits.clone(),
+            }))
+            .unwrap();
+
+        let multi = Response {
+            text: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    id: CallId::new("c1"),
+                    name: "read_a".into(),
+                    arguments: json!({}),
+                },
+                ToolCall {
+                    id: CallId::new("c2"),
+                    name: "read_b".into(),
+                    arguments: json!({}),
+                },
+                ToolCall {
+                    id: CallId::new("c3"),
+                    name: "write_once".into(),
+                    arguments: json!({}),
+                },
+                ToolCall {
+                    id: CallId::new("c4"),
+                    name: "write_idem".into(),
+                    arguments: json!({}),
+                },
+            ],
+            finish: FinishReason::ToolCalls,
+            usage: Usage::default(),
+            opaque: None,
+            source: None,
+        };
+
+        let mut worker = agent(
+            vec![Ok(multi), Ok(text("all done"))],
+            tools,
+            HookList::new(),
+        );
+        let input = input("parallel-reads");
+        let Outcome::Done(done) = block(worker.run(&input)).unwrap() else {
+            panic!("parallel read run did not finish");
+        };
+        assert_eq!(done.state, State::Done);
+        assert_eq!(answer(&done).as_deref(), Some("all done"));
+        assert_eq!(
+            (
+                once_hits.load(Ordering::Relaxed),
+                idem_hits.load(Ordering::Relaxed)
+            ),
+            (1, 1)
+        );
+        assert_eq!(*barrier.order.lock().unwrap(), ["b", "a"]);
+
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let timeline: Vec<(EventKind, String)> = log
+            .iter()
+            .filter_map(|rec| match &rec.event {
+                Event::ToolStarted { call, .. } => Some((EventKind::ToolStarted, call.to_string())),
+                Event::ToolDone { call, .. } => Some((EventKind::ToolDone, call.to_string())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            timeline,
+            vec![
+                (EventKind::ToolStarted, "c1".into()),
+                (EventKind::ToolStarted, "c2".into()),
+                (EventKind::ToolDone, "c1".into()),
+                (EventKind::ToolDone, "c2".into()),
+                (EventKind::ToolStarted, "c3".into()),
+                (EventKind::ToolDone, "c3".into()),
+                (EventKind::ToolStarted, "c4".into()),
+                (EventKind::ToolDone, "c4".into()),
+            ]
+        );
+        let tool_msgs: Vec<(&str, &str)> = done
+            .history
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| (m.name.as_deref().unwrap(), m.content.as_str()))
+            .collect();
+        assert_eq!(
+            tool_msgs,
+            vec![
+                ("read_a", "res-a"),
+                ("read_b", "res-b"),
+                ("write_once", "write_once"),
+                ("write_idem", "write_idem"),
+            ]
         );
     }
 }

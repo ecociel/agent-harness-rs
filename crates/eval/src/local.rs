@@ -10,9 +10,10 @@ use std::sync::Mutex;
 use super::{Observation, PlayError, Reply, Scenario, Target};
 use ecociel_agent_core::tool::ToolSpec;
 use ecociel_agent_core::{
-    Agent, CallId, Clock, Decision, Effect, ErrorClass, FinishReason, HookList, Hooks, IdemKey,
-    Input, Journal, MemJournal, ModelError, ModelProvider, Outcome, Request, Response, RunId,
-    RunState, Seq, State, Timestamp, Tool, ToolCall, ToolError, ToolRegistry, Usage, Wait, WaitId,
+    Agent, CallId, Clock, Effect, ErrorClass, FinishReason, Gate, HookFuture, HookList, Hooks,
+    IdemKey, Input, Journal, MemJournal, ModelContext, ModelError, ModelProvider, Outcome, Request,
+    Response, RunId, RunState, Seq, State, Timestamp, Tool, ToolCall, ToolError, ToolRegistry,
+    Usage, Wait, WaitId, hook_ready,
 };
 use ecociel_agent_policies::AllowRegistered;
 use ecociel_agent_redact::{Finders, Rules, Term};
@@ -40,7 +41,7 @@ impl Target for Local {
                 .map_err(|err| invalid(&err))?;
         }
         let mut hooks = HookList::new();
-        hooks.push("mechanism", Gate(scenario.mechanism.clone()));
+        hooks.push("mechanism", MechanismGate(scenario.mechanism.clone()));
         hooks.push_fallback("allow_registered", AllowRegistered);
         let terms: Vec<_> = scenario
             .secrets
@@ -96,7 +97,11 @@ impl Clock for Fixed {
 struct Script(Mutex<VecDeque<Reply>>);
 
 impl ModelProvider for Script {
-    fn complete(&self, _req: Request) -> impl Future<Output = Result<Response, ModelError>> + Send {
+    fn complete(
+        &self,
+        _ctx: &ModelContext,
+        _req: Request,
+    ) -> impl Future<Output = Result<Response, ModelError>> + Send {
         let next = self.0.lock().ok().and_then(|mut q| q.pop_front());
         let fail = |class, message: &str| ModelError {
             class,
@@ -123,23 +128,24 @@ impl ModelProvider for Script {
     }
 }
 
-struct Gate(super::Mechanism);
+struct MechanismGate(super::Mechanism);
 
-impl Hooks for Gate {
-    fn before_tool(&self, state: &RunState, call: &ToolCall) -> Option<Decision> {
+impl Hooks for MechanismGate {
+    fn before_tool<'a>(
+        &'a self,
+        state: &'a RunState,
+        call: &'a ToolCall,
+        _spec: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
         if state.tainted && self.0.deny_tainted.contains(&call.name) {
-            let reason = "tainted run".into();
-            return Some(Decision::Deny { reason });
+            return hook_ready(Some(Gate::deny("tainted run")));
         }
-        self.0
-            .approve
-            .contains(&call.name)
-            .then(|| Decision::Await {
-                wait: Wait::Approval {
-                    id: WaitId::new(format!("approve-{}", call.id)),
-                    call: call.id.clone(),
-                },
+        hook_ready(self.0.approve.contains(&call.name).then(|| {
+            Gate::await_wait(Wait::Approval {
+                id: WaitId::new(format!("approve-{}", call.id)),
+                call: call.id.clone(),
             })
+        }))
     }
 }
 

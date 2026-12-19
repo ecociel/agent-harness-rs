@@ -2,7 +2,9 @@
 
 use std::future::Future;
 
-use crate::{ErrorClass, Message, ModelError, Request, Response, Role, RunState, Usage};
+use crate::{
+    ErrorClass, Message, ModelContext, ModelError, Request, Response, Role, RunState, Usage,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompactionPlan {
@@ -18,6 +20,7 @@ pub trait Compactor: Send + Sync {
 
     fn summarize<'a>(
         &'a self,
+        ctx: &'a ModelContext,
         req: Request,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<Response, ModelError>> + Send + 'a>>;
 
@@ -41,6 +44,7 @@ pub struct NoCompact;
 impl Compactor for NoCompact {
     fn summarize<'a>(
         &'a self,
+        _: &'a ModelContext,
         _: Request,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<Response, ModelError>> + Send + 'a>> {
         Box::pin(std::future::ready(Err(ModelError {

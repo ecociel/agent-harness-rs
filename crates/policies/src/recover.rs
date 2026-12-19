@@ -5,7 +5,9 @@
 
 use std::time::Duration;
 
-use ecociel_agent_core::{ErrorClass, Hooks, ModelError, Recovery, RunId, RunState};
+use ecociel_agent_core::{
+    ErrorClass, HookFuture, Hooks, ModelError, Recovery, RunId, RunState, hook_ready,
+};
 
 /// Attempts when `Pin.max_model_attempts` is unset.
 pub const DEFAULT_ATTEMPTS: u32 = 3;
@@ -130,8 +132,12 @@ impl Default for DefaultRecover {
 }
 
 impl Hooks for DefaultRecover {
-    fn recover(&self, state: &RunState, err: &ModelError) -> Option<Recovery> {
-        Some(self.decide(state, err))
+    fn recover<'a>(
+        &'a self,
+        state: &'a RunState,
+        err: &'a ModelError,
+    ) -> HookFuture<'a, Option<Recovery>> {
+        hook_ready(Some(self.decide(state, err)))
     }
 }
 
@@ -260,6 +266,14 @@ mod tests {
 
     #[test]
     fn default_recover_hook_honors_custom_parameters() {
+        let ready = |fut: HookFuture<'_, Option<Recovery>>| {
+            let mut fut = fut;
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(value) => value,
+                std::task::Poll::Pending => panic!("hook future stayed pending"),
+            }
+        };
         let mut s = state(1);
         s.pin.as_mut().unwrap().max_model_attempts = None;
         s.pin.as_mut().unwrap().fallback_models.clear();
@@ -269,7 +283,11 @@ mod tests {
             .with_max_delay(Duration::from_millis(100))
             .with_compact_on_context_length(false);
         assert_eq!(
-            Hooks::recover(&policy, &s, &err(ErrorClass::Transient, None)),
+            ready(Hooks::recover(
+                &policy,
+                &s,
+                &err(ErrorClass::Transient, None)
+            )),
             Some(Recovery::GiveUp)
         );
 
@@ -288,15 +306,19 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            Hooks::recover(&policy, &s, &err(ErrorClass::ContextLength, None)),
+            ready(Hooks::recover(
+                &policy,
+                &s,
+                &err(ErrorClass::ContextLength, None)
+            )),
             Some(Recovery::GiveUp)
         );
         assert_eq!(
-            Hooks::recover(
+            ready(Hooks::recover(
                 &DefaultRecover::new(),
                 &s,
                 &err(ErrorClass::ContextLength, None)
-            ),
+            )),
             Some(Recovery::Retry {
                 after: Duration::ZERO
             })

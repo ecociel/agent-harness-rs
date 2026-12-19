@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use ecociel_agent_core::{Decision, HookList, Hooks, RunState, ToolCall};
+use ecociel_agent_core::tool::ToolSpec;
+use ecociel_agent_core::{Gate, HookFuture, HookList, Hooks, RunState, ToolCall, hook_ready};
 
 use crate::DefaultRecover;
 
@@ -13,8 +14,13 @@ use crate::DefaultRecover;
 pub struct AllowRegistered;
 
 impl Hooks for AllowRegistered {
-    fn before_tool(&self, _state: &RunState, _call: &ToolCall) -> Option<Decision> {
-        Some(Decision::Allow)
+    fn before_tool<'a>(
+        &'a self,
+        _state: &'a RunState,
+        _call: &'a ToolCall,
+        _spec: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        hook_ready(Some(Gate::allow()))
     }
 }
 
@@ -51,17 +57,20 @@ impl DenyTainted {
 }
 
 impl Hooks for DenyTainted {
-    fn before_tool(&self, state: &RunState, call: &ToolCall) -> Option<Decision> {
+    fn before_tool<'a>(
+        &'a self,
+        state: &'a RunState,
+        call: &'a ToolCall,
+        _spec: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
         if !state.tainted {
-            return None;
+            return hook_ready(None);
         }
         let matches = self
             .tools
             .as_ref()
             .is_none_or(|tools| tools.contains(&call.name));
-        matches.then(|| Decision::Deny {
-            reason: self.reason.clone(),
-        })
+        hook_ready(matches.then(|| Gate::deny(self.reason.clone())))
     }
 }
 
@@ -76,9 +85,23 @@ pub fn default_hooks() -> HookList {
 
 #[cfg(test)]
 mod tests {
-    use ecociel_agent_core::{CallId, ErrorClass, Event, ModelError, Recovery, RunId, Usage};
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    use ecociel_agent_core::{
+        CallId, Decision, ErrorClass, Event, ModelError, Recovery, RunId, Usage,
+    };
 
     use super::*;
+
+    fn ready<F: Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("hook future stayed pending"),
+        }
+    }
 
     fn call(name: &str) -> ToolCall {
         ToolCall {
@@ -92,8 +115,8 @@ mod tests {
     fn allow_registered_allows_any_call() {
         let state = RunState::new(RunId::new("r1"));
         assert_eq!(
-            AllowRegistered.before_tool(&state, &call("grep")),
-            Some(Decision::Allow)
+            ready(AllowRegistered.before_tool(&state, &call("grep"), None)),
+            Some(Gate::allow())
         );
     }
 
@@ -103,23 +126,19 @@ mod tests {
         let all = DenyTainted::all();
         let shell = DenyTainted::tools(["shell"]).with_reason("blocked after taint");
 
-        assert_eq!(all.before_tool(&state, &call("shell")), None);
-        assert_eq!(shell.before_tool(&state, &call("shell")), None);
+        assert_eq!(ready(all.before_tool(&state, &call("shell"), None)), None);
+        assert_eq!(ready(shell.before_tool(&state, &call("shell"), None)), None);
 
         state.tainted = true;
         assert_eq!(
-            all.before_tool(&state, &call("read")),
-            Some(Decision::Deny {
-                reason: "tainted run".into()
-            })
+            ready(all.before_tool(&state, &call("read"), None)),
+            Some(Gate::deny("tainted run"))
         );
         assert_eq!(
-            shell.before_tool(&state, &call("shell")),
-            Some(Decision::Deny {
-                reason: "blocked after taint".into()
-            })
+            ready(shell.before_tool(&state, &call("shell"), None)),
+            Some(Gate::deny("blocked after taint"))
         );
-        assert_eq!(shell.before_tool(&state, &call("read")), None);
+        assert_eq!(ready(shell.before_tool(&state, &call("read"), None)), None);
     }
 
     #[test]
@@ -129,7 +148,7 @@ mod tests {
         state.tainted = true;
         hooks.push("deny_tainted", DenyTainted::tools(["shell"]));
 
-        let shell = hooks.before_tool(&state, &call("shell")).unwrap();
+        let shell = ready(hooks.before_tool(&state, &call("shell"), None)).unwrap();
         assert!(matches!(
             shell,
             Event::ToolGated {
@@ -139,7 +158,7 @@ mod tests {
             } if name == "deny_tainted"
         ));
 
-        let read = hooks.before_tool(&state, &call("read")).unwrap();
+        let read = ready(hooks.before_tool(&state, &call("read"), None)).unwrap();
         assert!(matches!(
             read,
             Event::ToolGated {
@@ -155,7 +174,7 @@ mod tests {
             usage: Usage::default(),
             message: "down".into(),
         };
-        let recover = hooks.recover(&state, &err).unwrap();
+        let recover = ready(hooks.recover(&state, &err)).unwrap();
         assert!(matches!(
             recover,
             Event::ModelFailed {

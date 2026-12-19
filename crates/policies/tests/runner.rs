@@ -7,10 +7,10 @@ use ecociel_agent_core::testing::ScriptedProvider;
 use ecociel_agent_core::tool::ToolSpec;
 use ecociel_agent_core::{
     Agent, CallId, Clock, Decision, Effect, Engine, Epoch, ErrorClass, Event, FinishReason,
-    HarnessError, HistoryEdit, HookList, Hooks, IdemKey, Input, Journal, MemJournal, Message,
-    ModelError, ModelProvider, NoopWaker, Outcome, Pin, Recorded, Recovery, Request, Response,
-    RevealError, RevealPaths, Risk, Role, RunId, RunInput, RunState, Seq, State, StopReason,
-    Timestamp, Tool, ToolCall, ToolError, ToolRegistry, Usage, fold,
+    HarnessError, HistoryEdit, HookFuture, HookList, Hooks, IdemKey, Input, Journal, MemJournal,
+    Message, ModelContext, ModelError, ModelProvider, NoopWaker, Outcome, Pin, Recorded, Recovery,
+    Request, Response, RevealError, RevealPaths, Risk, Role, RunId, RunInput, RunState, Seq, State,
+    StopReason, Timestamp, Tool, ToolCall, ToolError, ToolRegistry, Usage, fold, hook_ready,
 };
 use ecociel_agent_policies::{
     AllowRegistered, DefaultRecover, DenyTainted, SlidingCompactor, default_hooks,
@@ -257,11 +257,13 @@ fn grep(hits: &Arc<AtomicUsize>) -> ToolRegistry {
 struct Memo {
     n: Arc<AtomicUsize>,
     seen: Arc<Mutex<String>>,
+    contexts: Arc<Mutex<Vec<ModelContext>>>,
 }
 
 impl ModelProvider for Memo {
-    async fn complete(&self, req: Request) -> Result<Response, ModelError> {
+    async fn complete(&self, ctx: &ModelContext, req: Request) -> Result<Response, ModelError> {
         self.n.fetch_add(1, Ordering::Relaxed);
+        self.contexts.lock().unwrap().push(ctx.clone());
         *self.seen.lock().unwrap() = req
             .messages
             .iter()
@@ -294,6 +296,7 @@ fn with_memo(replies: Vec<Result<Response, ModelError>>) -> MemoRun {
         SlidingCompactor::new(Memo {
             n: n.clone(),
             seen: seen.clone(),
+            contexts: Arc::new(Mutex::new(Vec::new())),
         }),
     );
     (worker, n, seen)
@@ -606,8 +609,12 @@ fn fallback_switches_then_clears_on_the_next_turn() {
 
 struct GiveUpHook;
 impl Hooks for GiveUpHook {
-    fn recover(&self, _: &RunState, _: &ModelError) -> Option<Recovery> {
-        Some(Recovery::GiveUp)
+    fn recover<'a>(
+        &'a self,
+        _: &'a RunState,
+        _: &'a ModelError,
+    ) -> HookFuture<'a, Option<Recovery>> {
+        hook_ready(Some(Recovery::GiveUp))
     }
 }
 
@@ -642,19 +649,23 @@ fn a_recover_hook_beats_the_default() {
 
 #[test]
 fn sliding_compactor_custom_prompt_keep_and_prefix_runs_end_to_end() {
-    let (n, seen) = (
+    let (n, seen, contexts) = (
         Arc::new(AtomicUsize::new(0)),
         Arc::new(Mutex::new(String::new())),
+        Arc::new(Mutex::new(Vec::new())),
     );
     let compactor = SlidingCompactor::new(Memo {
         n: n.clone(),
         seen: seen.clone(),
+        contexts: contexts.clone(),
     })
     .with_threshold(1)
     .with_keep(2)
     .with_system_prompt("CUSTOM COMPACT PROMPT")
     .with_summary_prefix("SUMMARY::");
     let mut input = input("custom-compact");
+    input.pin.meta.owner = Some("bob".into());
+    input.pin.meta.tenant = Some("acme".into());
     input.input.messages = (0..6)
         .map(|i| message(Role::User, format!("m{i}")))
         .collect();
@@ -672,6 +683,15 @@ fn sliding_compactor_custom_prompt_keep_and_prefix_runs_end_to_end() {
     assert_eq!(state.history[0].content, "SUMMARY::gist");
     assert_eq!(state.history[1].content, "m4");
     assert_eq!(state.history[2].content, "m5");
+    assert_eq!(
+        *contexts.lock().unwrap(),
+        vec![ModelContext {
+            run: Some(RunId::new("custom-compact")),
+            turn: 0,
+            attempt: 0,
+            meta: input.pin.meta,
+        }]
+    );
 }
 
 #[test]

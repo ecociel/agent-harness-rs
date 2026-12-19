@@ -15,9 +15,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ecociel_agent_harness::{
-    Agent, CallId, Decision, Effect, Engine, Event, HarnessError, Hooks, IdemKey, Journal,
-    MemJournal, Outcome, Recorded, RevealError, RevealPaths, Risk, RunState, Seq, Tool, ToolCall,
-    ToolError, ToolOutcome, ToolRegistry, tool::ToolSpec,
+    Agent, CallId, Decision, Effect, Engine, Event, Gate, HarnessError, HookFuture, Hooks, IdemKey,
+    Journal, MemJournal, Outcome, Recorded, RevealError, RevealPaths, Risk, RunState, Seq, Tool,
+    ToolCall, ToolError, ToolOutcome, ToolRegistry, hook_ready, tool::ToolSpec,
 };
 use serde_json::Value;
 
@@ -160,8 +160,13 @@ fn tool_output(log: &[Recorded]) -> &str {
 struct AllowEcho;
 
 impl Hooks for AllowEcho {
-    fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
-        (call.name == "echo").then_some(Decision::Allow)
+    fn before_tool<'a>(
+        &'a self,
+        _: &'a RunState,
+        call: &'a ToolCall,
+        _: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        hook_ready((call.name == "echo").then(Gate::allow))
     }
 }
 

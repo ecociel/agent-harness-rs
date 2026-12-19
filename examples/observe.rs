@@ -18,10 +18,11 @@ use std::thread::{self, Thread};
 use std::time::Instant;
 
 use ecociel_agent_harness::{
-    Agent, CallId, Decision, Effect, Engine, Event, EventSink, HarnessError, Hooks, IdemKey,
-    Journal, MemJournal, ModelError, ModelObserve, Outcome, Recorded, Request, Response,
-    RevealError, RevealPaths, Risk, RunState, Seq, SinkFuture, Tool, ToolCall, ToolError,
-    ToolObserve, ToolOutcome, ToolRegistry, WrapModel, WrapTool, tool::ToolSpec,
+    Agent, CallId, Effect, Engine, Event, EventSink, Gate, HarnessError, HookFuture, Hooks,
+    IdemKey, Journal, MemJournal, ModelContext, ModelError, ModelObserve, Outcome, Recorded,
+    Request, Response, RevealError, RevealPaths, Risk, RunState, Seq, SinkFuture, Tool, ToolCall,
+    ToolCallMeta, ToolError, ToolObserve, ToolOutcome, ToolRegistry, WrapModel, WrapTool,
+    hook_ready, tool::ToolSpec,
 };
 use serde_json::Value;
 
@@ -158,7 +159,7 @@ struct ModelTimer {
 }
 
 impl ModelObserve for ModelTimer {
-    async fn before(&self, req: &mut Request) {
+    async fn before(&self, _ctx: &ModelContext, req: &Request) {
         *self.started.lock().unwrap() = Some(Instant::now());
         let line = format!(
             "model call {} with {} messages",
@@ -168,7 +169,7 @@ impl ModelObserve for ModelTimer {
         self.export.send(line).await;
     }
 
-    async fn after(&self, result: &Result<Response, ModelError>) {
+    async fn after(&self, _ctx: &ModelContext, result: &Result<Response, ModelError>) {
         let took = self
             .started
             .lock()
@@ -191,13 +192,13 @@ struct ToolTimer {
 }
 
 impl ToolObserve for ToolTimer {
-    async fn before(&self, redacted: &Value) {
+    async fn before(&self, _meta: ToolCallMeta<'_>, redacted: &Value) {
         *self.started.lock().unwrap() = Some(Instant::now());
         *self.before_args.lock().unwrap() = redacted.clone();
         self.export.send(format!("tool call args {redacted}")).await;
     }
 
-    async fn after(&self, result: &Result<String, ToolError>) {
+    async fn after(&self, _meta: ToolCallMeta<'_>, result: &Result<String, ToolError>) {
         let took = self
             .started
             .lock()
@@ -218,8 +219,13 @@ impl ToolObserve for ToolTimer {
 struct AllowNotify;
 
 impl Hooks for AllowNotify {
-    fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
-        (call.name == "notify").then_some(Decision::Allow)
+    fn before_tool<'a>(
+        &'a self,
+        _: &'a RunState,
+        call: &'a ToolCall,
+        _: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        hook_ready((call.name == "notify").then(Gate::allow))
     }
 }
 

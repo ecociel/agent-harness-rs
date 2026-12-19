@@ -6,7 +6,7 @@ use std::pin::Pin;
 
 use serde_json::Value;
 
-use crate::model::{ModelError, ModelProvider, Request, Response};
+use crate::model::{ModelContext, ModelError, ModelProvider, Request, Response};
 use crate::tool::{Tool, ToolError, ToolSpec};
 use crate::{CallId, IdemKey};
 
@@ -15,12 +15,24 @@ use crate::{CallId, IdemKey};
 /// Both methods are async, so an observer can export without blocking the
 /// executor. The wrapped call waits for each one.
 pub trait ModelObserve: Send + Sync {
-    fn before(&self, _req: &mut Request) -> impl Future<Output = ()> + Send {
+    fn before(&self, _ctx: &ModelContext, _req: &Request) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
-    fn after(&self, _result: &Result<Response, ModelError>) -> impl Future<Output = ()> + Send {
+    fn after(
+        &self,
+        _ctx: &ModelContext,
+        _result: &Result<Response, ModelError>,
+    ) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
+}
+
+/// Identifying metadata for one observed tool invocation.
+#[derive(Clone, Copy, Debug)]
+pub struct ToolCallMeta<'a> {
+    pub name: &'a str,
+    pub call: &'a CallId,
+    pub key: &'a IdemKey,
 }
 
 /// Observes a tool call. Defaults do nothing.
@@ -32,10 +44,18 @@ pub trait ModelObserve: Send + Sync {
 ///
 /// Both methods are async, like [`ModelObserve`].
 pub trait ToolObserve: Send + Sync {
-    fn before(&self, _redacted: &Value) -> impl Future<Output = ()> + Send {
+    fn before(
+        &self,
+        _meta: ToolCallMeta<'_>,
+        _redacted: &Value,
+    ) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
-    fn after(&self, _result: &Result<String, ToolError>) -> impl Future<Output = ()> + Send {
+    fn after(
+        &self,
+        _meta: ToolCallMeta<'_>,
+        _result: &Result<String, ToolError>,
+    ) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
 }
@@ -61,10 +81,10 @@ where
     M: ModelProvider,
     O: ModelObserve,
 {
-    async fn complete(&self, mut req: Request) -> Result<Response, ModelError> {
-        self.observe.before(&mut req).await;
-        let result = self.inner.complete(req).await;
-        self.observe.after(&result).await;
+    async fn complete(&self, ctx: &ModelContext, req: Request) -> Result<Response, ModelError> {
+        self.observe.before(ctx, &req).await;
+        let result = self.inner.complete(ctx, req).await;
+        self.observe.after(ctx, &result).await;
         result
     }
 }
@@ -107,9 +127,14 @@ where
         revealed: &'a Value,
     ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
         Box::pin(async move {
-            self.observe.before(redacted).await;
+            let meta = ToolCallMeta {
+                name: &self.inner.spec().name,
+                call,
+                key,
+            };
+            self.observe.before(meta, redacted).await;
             let result = self.inner.execute(call, key, redacted, revealed).await;
-            self.observe.after(&result).await;
+            self.observe.after(meta, &result).await;
             result
         })
     }
@@ -123,6 +148,7 @@ mod tests {
 
     use super::*;
     use crate::model::{FinishReason, Usage};
+    use crate::{RunId, RunMeta};
 
     /// Polls with a no-op waker until ready. Test futures wake themselves.
     fn block<F: Future>(fut: F) -> F::Output {
@@ -150,11 +176,11 @@ mod tests {
         .await;
     }
 
-    struct Log(Mutex<Vec<&'static str>>);
+    struct Log(Mutex<Vec<String>>);
 
     impl Log {
-        fn push(&self, entry: &'static str) {
-            self.0.lock().unwrap().push(entry);
+        fn push(&self, entry: impl Into<String>) {
+            self.0.lock().unwrap().push(entry.into());
         }
     }
 
@@ -163,9 +189,10 @@ mod tests {
     impl ModelProvider for Model<'_> {
         fn complete(
             &self,
+            ctx: &ModelContext,
             req: Request,
         ) -> impl Future<Output = Result<Response, ModelError>> + Send {
-            self.0.push("complete");
+            self.0.push(format!("complete:turn={}", ctx.turn));
             std::future::ready(Ok(Response {
                 text: req.model,
                 tool_calls: Vec::new(),
@@ -181,15 +208,18 @@ mod tests {
     struct Export<'a>(&'a Log);
 
     impl ModelObserve for Export<'_> {
-        async fn before(&self, req: &mut Request) {
+        async fn before(&self, ctx: &ModelContext, req: &Request) {
             yield_once().await;
-            req.model = "seen".into();
-            self.0.push("before");
+            self.0.push(format!(
+                "before:{}:{}",
+                ctx.run.as_ref().map(RunId::as_str).unwrap_or("-"),
+                req.model
+            ));
         }
 
-        async fn after(&self, _: &Result<Response, ModelError>) {
+        async fn after(&self, ctx: &ModelContext, _: &Result<Response, ModelError>) {
             yield_once().await;
-            self.0.push("after");
+            self.0.push(format!("after:attempt={}", ctx.attempt));
         }
     }
 
@@ -205,8 +235,17 @@ mod tests {
             temperature: None,
             response_format: None,
         };
-        let reply = block(wrapped.complete(req)).unwrap();
-        assert_eq!(reply.text, "seen");
-        assert_eq!(*log.0.lock().unwrap(), ["before", "complete", "after"]);
+        let ctx = ModelContext {
+            run: Some(RunId::new("r1")),
+            turn: 2,
+            attempt: 1,
+            meta: RunMeta::default(),
+        };
+        let reply = block(wrapped.complete(&ctx, req)).unwrap();
+        assert_eq!(reply.text, "m");
+        assert_eq!(
+            *log.0.lock().unwrap(),
+            ["before:r1:m", "complete:turn=2", "after:attempt=1"]
+        );
     }
 }

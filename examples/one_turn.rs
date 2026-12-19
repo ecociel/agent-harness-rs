@@ -7,15 +7,15 @@
 //! Run `cargo run --example one_turn`.
 
 use ecociel_agent_harness::{
-    Clock, FinishReason, Input, Journal, MemJournal, Message, ModelError, ModelProvider, Outcome,
-    Pin, Request, Response, Role, RunId, RunInput, Seq, Step, Timestamp, Usage, default_agent,
-    fold, next,
+    Clock, FinishReason, Input, Journal, MemJournal, Message, ModelContext, ModelError,
+    ModelProvider, Outcome, Pin, Request, Response, Role, RunId, RunInput, Seq, Step, Timestamp,
+    Usage, default_agent, fold, next,
 };
 
 struct Reply;
 
 impl ModelProvider for Reply {
-    async fn complete(&self, _req: Request) -> Result<Response, ModelError> {
+    async fn complete(&self, _ctx: &ModelContext, _req: Request) -> Result<Response, ModelError> {
         Ok(Response {
             text: "done".into(),
             tool_calls: Vec::new(),

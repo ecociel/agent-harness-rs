@@ -14,9 +14,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ecociel_agent_harness::{
-    Agent, CallId, Decision, Effect, Event, Hooks, IdemKey, Journal, MemJournal, Outcome,
+    Agent, CallId, Effect, Event, Gate, HookFuture, Hooks, IdemKey, Journal, MemJournal, Outcome,
     RevealPaths, Risk, RunState, Seq, Signal, State, Tool, ToolCall, ToolError, ToolRegistry, Wait,
-    WaitId, tool::ToolSpec,
+    WaitId, hook_ready, tool::ToolSpec,
 };
 
 fn main() {
@@ -124,13 +124,16 @@ fn approval_agent(
 struct Approve;
 
 impl Hooks for Approve {
-    fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
-        Some(Decision::Await {
-            wait: Wait::Approval {
-                id: WaitId::new("approve"),
-                call: call.id.clone(),
-            },
-        })
+    fn before_tool<'a>(
+        &'a self,
+        _: &'a RunState,
+        call: &'a ToolCall,
+        _: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        hook_ready(Some(Gate::await_wait(Wait::Approval {
+            id: WaitId::new("approve"),
+            call: call.id.clone(),
+        })))
     }
 }
 

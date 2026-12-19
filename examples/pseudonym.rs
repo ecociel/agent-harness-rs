@@ -12,9 +12,9 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use ecociel_agent_harness::{
-    Agent, CallId, Decision, Effect, Event, Hooks, IdemKey, Journal, MemJournal, MemVault, Outcome,
-    Pseudonymizer, Recorded, RevealPaths, Risk, RunState, Seq, TenantKey, Token, Tool, ToolCall,
-    ToolError, ToolRegistry, Vault, reveal_text, tool::ToolSpec,
+    Agent, CallId, Effect, Event, Gate, HookFuture, Hooks, IdemKey, Journal, MemJournal, MemVault,
+    Outcome, Pseudonymizer, Recorded, RevealPaths, Risk, RunState, Seq, TenantKey, Token, Tool,
+    ToolCall, ToolError, ToolRegistry, Vault, hook_ready, reveal_text, tool::ToolSpec,
 };
 use serde_json::Value;
 
@@ -97,8 +97,13 @@ fn started(log: &[Recorded]) -> &str {
 struct AllowMail;
 
 impl Hooks for AllowMail {
-    fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
-        (call.name == "send_mail").then_some(Decision::Allow)
+    fn before_tool<'a>(
+        &'a self,
+        _: &'a RunState,
+        call: &'a ToolCall,
+        _: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        hook_ready((call.name == "send_mail").then(Gate::allow))
     }
 }
 

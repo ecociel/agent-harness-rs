@@ -32,14 +32,14 @@ pub use fold::{
     CallState, ChildState, FoldError, PendingModel, PendingRetry, RepeatStreak, RunState, fold,
     fold_one,
 };
-pub use hooks::{HookList, Hooks};
+pub use hooks::{Gate, HookFuture, HookList, Hooks, hook_ready};
 pub use ids::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 pub use journal::{Journal, MemJournal};
 pub use journaltest::conformance;
 pub use lineage::{ChildPin, LineageReader, Started, child_id, start_child, unfinished_children};
 pub use model::{
-    ErrorClass, FinishReason, Message, ModelError, ModelProvider, Part, PartKind, Request,
-    Response, ResponseFormat, Role, ToolCall, ToolSpec, Usage,
+    ErrorClass, FinishReason, Message, ModelContext, ModelError, ModelProvider, Part, PartKind,
+    Request, Response, ResponseFormat, Role, ToolCall, ToolSpec, Usage,
 };
 pub use next::{Step, next};
 pub use run::{Agent, Clock, Input, Outcome, START_BACKGROUND};
@@ -50,4 +50,4 @@ pub use state::{EDGES, EventKind, State, legal};
 pub use testing::ScriptedProvider;
 pub use tool::{Effect, RevealPaths, Risk, Tool, ToolError, ToolOutcome, ToolRegistry};
 pub use wake::{NoopWaker, Waker, undelivered_parents};
-pub use wrap::{ModelObserve, ToolObserve, WrapModel, WrapTool};
+pub use wrap::{ModelObserve, ToolCallMeta, ToolObserve, WrapModel, WrapTool};

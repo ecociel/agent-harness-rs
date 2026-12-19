@@ -15,8 +15,8 @@ pub use response::{classify, parse_response};
 mod tests {
     use super::*;
     use ecociel_agent_core::{
-        CallId, ErrorClass, FinishReason, Message, ModelProvider, Part, PartKind, Request,
-        ResponseFormat, Role, ToolCall, ToolSpec, Usage,
+        CallId, ErrorClass, FinishReason, Message, ModelContext, ModelProvider, Part, PartKind,
+        Request, ResponseFormat, Role, ToolCall, ToolSpec, Usage,
     };
     use serde_json::{Value, json};
     use std::task::{Context, Poll, Waker};
@@ -205,9 +205,10 @@ mod tests {
     #[test]
     fn provider_uses_transport_without_logging_the_key() {
         let body = serde_json::from_str(include_str!("fixtures/response_text.json")).unwrap();
-        let reply = ready(
-            Anthropic::new("sk-test", Fixed(body)).complete(req(vec![msg(Role::User, "hi")], 16)),
-        )
+        let reply = ready(Anthropic::new("sk-test", Fixed(body)).complete(
+            &ModelContext::default(),
+            req(vec![msg(Role::User, "hi")], 16),
+        ))
         .unwrap();
         assert_eq!(reply.text, "hello");
     }

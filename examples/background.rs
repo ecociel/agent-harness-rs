@@ -11,10 +11,10 @@
 mod support;
 
 use ecociel_agent_harness::{
-    Agent, CallId, Decision, Effect, Event, Hooks, IdemKey, Journal, MemJournal, Outcome,
+    Agent, CallId, Effect, Event, Gate, HookFuture, Hooks, IdemKey, Journal, MemJournal, Outcome,
     RevealPaths, Risk, Role, RunState, START_BACKGROUND, Seq, State, Tool, ToolCall, ToolError,
-    ToolRegistry, Wait, WaitId, child_id, default_hooks, fold, tool::ToolSpec, undelivered_parents,
-    unfinished_children,
+    ToolRegistry, Wait, WaitId, child_id, default_hooks, fold, hook_ready, tool::ToolSpec,
+    undelivered_parents, unfinished_children,
 };
 
 fn main() {
@@ -144,12 +144,17 @@ fn main() {
 struct PauseChild;
 
 impl Hooks for PauseChild {
-    fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
-        (call.name == "checkpoint").then(|| Decision::Await {
-            wait: Wait::User {
+    fn before_tool<'a>(
+        &'a self,
+        _: &'a RunState,
+        call: &'a ToolCall,
+        _: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        hook_ready((call.name == "checkpoint").then(|| {
+            Gate::await_wait(Wait::User {
                 id: WaitId::new("child-input"),
-            },
-        })
+            })
+        }))
     }
 }
 

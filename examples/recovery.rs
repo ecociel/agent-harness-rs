@@ -12,8 +12,8 @@ mod support;
 use std::time::Duration;
 
 use ecociel_agent_harness::{
-    Agent, Clock, ErrorClass, Event, Hooks, Journal, MemJournal, ModelError, Outcome, Recovery,
-    Role, RunState, Seq, State, StopReason, default_hooks,
+    Agent, Clock, ErrorClass, Event, HookFuture, Hooks, Journal, MemJournal, ModelError, Outcome,
+    Recovery, Role, RunState, Seq, State, StopReason, default_hooks, hook_ready,
 };
 
 fn main() {
@@ -220,7 +220,11 @@ fn answer(state: &RunState) -> &str {
 struct StopRateLimit;
 
 impl Hooks for StopRateLimit {
-    fn recover(&self, _: &RunState, err: &ModelError) -> Option<Recovery> {
-        (err.class == ErrorClass::RateLimit).then_some(Recovery::GiveUp)
+    fn recover<'a>(
+        &'a self,
+        _: &'a RunState,
+        err: &'a ModelError,
+    ) -> HookFuture<'a, Option<Recovery>> {
+        hook_ready((err.class == ErrorClass::RateLimit).then_some(Recovery::GiveUp))
     }
 }

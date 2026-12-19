@@ -16,10 +16,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ecociel_agent_harness::{
-    CallId, Clock, Decision, Effect, ErrorClass, Event, Hooks, IdemKey, Journal, MemJournal,
-    Outcome, Recorded, Recovery, RevealPaths, Risk, Role, RunId, RunState, START_BACKGROUND, Seq,
-    Signal, State, Tool, ToolCall, ToolError, ToolRegistry, Verdict, Wait, WaitId, child_id,
-    default_agent, fold, fold_one, tool::ToolSpec, unfinished_children,
+    CallId, Clock, Effect, ErrorClass, Event, Gate, HookFuture, Hooks, IdemKey, Journal,
+    MemJournal, Outcome, Recorded, Recovery, RevealPaths, Risk, Role, RunId, RunState,
+    START_BACKGROUND, Seq, Signal, State, Tool, ToolCall, ToolError, ToolRegistry, Verdict, Wait,
+    WaitId, child_id, default_agent, fold, fold_one, hook_ready, tool::ToolSpec,
+    unfinished_children,
 };
 
 fn main() {
@@ -205,20 +206,23 @@ fn trace(log: &[Recorded], run: &RunId) -> RunState {
 struct Approve;
 
 impl Hooks for Approve {
-    fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
+    fn before_tool<'a>(
+        &'a self,
+        _: &'a RunState,
+        call: &'a ToolCall,
+        _: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
         if call.name != "balance" {
-            return None;
+            return hook_ready(None);
         }
-        Some(Decision::Await {
-            wait: Wait::Approval {
-                id: WaitId::new("approve"),
-                call: call.id.clone(),
-            },
-        })
+        hook_ready(Some(Gate::await_wait(Wait::Approval {
+            id: WaitId::new("approve"),
+            call: call.id.clone(),
+        })))
     }
 
-    fn check_output(&self, _: &RunState, _: &str) -> Option<Verdict> {
-        Some(Verdict::Accept)
+    fn check_output<'a>(&'a self, _: &'a RunState, _: &'a str) -> HookFuture<'a, Option<Verdict>> {
+        hook_ready(Some(Verdict::Accept))
     }
 }
 

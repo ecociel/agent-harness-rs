@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex};
 use ecociel_agent_core::testing::ScriptedProvider;
 use ecociel_agent_core::tool::ToolSpec;
 use ecociel_agent_core::{
-    Agent, CallId, Clock, Decision, Effect, Engine, Epoch, Event, FinishReason, HarnessError,
-    HookList, Hooks, IdemKey, Input, Journal, MemJournal, Message, ModelError, ModelObserve,
-    NoopWaker, Outcome, Part, PartKind, Pin, Recorded, Request, Response, RevealPaths, Risk, Role,
-    RunId, RunInput, RunState, Seq, Signal, Timestamp, Tool, ToolCall, ToolError, ToolObserve,
-    ToolRegistry, Usage, Wait, WaitId, WrapModel, WrapTool,
+    Agent, CallId, Clock, Effect, Engine, Epoch, Event, FinishReason, Gate, HarnessError,
+    HookFuture, HookList, Hooks, IdemKey, Input, Journal, MemJournal, Message, ModelContext,
+    ModelError, ModelObserve, NoopWaker, Outcome, Part, PartKind, Pin, Recorded, Request, Response,
+    RevealPaths, Risk, Role, RunId, RunInput, RunState, Seq, Signal, Timestamp, Tool, ToolCall,
+    ToolCallMeta, ToolError, ToolObserve, ToolRegistry, Usage, Wait, WaitId, WrapModel, WrapTool,
+    hook_ready,
 };
 use ecociel_agent_redact::{MemVault, Pseudonymizer, Rules, TenantKey, Token, Vault, VaultError};
 
@@ -48,8 +49,13 @@ impl Clock for Manual {
 struct AllowAll;
 
 impl Hooks for AllowAll {
-    fn before_tool(&self, _: &RunState, _: &ToolCall) -> Option<Decision> {
-        Some(Decision::Allow)
+    fn before_tool<'a>(
+        &'a self,
+        _: &'a RunState,
+        _: &'a ToolCall,
+        _: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        hook_ready(Some(Gate::allow()))
     }
 }
 
@@ -64,13 +70,18 @@ struct AwaitApproval {
 }
 
 impl Hooks for AwaitApproval {
-    fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
-        match &self.wait {
-            Wait::Approval { call: id, .. } if id == &call.id => Some(Decision::Await {
-                wait: self.wait.clone(),
-            }),
-            _ => Some(Decision::Allow),
-        }
+    fn before_tool<'a>(
+        &'a self,
+        _: &'a RunState,
+        call: &'a ToolCall,
+        _: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        hook_ready(Some(match &self.wait {
+            Wait::Approval { call: id, .. } if id == &call.id => {
+                Gate::await_wait(self.wait.clone())
+            }
+            _ => Gate::allow(),
+        }))
     }
 }
 
@@ -427,7 +438,7 @@ impl Trace {
 }
 
 impl ModelObserve for Trace {
-    fn before(&self, req: &mut Request) -> impl Future<Output = ()> + Send {
+    fn before(&self, _ctx: &ModelContext, req: &Request) -> impl Future<Output = ()> + Send {
         let text = req
             .messages
             .iter()
@@ -438,7 +449,11 @@ impl ModelObserve for Trace {
         std::future::ready(())
     }
 
-    fn after(&self, result: &Result<Response, ModelError>) -> impl Future<Output = ()> + Send {
+    fn after(
+        &self,
+        _ctx: &ModelContext,
+        result: &Result<Response, ModelError>,
+    ) -> impl Future<Output = ()> + Send {
         let body = match result {
             Ok(reply) => reply.text.as_str(),
             Err(err) => err.message.as_str(),
@@ -449,12 +464,20 @@ impl ModelObserve for Trace {
 }
 
 impl ToolObserve for Trace {
-    fn before(&self, redacted: &serde_json::Value) -> impl Future<Output = ()> + Send {
+    fn before(
+        &self,
+        _meta: ToolCallMeta<'_>,
+        redacted: &serde_json::Value,
+    ) -> impl Future<Output = ()> + Send {
         self.tick("tool:before", &redacted.to_string());
         std::future::ready(())
     }
 
-    fn after(&self, result: &Result<String, ToolError>) -> impl Future<Output = ()> + Send {
+    fn after(
+        &self,
+        _meta: ToolCallMeta<'_>,
+        result: &Result<String, ToolError>,
+    ) -> impl Future<Output = ()> + Send {
         let body = match result {
             Ok(text) => text.clone(),
             Err(err) => err.to_string(),

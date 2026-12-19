@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::CallId;
+use crate::{CallId, RunId, RunMeta};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -216,9 +216,22 @@ pub struct ModelError {
     pub message: String,
 }
 
+/// Per-call attribution metadata passed alongside a model [`Request`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelContext {
+    pub run: Option<RunId>,
+    pub turn: u32,
+    pub attempt: u32,
+    pub meta: RunMeta,
+}
+
 /// A language-model backend. Implementors may write `async fn complete`.
 pub trait ModelProvider: Send + Sync {
-    fn complete(&self, req: Request) -> impl Future<Output = Result<Response, ModelError>> + Send;
+    fn complete(
+        &self,
+        ctx: &ModelContext,
+        req: Request,
+    ) -> impl Future<Output = Result<Response, ModelError>> + Send;
 }
 
 #[cfg(test)]
@@ -458,7 +471,11 @@ mod tests {
     fn async_fn_provider_reports_a_go_style_error() {
         struct RateLimited;
         impl ModelProvider for RateLimited {
-            async fn complete(&self, req: Request) -> Result<Response, ModelError> {
+            async fn complete(
+                &self,
+                _ctx: &ModelContext,
+                req: Request,
+            ) -> Result<Response, ModelError> {
                 Err(ModelError {
                     class: ErrorClass::RateLimit,
                     retry_after: Some(Duration::from_secs(2)),
@@ -469,7 +486,8 @@ mod tests {
         }
 
         let req = serde_json::from_value(json!({"model": "m", "messages": []})).unwrap();
-        let fut = std::pin::pin!(RateLimited.complete(req));
+        let ctx = ModelContext::default();
+        let fut = std::pin::pin!(RateLimited.complete(&ctx, req));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         let std::task::Poll::Ready(Err(err)) = fut.poll(&mut cx) else {
             panic!("want a ready error");

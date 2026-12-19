@@ -4,13 +4,14 @@
 use std::future::Future;
 use std::sync::Mutex;
 
-use crate::{ModelError, ModelProvider, Request, Response};
+use crate::{ModelContext, ModelError, ModelProvider, Request, Response};
 
 /// A [`ModelProvider`] that replays a fixed list of replies and records every
-/// request it receives. Longshift Phase 4 integration tests use this type.
+/// request and context it receives. Longshift Phase 4 integration tests use this type.
 pub struct ScriptedProvider {
     replies: Mutex<Vec<Result<Response, ModelError>>>,
     requests: Mutex<Vec<Request>>,
+    contexts: Mutex<Vec<ModelContext>>,
 }
 
 impl ScriptedProvider {
@@ -19,12 +20,18 @@ impl ScriptedProvider {
         Self {
             replies: Mutex::new(replies),
             requests: Mutex::new(Vec::new()),
+            contexts: Mutex::new(Vec::new()),
         }
     }
 
     /// Every request passed to [`ModelProvider::complete`], in order.
     pub fn requests(&self) -> Vec<Request> {
         self.requests.lock().unwrap().clone()
+    }
+
+    /// Every context passed to [`ModelProvider::complete`], in order.
+    pub fn contexts(&self) -> Vec<ModelContext> {
+        self.contexts.lock().unwrap().clone()
     }
 
     /// How many scripted replies have not been returned yet.
@@ -34,7 +41,12 @@ impl ScriptedProvider {
 }
 
 impl ModelProvider for ScriptedProvider {
-    fn complete(&self, req: Request) -> impl Future<Output = Result<Response, ModelError>> + Send {
+    fn complete(
+        &self,
+        ctx: &ModelContext,
+        req: Request,
+    ) -> impl Future<Output = Result<Response, ModelError>> + Send {
+        self.contexts.lock().unwrap().push(ctx.clone());
         self.requests.lock().unwrap().push(req);
         let mut replies = self.replies.lock().unwrap();
         assert!(!replies.is_empty(), "scripted provider has no replies left");

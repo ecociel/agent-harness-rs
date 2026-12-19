@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::request::build_body;
 use super::response::{classify, parse_response};
-use ecociel_agent_core::{ModelError, ModelProvider, Request, Response};
+use ecociel_agent_core::{ModelContext, ModelError, ModelProvider, Request, Response};
 
 /// HTTP reply. The transport never logs the API key.
 pub struct RawReply {
@@ -41,7 +41,11 @@ impl<T> Anthropic<T> {
 }
 
 impl<T: Transport> ModelProvider for Anthropic<T> {
-    fn complete(&self, req: Request) -> impl Future<Output = Result<Response, ModelError>> + Send {
+    fn complete(
+        &self,
+        _ctx: &ModelContext,
+        req: Request,
+    ) -> impl Future<Output = Result<Response, ModelError>> + Send {
         let body = build_body(&req);
         async move {
             let reply = self.transport.post_messages(&self.api_key, body).await?;

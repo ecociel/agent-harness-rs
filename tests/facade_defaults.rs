@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex};
 
 use ecociel_agent_harness::tool::ToolSpec;
 use ecociel_agent_harness::{
-    CallId, Clock, Decision, Effect, ErrorClass, Event, FinishReason, Hooks, IdemKey, Input,
-    Journal, MemJournal, Message, ModelError, ModelProvider, Outcome, Pin, Request, Response,
-    RevealPaths, Risk, Role, RunId, RunInput, RunState, Seq, State, Step, StopReason, Timestamp,
-    Tool, ToolCall, ToolError, ToolRegistry, Usage, default_agent, fold, next,
+    CallId, Clock, Effect, ErrorClass, Event, FinishReason, Gate, HookFuture, Hooks, IdemKey,
+    Input, Journal, MemJournal, Message, ModelContext, ModelError, ModelProvider, Outcome, Pin,
+    Request, Response, RevealPaths, Risk, Role, RunId, RunInput, RunState, Seq, State, Step,
+    StopReason, Timestamp, Tool, ToolCall, ToolError, ToolRegistry, Usage, default_agent, fold,
+    hook_ready, next,
 };
 
 struct Manual(Mutex<Timestamp>);
@@ -48,7 +49,11 @@ impl Queue {
 }
 
 impl ModelProvider for Queue {
-    fn complete(&self, req: Request) -> impl Future<Output = Result<Response, ModelError>> + Send {
+    fn complete(
+        &self,
+        _ctx: &ModelContext,
+        req: Request,
+    ) -> impl Future<Output = Result<Response, ModelError>> + Send {
         self.requests.lock().unwrap().push(req);
         let next = self.replies.lock().unwrap().remove(0);
         std::future::ready(next)
@@ -96,10 +101,13 @@ impl Tool for Echo {
 struct DenyBlocked;
 
 impl Hooks for DenyBlocked {
-    fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
-        (call.name == "blocked").then(|| Decision::Deny {
-            reason: "denied by user hook".into(),
-        })
+    fn before_tool<'a>(
+        &'a self,
+        _: &'a RunState,
+        call: &'a ToolCall,
+        _: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        hook_ready((call.name == "blocked").then(|| Gate::deny("denied by user hook")))
     }
 }
 

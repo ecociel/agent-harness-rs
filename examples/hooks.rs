@@ -14,9 +14,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ecociel_agent_harness::{
-    Agent, CallId, Decision, DenyTainted, Effect, Event, Hooks, IdemKey, Journal, MemJournal,
-    Outcome, Request, RevealPaths, Risk, Role, RunState, Seq, Tool, ToolCall, ToolError,
-    ToolRegistry, Verdict, default_hooks, tool::ToolSpec,
+    Agent, CallId, Decision, DenyTainted, Effect, Event, Gate, HookFuture, Hooks, IdemKey, Journal,
+    MemJournal, Outcome, Request, RevealPaths, Risk, Role, RunState, Seq, Tool, ToolCall,
+    ToolError, ToolRegistry, Verdict, default_hooks, hook_ready, tool::ToolSpec,
 };
 
 fn main() {
@@ -179,30 +179,39 @@ fn main() {
 struct Deny;
 
 impl Hooks for Deny {
-    fn before_model(&self, _: &RunState, request: &mut Request) {
+    fn before_model<'a>(&'a self, _: &'a RunState, request: &'a mut Request) -> HookFuture<'a, ()> {
         request.model.push_str("+hook");
+        hook_ready(())
     }
 
-    fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
-        (call.name == "shell").then(|| Decision::Deny {
-            reason: "shell is closed".into(),
-        })
+    fn before_tool<'a>(
+        &'a self,
+        _: &'a RunState,
+        call: &'a ToolCall,
+        _: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        hook_ready((call.name == "shell").then(|| Gate::deny("shell is closed")))
     }
 
-    fn check_output(&self, _: &RunState, _: &str) -> Option<Verdict> {
-        Some(Verdict::Accept)
+    fn check_output<'a>(&'a self, _: &'a RunState, _: &'a str) -> HookFuture<'a, Option<Verdict>> {
+        hook_ready(Some(Verdict::Accept))
     }
 }
 
 struct Shadowed(Arc<AtomicBool>);
 
 impl Hooks for Shadowed {
-    fn before_tool(&self, _: &RunState, call: &ToolCall) -> Option<Decision> {
+    fn before_tool<'a>(
+        &'a self,
+        _: &'a RunState,
+        call: &'a ToolCall,
+        _: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
         if call.name == "shell" {
             self.0.store(true, Ordering::Relaxed);
-            return Some(Decision::Allow);
+            return hook_ready(Some(Gate::allow()));
         }
-        None
+        hook_ready(None)
     }
 }
 

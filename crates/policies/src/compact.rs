@@ -3,8 +3,8 @@
 use std::future::Future;
 
 use ecociel_agent_core::{
-    CompactionPlan, Compactor, Message, ModelError, ModelProvider, Part, PartKind, Request,
-    Response, Role, RunState,
+    CompactionPlan, Compactor, Message, ModelContext, ModelError, ModelProvider, Part, PartKind,
+    Request, Response, Role, RunState,
 };
 
 /// Rough token cost counted for each non-text attachment in [`estimate`].
@@ -121,9 +121,10 @@ impl<M: ModelProvider> Compactor for SlidingCompactor<M> {
 
     fn summarize<'a>(
         &'a self,
+        ctx: &'a ModelContext,
         req: Request,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<Response, ModelError>> + Send + 'a>> {
-        Box::pin(self.model.complete(req))
+        Box::pin(self.model.complete(ctx, req))
     }
 
     fn finish(&self, response: &Response) -> Vec<Message> {
@@ -229,7 +230,7 @@ mod tests {
     struct FixedModel;
 
     impl ModelProvider for FixedModel {
-        async fn complete(&self, _: Request) -> Result<Response, ModelError> {
+        async fn complete(&self, _: &ModelContext, _: Request) -> Result<Response, ModelError> {
             Ok(Response {
                 text: "summary text".into(),
                 tool_calls: Vec::new(),

@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use ecociel_agent_harness::{
     Agent, CallId, Clock, ErrorClass, FinishReason, HookList, Input, MemJournal, Message,
-    ModelError, ModelProvider, NoopEngine, NoopWaker, Pin, Request, Response, Role, RunId,
-    RunInput, Timestamp, ToolCall, ToolRegistry, Usage,
+    ModelContext, ModelError, ModelProvider, NoopEngine, NoopWaker, Pin, Request, Response, Role,
+    RunId, RunInput, Timestamp, ToolCall, ToolRegistry, Usage,
 };
 
 pub struct Fixed;
@@ -165,7 +165,7 @@ impl Queue {
 }
 
 impl ModelProvider for Queue {
-    async fn complete(&self, _req: Request) -> Result<Response, ModelError> {
+    async fn complete(&self, _ctx: &ModelContext, _req: Request) -> Result<Response, ModelError> {
         let mut replies = self.replies.lock().unwrap();
         Ok(replies
             .pop_front()
@@ -197,7 +197,7 @@ impl Script {
 }
 
 impl ModelProvider for Script {
-    async fn complete(&self, req: Request) -> Result<Response, ModelError> {
+    async fn complete(&self, _ctx: &ModelContext, req: Request) -> Result<Response, ModelError> {
         self.requests.lock().unwrap().push(req);
         let mut outcomes = self.outcomes.lock().unwrap();
         outcomes
