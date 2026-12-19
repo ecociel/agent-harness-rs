@@ -41,8 +41,8 @@ fn transient_backoff_retry() {
     let Outcome::Done(done) = support::poll(agent.run(&input)).unwrap() else {
         panic!("transient run did not finish");
     };
-    let log = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
-    let slept_ms = agent.clock.now().as_millis();
+    let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
+    let slept_ms = agent.clock().now().as_millis();
 
     println!(
         "scenario1 stop {:?} slept_ms {} answer {}",
@@ -89,13 +89,13 @@ fn rate_limit_parks_past_inline_cap() {
         "scenario2 parked state={} retry_after={}s clock_ms={}",
         parked.state.as_str(),
         retry_secs,
-        agent.clock.now().as_millis()
+        agent.clock().now().as_millis()
     );
     assert_eq!(parked.state, State::Compose);
     assert_eq!(retry_secs, 60);
-    assert_eq!(agent.clock.now().as_millis(), 0);
+    assert_eq!(agent.clock().now().as_millis(), 0);
 
-    agent.clock.advance(60_000);
+    agent.clock().advance(60_000);
     let Outcome::Done(done) = support::poll(agent.run(&input)).unwrap() else {
         panic!("parked run did not finish after clock advance");
     };
@@ -127,11 +127,11 @@ fn fallback_model_and_primary_override() {
     let Outcome::Done(done) = support::poll(fallback_agent.run(&fallback_input)).unwrap() else {
         panic!("fallback run did not finish");
     };
-    let requests = fallback_agent.model.requests();
+    let requests = fallback_agent.model().requests();
     let models: Vec<&str> = requests.iter().map(|req| req.model.as_str()).collect();
     let log = support::poll(
         fallback_agent
-            .journal
+            .journal()
             .read(&fallback_input.run, Seq::new(0)),
     )
     .unwrap();
@@ -174,18 +174,18 @@ fn fallback_model_and_primary_override() {
     };
     let override_log = support::poll(
         override_agent
-            .journal
+            .journal()
             .read(&override_input.run, Seq::new(0)),
     )
     .unwrap();
     println!(
         "scenario3b state={} remaining={}",
         stopped.state.as_str(),
-        override_agent.model.remaining()
+        override_agent.model().remaining()
     );
     assert_eq!(stopped.state, State::Failed);
     assert_eq!(stopped.stop, Some(StopReason::Failed));
-    assert_eq!(override_agent.model.remaining(), 1);
+    assert_eq!(override_agent.model().remaining(), 1);
     assert!(override_log.iter().any(|rec| matches!(
         &rec.event,
         Event::ModelFailed {

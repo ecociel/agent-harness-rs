@@ -147,7 +147,7 @@ fn main() {
         Signal::approved(Some("ops".into())),
     ))
     .unwrap();
-    let log = support::block_on(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = support::block_on(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     for rec in &log {
         match &rec.event {
             Event::ModelStarted { turn, request, .. } => {
@@ -285,7 +285,7 @@ fn main() {
         } if name == "async_verifier"
     )));
 
-    let requests = agent.model.requests();
+    let requests = agent.model().requests();
     assert!(requests[2].messages.iter().any(|message| {
         message.role == Role::Tool
             && message.name.as_deref() == Some("lookup")

@@ -78,7 +78,7 @@ let outcome = poll(agent.run(&input(&run))).unwrap();
 let Outcome::Done(done) = outcome else {
 	panic!("run did not finish");
 };
-let log = poll(agent.journal.read(&run, Seq::new(0))).unwrap();
+let log = poll(agent.journal().read(&run, Seq::new(0))).unwrap();
 let folded = fold(&run, &log).unwrap();
 assert_eq!(folded, done);
 assert!(matches!(next(&folded, Timestamp::new(0)), Step::End));

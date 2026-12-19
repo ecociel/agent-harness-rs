@@ -43,7 +43,7 @@ fn fail_closed_without_hooks() {
     let Outcome::Done(_) = support::poll(agent.run(&input)).unwrap() else {
         panic!("run did not finish");
     };
-    let log = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
 
     println!("part1 calls {}", hits.load(Ordering::Relaxed));
     assert_eq!(hits.load(Ordering::Relaxed), 0);
@@ -78,7 +78,7 @@ fn allow_hook_with_noop_engine() {
     let Outcome::Done(_) = support::poll(agent.run(&input)).unwrap() else {
         panic!("run did not finish");
     };
-    let log = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     let started = started_text(&log);
     let output = tool_output(&log);
 
@@ -110,7 +110,7 @@ fn custom_engine_masks_secret() {
     let Outcome::Done(_) = support::poll(agent.run(&input)).unwrap() else {
         panic!("run did not finish");
     };
-    let log = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     let started = started_text(&log);
     let output = tool_output(&log);
     let serialized: String = log

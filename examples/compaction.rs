@@ -103,8 +103,8 @@ fn reactive_context_length_compaction() {
     let Outcome::Done(done) = support::poll(agent.run(&input)).unwrap() else {
         panic!("reactive run did not finish");
     };
-    let log = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
-    let requests = agent.model.requests();
+    let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
+    let requests = agent.model().requests();
     println!(
         "reactive requests={} first_len={} second_len={}",
         requests.len(),

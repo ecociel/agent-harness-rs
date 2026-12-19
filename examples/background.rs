@@ -95,11 +95,11 @@ fn main() {
     };
     let child = child_id(&input.run, &CallId::new("c1"));
     let open = support::poll(unfinished_children(
-        &agent.journal,
-        &agent.journal.run_ids(),
+        agent.journal(),
+        &agent.journal().run_ids(),
     ))
     .unwrap();
-    let child_start_log = support::poll(agent.journal.read(&child, Seq::new(0))).unwrap();
+    let child_start_log = support::poll(agent.journal().read(&child, Seq::new(0))).unwrap();
     let child_pin = fold(&child, &child_start_log).unwrap().pin.unwrap();
     println!(
         "child {child} open={} child_max_turns={} child_budget={:?} child_tenant={:?}",
@@ -137,7 +137,7 @@ fn main() {
     let steered = support::poll(agent.steer(&input.run, &child, "focus on totals")).unwrap();
     assert_eq!(steered.state, State::Suspended);
 
-    let child_log = support::poll(agent.journal.read(&child, Seq::new(0))).unwrap();
+    let child_log = support::poll(agent.journal().read(&child, Seq::new(0))).unwrap();
     let child_state = fold(&child, &child_log).unwrap();
     let noted = child_state
         .history
@@ -145,16 +145,16 @@ fn main() {
         .rev()
         .find(|message| message.role == Role::Assistant)
         .unwrap();
-    let mid_parent_log = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let mid_parent_log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     let rolled = fold(&input.run, &mid_parent_log).unwrap();
     let pending = support::poll(undelivered_parents(
-        &agent.journal,
-        &agent.journal.run_ids(),
+        agent.journal(),
+        &agent.journal().run_ids(),
     ))
     .unwrap();
     let still_open = support::poll(unfinished_children(
-        &agent.journal,
-        &agent.journal.run_ids(),
+        agent.journal(),
+        &agent.journal().run_ids(),
     ))
     .unwrap();
 
@@ -193,10 +193,10 @@ fn main() {
     let Outcome::Done(done) = support::poll(agent.run(&input)).unwrap() else {
         panic!("parent did not finish after child completion");
     };
-    let final_parent_log = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let final_parent_log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     let remaining_undelivered = support::poll(undelivered_parents(
-        &agent.journal,
-        &agent.journal.run_ids(),
+        agent.journal(),
+        &agent.journal().run_ids(),
     ))
     .unwrap();
     let expected_source = format!("child:{child}");
@@ -235,7 +235,7 @@ fn main() {
     )));
     assert_eq!(fold(&input.run, &final_parent_log).unwrap(), done);
 
-    let final_request = agent.model.requests().last().unwrap().clone();
+    let final_request = agent.model().requests().last().unwrap().clone();
     assert!(final_request.messages.iter().any(|message| {
         message.role == Role::User
             && message.content == "noted totals"

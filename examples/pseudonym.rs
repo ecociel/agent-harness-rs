@@ -66,13 +66,13 @@ fn main() {
     };
 
     let received = seen_args.lock().unwrap().clone();
-    let log = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     let journal_json: String = log
         .iter()
         .map(|rec| serde_json::to_string(&rec.event).unwrap())
         .collect();
     let started_text = started(&log).to_owned();
-    let clear = support::poll(reveal_text(&started_text, agent.guard.vault())).unwrap();
+    let clear = support::poll(reveal_text(&started_text, agent.guard().vault())).unwrap();
 
     println!("tool_args {received}");
     println!("journal {started_text}");

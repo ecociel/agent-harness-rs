@@ -72,7 +72,7 @@ impl Target for Local {
             let wait = wait.id().clone();
             state = agent.signal(&input.run, &wait, signal.clone()).await?;
         }
-        let log = agent.journal.read(&input.run, Seq::new(0)).await?;
+        let log = agent.journal().read(&input.run, Seq::new(0)).await?;
         Ok(Observation {
             run: input.run,
             log,

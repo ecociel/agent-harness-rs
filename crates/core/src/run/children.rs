@@ -1,0 +1,467 @@
+//! Background child runs: start, run, steer, cancel, and complete the parent.
+
+use super::*;
+
+impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
+    /// Advances a child by id. The host schedules; this reuses [`Self::run`].
+    ///
+    /// The child uses this agent's hooks. There is no per-child hook list,
+    /// so a child cannot drop the parent's gate, recover, or other hooks.
+    ///
+    /// A panic inside the child run is caught here. The child ends `Failed`
+    /// and still appends `ChildCompleted` to its parent.
+    pub async fn run_child(&mut self, child: &RunId) -> Result<Outcome, crate::HarnessError> {
+        let state = self.load(child).await?;
+        let pin = state
+            .pin
+            .clone()
+            .ok_or_else(|| crate::HarnessError::Unavailable("child has no pin".into()))?;
+        let input = Input {
+            run: child.clone(),
+            input: RunInput::default(),
+            pin,
+        };
+        let outcome = {
+            let mut driven = std::pin::pin!(self.drive(&input, u32::MAX));
+            std::future::poll_fn(|cx| {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    driven.as_mut().poll(cx)
+                })) {
+                    Ok(poll) => poll.map(Ok),
+                    Err(payload) => std::task::Poll::Ready(Err(payload)),
+                }
+            })
+            .await
+        };
+        match outcome {
+            Ok(result) => result,
+            // Payload text is dropped: sinks only observe journaled Recorded
+            // events, and neither RunStopping nor RunEnded has a free-text
+            // field without schema churn. RunEnded.output stays None.
+            Err(_) => self.fail_panicked(child).await,
+        }
+    }
+
+    pub(super) async fn fail_panicked(
+        &mut self,
+        child: &RunId,
+    ) -> Result<Outcome, crate::HarnessError> {
+        let mut state = self.load(child).await?;
+        let stopping = Event::RunStopping {
+            reason: StopReason::Failed,
+            hook: None,
+        };
+        if legal(state.state, &stopping) {
+            let epoch = state.epoch;
+            state = self
+                .write(
+                    state,
+                    epoch,
+                    IdemKey::new(format!("{child}:panic-stop")),
+                    stopping,
+                )
+                .await?;
+        }
+        let ended = Event::RunEnded {
+            reason: state.stop.unwrap_or(StopReason::Failed),
+            output: None,
+        };
+        if legal(state.state, &ended) {
+            let epoch = state.epoch;
+            state = self
+                .write(
+                    state,
+                    epoch,
+                    IdemKey::new(format!("{child}:panic-end")),
+                    ended,
+                )
+                .await?;
+        }
+        self.complete_parent(&state, false).await?;
+        Ok(Outcome::Done(state))
+    }
+
+    /// Resolves a user wait on `child`, records `ChildSteered`, then signals.
+    ///
+    /// Writes nothing when `child` is not this parent's child or has no matching
+    /// wait. Re-delivering the same signal is `Ok` and appends no second resolution.
+    pub async fn steer(
+        &mut self,
+        parent: &RunId,
+        child: &RunId,
+        message: &str,
+    ) -> Result<RunState, crate::HarnessError> {
+        self.require_child(parent, child).await?;
+        let wait = self.steer_target(child, message).await?;
+        let state = self
+            .record_child_fact(
+                parent,
+                IdemKey::new(format!("{parent}:steer:{child}:{}", wait.as_str())),
+                Event::ChildSteered {
+                    child: child.clone(),
+                    message: message.to_owned(),
+                },
+            )
+            .await?;
+        self.signal(child, &wait, Signal::value(message, None))
+            .await?;
+        Ok(state)
+    }
+
+    /// Records `ChildCancelRequested` then `RunStopping` on a live child of `parent`.
+    ///
+    /// A terminal child returns the parent unchanged and writes nothing.
+    pub async fn cancel_child(
+        &mut self,
+        parent: &RunId,
+        child: &RunId,
+    ) -> Result<RunState, crate::HarnessError> {
+        let child_state = self.require_child(parent, child).await?;
+        let stopping = Event::RunStopping {
+            reason: StopReason::Cancelled,
+            hook: None,
+        };
+        if !legal(child_state.state, &stopping) {
+            return if matches!(
+                child_state.state,
+                crate::State::Done
+                    | crate::State::Stopped
+                    | crate::State::Failed
+                    | crate::State::Closing
+            ) {
+                self.load(parent).await
+            } else {
+                Err(crate::HarnessError::IllegalTransition {
+                    from: child_state.state,
+                    event: stopping.kind().as_str(),
+                })
+            };
+        }
+        let state = self
+            .record_child_fact(
+                parent,
+                IdemKey::new(format!("{parent}:cancel-child:{child}")),
+                Event::ChildCancelRequested {
+                    child: child.clone(),
+                },
+            )
+            .await?;
+        self.cancel(child).await?;
+        Ok(state)
+    }
+
+    pub(super) async fn require_child(
+        &self,
+        parent: &RunId,
+        child: &RunId,
+    ) -> Result<RunState, crate::HarnessError> {
+        let state = self.load(child).await?;
+        if state
+            .parent
+            .as_ref()
+            .is_some_and(|link| &link.run == parent)
+        {
+            Ok(state)
+        } else {
+            Err(crate::HarnessError::NotAChild)
+        }
+    }
+
+    pub(super) async fn record_child_fact(
+        &mut self,
+        parent: &RunId,
+        key: IdemKey,
+        event: Event,
+    ) -> Result<RunState, crate::HarnessError> {
+        let state = self.load(parent).await?;
+        if !legal(state.state, &event) {
+            return Err(crate::HarnessError::IllegalTransition {
+                from: state.state,
+                event: event.kind().as_str(),
+            });
+        }
+        let epoch = state.epoch;
+        match self.write(state, epoch, key, event).await {
+            Ok(state) => Ok(state),
+            Err(crate::HarnessError::Idempotency) => self.load(parent).await,
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) async fn steer_target(
+        &self,
+        child: &RunId,
+        message: &str,
+    ) -> Result<WaitId, crate::HarnessError> {
+        let signal = scrub::scrub_signal(&self.guard, Signal::value(message, None)).await?;
+        let state = self.load(child).await?;
+        if let Some(id) = state.waits.iter().find_map(|wait| match wait {
+            Wait::User { id } => Some(id.clone()),
+            _ => None,
+        }) {
+            return Ok(id);
+        }
+        let logged = self.journal.read(child, Seq::new(0)).await?;
+        logged
+            .iter()
+            .find_map(|rec| match &rec.event {
+                Event::WaitResolved { wait, signal: prev } if prev == &signal => Some(wait.clone()),
+                _ => None,
+            })
+            .ok_or(crate::HarnessError::StaleSignal)
+    }
+
+    /// Appends `ChildCompleted` to the parent at the parent's epoch. No claim.
+    /// A seq race retries the same idem key. A terminal parent is not woken.
+    pub(super) async fn complete_parent(
+        &mut self,
+        state: &RunState,
+        parked: bool,
+    ) -> Result<(), crate::HarnessError> {
+        let Some(parent) = state.parent.as_ref().map(|parent| parent.run.clone()) else {
+            return Ok(());
+        };
+        let report = if parked {
+            state
+                .waits
+                .iter()
+                .any(|wait| matches!(wait, Wait::Approval { .. } | Wait::UnknownOutcome { .. }))
+        } else {
+            matches!(
+                state.state,
+                crate::State::Done | crate::State::Stopped | crate::State::Failed
+            )
+        };
+        if !report {
+            return Ok(());
+        }
+        let completion = Completion {
+            child: state.id.clone(),
+            end_seq: state.seq,
+            reason: state.stop.unwrap_or(StopReason::Suspended),
+            output: answer(state),
+            usage: state.usage,
+            untrusted: state.tainted,
+        };
+        let event = Event::ChildCompleted {
+            completion: completion.clone(),
+        };
+        let event = scrub::scrub_event(&self.guard, &event).await?;
+        let key = IdemKey::new(format!(
+            "{parent}:child:{}:{}",
+            state.id,
+            completion.end_seq.as_u64()
+        ));
+        for _ in 0..32 {
+            let parent_state = self.load(&parent).await?;
+            if !legal(parent_state.state, &event) {
+                return Err(crate::HarnessError::IllegalTransition {
+                    from: parent_state.state,
+                    event: "child_completed",
+                });
+            }
+            let terminal = matches!(
+                parent_state.state,
+                crate::State::Done | crate::State::Stopped | crate::State::Failed
+            );
+            let batch = [event.clone()];
+            match self
+                .journal
+                .append(
+                    &parent,
+                    parent_state.seq,
+                    parent_state.epoch,
+                    &key,
+                    self.clock.now(),
+                    &batch,
+                )
+                .await
+            {
+                Ok(_) => {
+                    if !terminal {
+                        self.waker.wake(&parent, &completion).await;
+                    }
+                    return Ok(());
+                }
+                Err(crate::HarnessError::Conflict(_)) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(crate::HarnessError::Unavailable(
+            "parent completion conflict".into(),
+        ))
+    }
+
+    pub(super) async fn execute_background(
+        &mut self,
+        state: RunState,
+        epoch: Epoch,
+        id: &CallId,
+        call: &ToolCall,
+    ) -> Result<RunState, WriteError> {
+        let pin = state.pin.clone().ok_or_else(|| {
+            WriteError::Other(crate::HarnessError::Unavailable("run has no pin".into()))
+        })?;
+        if !pin.tools.contains_key(START_BACKGROUND) {
+            return Err(WriteError::Other(crate::HarnessError::Unavailable(
+                "start_background is not pinned".into(),
+            )));
+        }
+        let Some(mut task) = child_task(&call.arguments) else {
+            return self
+                .reject_tool(state, epoch, call, id, "start_background requires prompt")
+                .await;
+        };
+        if let Some(message) = self
+            .child_cap(&state, &pin)
+            .await
+            .map_err(WriteError::Other)?
+        {
+            return self.reject_tool(state, epoch, call, id, message).await;
+        }
+        task.prompt = match self.guard.text(&task.prompt).await {
+            Ok(prompt) => prompt,
+            Err(_) => return Err(WriteError::Other(self.fail_redaction(state, epoch).await)),
+        };
+        let key = tool_key(&state.id, id);
+        let started = Event::ToolStarted {
+            call: id.clone(),
+            effect: Effect::Idempotent,
+            key: key.clone(),
+        };
+        let child_pin = ChildPin {
+            pin: narrow_pin(&pin, state.usage.total(), &child_limits(&call.arguments)),
+            tainted: state.tainted,
+        };
+        let state = self.record_step(state, epoch, started).await?;
+        let Started { child, spawned } = start_child(
+            &self.journal,
+            &state.id,
+            epoch,
+            id,
+            &task,
+            &child_pin,
+            self.clock.now(),
+        )
+        .await
+        .map_err(WriteError::Other)?;
+        let mut outcome = ToolOutcome::Ok {
+            content: child.as_str().to_owned(),
+        };
+        self.hooks.after_tool(&state, call, &mut outcome).await;
+        let done = Event::ToolDone {
+            call: id.clone(),
+            outcome,
+            untrusted: child_pin.tainted,
+        };
+        self.write_batch_step(state, epoch, key, &[spawned, done])
+            .await
+    }
+
+    pub(super) async fn child_cap(
+        &self,
+        state: &RunState,
+        pin: &Pin,
+    ) -> Result<Option<&'static str>, crate::HarnessError> {
+        if let Some(max) = pin.max_children {
+            let max = usize::try_from(max).unwrap_or(usize::MAX);
+            if state.children.len() >= max {
+                return Ok(Some("child fan-out cap exceeded"));
+            }
+        }
+        if let Some(max) = pin.max_child_depth {
+            let depth = ancestry(&self.journal, state).await?.saturating_add(1);
+            // A ParentRef walk past 64 is treated as over any depth cap so a
+            // cyclic or hostile chain cannot understate depth and slip through.
+            if depth > max || depth > 64 {
+                return Ok(Some("child depth cap exceeded"));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// How many `ParentRef` links sit between `state` and a root.
+///
+/// Stops after 65 so a cyclic chain cannot loop forever. Callers that enforce
+/// a depth cap treat a value over 64 as exceeded.
+pub(super) async fn ancestry<J: Journal>(
+    journal: &J,
+    state: &RunState,
+) -> Result<u32, crate::HarnessError> {
+    let mut depth = 0u32;
+    let mut parent = state.parent.clone();
+    while let Some(link) = parent {
+        depth = depth.saturating_add(1);
+        if depth > 64 {
+            break;
+        }
+        parent = fold(&link.run, &journal.read(&link.run, Seq::new(0)).await?)?.parent;
+    }
+    Ok(depth)
+}
+
+pub(super) fn background_enabled(state: &RunState) -> bool {
+    state
+        .pin
+        .as_ref()
+        .is_some_and(|pin| pin.tools.contains_key(START_BACKGROUND))
+}
+
+pub(super) fn background_spec() -> ToolSpec {
+    ToolSpec {
+        name: START_BACKGROUND.into(),
+        description: "Start a background child run.".into(),
+        parameters: Some(json!({
+            "type": "object",
+            "properties": {
+                "prompt": { "type": "string" },
+                "max_turns": { "type": "integer" },
+                "budget_tokens": { "type": "integer" },
+                "max_repeat_calls": { "type": "integer" },
+                "max_model_attempts": { "type": "integer" },
+                "max_child_depth": { "type": "integer" },
+                "max_children": { "type": "integer" },
+                "fallback_models": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["prompt"]
+        })),
+        risk: Risk::Write,
+        effect: Effect::Idempotent,
+        reveal: crate::RevealPaths::default(),
+        untrusted: false,
+    }
+}
+
+pub(super) fn child_task(args: &serde_json::Value) -> Option<ChildTask> {
+    let prompt = args.get("prompt").and_then(|value| value.as_str())?;
+    Some(ChildTask {
+        prompt: prompt.to_owned(),
+    })
+}
+
+pub(super) fn child_limits(args: &serde_json::Value) -> ChildLimits {
+    ChildLimits {
+        max_turns: u32_arg(args, "max_turns"),
+        max_repeat_calls: u32_arg(args, "max_repeat_calls"),
+        max_model_attempts: u32_arg(args, "max_model_attempts"),
+        max_child_depth: u32_arg(args, "max_child_depth"),
+        max_children: u32_arg(args, "max_children"),
+        budget_tokens: args.get("budget_tokens").and_then(|value| value.as_u64()),
+        fallback_models: args
+            .get("fallback_models")
+            .and_then(|value| value.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+pub(super) fn u32_arg(args: &serde_json::Value, key: &str) -> Option<u32> {
+    args.get(key)
+        .and_then(|value| value.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+}

@@ -67,7 +67,7 @@ fn main() {
     let Outcome::Done(_) = support::poll(agent.run(&input)).unwrap() else {
         panic!("run did not finish");
     };
-    let log = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     let text = started(&log);
     println!("journal {text}");
     assert_eq!(

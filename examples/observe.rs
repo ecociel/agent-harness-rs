@@ -126,7 +126,7 @@ fn main() {
         println!("{line}");
     }
 
-    let log = support::block_on(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = support::block_on(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     let journaled: Vec<String> = log.iter().map(event_line).collect();
     let exported: Vec<String> = lines
         .iter()

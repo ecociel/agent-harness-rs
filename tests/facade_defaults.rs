@@ -217,7 +217,7 @@ fn default_agent_redacts_retries_and_allows_registered_behind_user_hooks() {
     let Outcome::Done(done) = ready(agent.run(&input)).unwrap() else {
         panic!("default_agent run did not finish");
     };
-    let log = ready(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = ready(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     let serialized: String = log
         .iter()
         .map(|rec| serde_json::to_string(&rec.event).unwrap())
@@ -233,7 +233,7 @@ fn default_agent_redacts_retries_and_allows_registered_behind_user_hooks() {
         &rec.event,
         Event::ModelFailed { hook: Some(h), .. } if h == "default_recover"
     )));
-    assert!(agent.model.requests().iter().all(|req| {
+    assert!(agent.model().requests().iter().all(|req| {
         req.messages
             .iter()
             .all(|msg| !msg.content.contains("ada@b.ch"))

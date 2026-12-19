@@ -250,11 +250,11 @@ mod redact_proof {
         let (input, mut worker) =
             secret_worker("redact-a", Pseudonymizer::new(MemVault::new(), key()));
         ready(worker.run(&input)).unwrap();
-        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
         let body = dump(&log);
         assert!(!leaked(&body) && body.contains("[redacted:api_key]") && body.contains("⟦email:"));
         assert!(
-            worker.model.requests()[0]
+            worker.model().requests()[0]
                 .messages
                 .iter()
                 .all(|m| !leaked(&m.content) && m.content.contains("⟦email:"))
@@ -262,7 +262,7 @@ mod redact_proof {
         let n = log.len();
         let first = log[0].event.clone();
         let idem = IdemKey::new(format!("{}:0:{}", input.run, first.kind().as_str()));
-        ready(worker.journal.append(
+        ready(worker.journal().append(
             &input.run,
             Seq::new(0),
             Epoch::new(1),
@@ -272,7 +272,7 @@ mod redact_proof {
         ))
         .unwrap();
         assert_eq!(
-            ready(worker.journal.read(&input.run, Seq::new(0)))
+            ready(worker.journal().read(&input.run, Seq::new(0)))
                 .unwrap()
                 .len(),
             n
@@ -280,7 +280,7 @@ mod redact_proof {
         let (other, mut again) =
             secret_worker("redact-b", Pseudonymizer::new(MemVault::new(), key()));
         ready(again.run(&other)).unwrap();
-        let second = ready(again.journal.read(&other.run, Seq::new(0))).unwrap();
+        let second = ready(again.journal().read(&other.run, Seq::new(0))).unwrap();
         let start = |log: &[Recorded]| match &log[0].event {
             Event::RunStarted { input, .. } => input.messages[0].content.clone(),
             _ => panic!("want run_started"),
@@ -293,9 +293,9 @@ mod redact_proof {
         let (input, mut worker) = secret_worker("redact-fail", Pseudonymizer::new(Down, key()));
         let err = ready(worker.run(&input)).unwrap_err();
         assert_eq!(err.to_string(), "redaction failed");
-        let body = dump(&ready(worker.journal.read(&input.run, Seq::new(0))).unwrap());
+        let body = dump(&ready(worker.journal().read(&input.run, Seq::new(0))).unwrap());
         assert!(!leaked(&body) && body.contains("\"output\":\"redaction failed\""));
-        assert_eq!(worker.model.requests().len(), 0);
+        assert_eq!(worker.model().requests().len(), 0);
     }
 
     #[test]
@@ -317,7 +317,7 @@ mod redact_proof {
         let signal = Signal::approved(Some("ada@b.ch".into()));
         ready(worker.signal(&input.run, &WaitId::new("approve"), signal.clone())).unwrap();
         ready(worker.signal(&input.run, &WaitId::new("approve"), signal)).unwrap();
-        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
         let body = dump(&log);
         let n = log
             .iter()
@@ -394,9 +394,9 @@ fn a_declared_path_is_revealed_and_the_journal_keeps_the_token() {
     let got = seen.lock().unwrap().clone();
     assert_eq!(got["to"], "ada@b.ch");
     assert!(got["note"].as_str().unwrap().starts_with("⟦email:"));
-    let body = dump(&ready(worker.journal.read(&input.run, Seq::new(0))).unwrap());
+    let body = dump(&ready(worker.journal().read(&input.run, Seq::new(0))).unwrap());
     assert!(!leaked(&body));
-    assert!(worker.model.requests().iter().all(|request| {
+    assert!(worker.model().requests().iter().all(|request| {
         request
             .messages
             .iter()
@@ -586,7 +586,7 @@ fn wrappers_observe_in_order_and_tool_after_sees_the_raw_result() {
             .any(|line| line.starts_with("tool:before:") && !line.contains("ada@b.ch"))
     );
     assert_eq!(seen.lock().unwrap()["to"], "ada@b.ch");
-    let body = dump(&ready(worker.journal.read(&input.run, Seq::new(0))).unwrap());
+    let body = dump(&ready(worker.journal().read(&input.run, Seq::new(0))).unwrap());
     assert!(!leaked(&body));
 }
 
@@ -620,7 +620,7 @@ fn a_missing_vault_entry_fails_the_call() {
     .with_guard(Pseudonymizer::new(MemVault::new(), key()));
     ready(worker.run(&input)).unwrap();
     assert!(seen.lock().unwrap().is_null());
-    let body = dump(&ready(worker.journal.read(&input.run, Seq::new(0))).unwrap());
+    let body = dump(&ready(worker.journal().read(&input.run, Seq::new(0))).unwrap());
     assert!(body.contains("reveal failed"));
     assert!(!leaked(&body));
 }
@@ -676,5 +676,5 @@ fn rules_scrubs_multimodal_message_and_rejects_unreferenced_part() {
         ready(worker.run(&unreferenced)),
         Err(HarnessError::Redaction)
     ));
-    assert_eq!(worker.model.requests().len(), 0);
+    assert_eq!(worker.model().requests().len(), 0);
 }

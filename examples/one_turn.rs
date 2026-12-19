@@ -97,7 +97,7 @@ fn main() {
     let Outcome::Done(done) = outcome else {
         panic!("run did not finish");
     };
-    let log = poll(agent.journal.read(&run, Seq::new(0))).unwrap();
+    let log = poll(agent.journal().read(&run, Seq::new(0))).unwrap();
     let folded = fold(&run, &log).unwrap();
     println!("state {}", done.state.as_str());
     assert_eq!(folded, done);

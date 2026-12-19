@@ -55,7 +55,7 @@ fn granted_approval() {
         Signal::approved(Some("demo".into())),
     ))
     .unwrap();
-    let log = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     let answer = tool_message(&done, "balance");
     println!(
         "grant calls {} tool {} state {}",
@@ -96,7 +96,7 @@ fn rejected_approval() {
         Signal::rejected("not authorized", Some("cfo".into())),
     ))
     .unwrap();
-    let log = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     let answer = tool_message(&done, "balance");
     println!(
         "rejected calls {} tool {:?} state {}",
@@ -120,7 +120,7 @@ fn rejected_approval() {
             .all(|rec| !matches!(rec.event, Event::ToolStarted { .. }))
     );
 
-    let requests = agent.model.requests();
+    let requests = agent.model().requests();
     assert_eq!(requests.len(), 2);
     assert!(requests[1].messages.iter().any(|message| {
         message.role == Role::Tool
@@ -147,7 +147,7 @@ fn expired_approval() {
 
     let done =
         support::poll(agent.signal(&input.run, parked.waits[0].id(), Signal::expired())).unwrap();
-    let log = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     let answer = tool_message(&done, "balance");
     println!(
         "expired calls {} tool {:?} state {}",
@@ -191,7 +191,7 @@ fn resolve_wait_then_resume() {
         Signal::approved(Some("ops".into())),
     ))
     .unwrap();
-    let mid_log = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let mid_log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     println!(
         "resolved state {} waits {} calls {}",
         resolved.state.as_str(),

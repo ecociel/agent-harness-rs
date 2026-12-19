@@ -22,19 +22,19 @@ fn main() {
     let Outcome::Done(_) = support::poll(agent.run(&input)).unwrap() else {
         panic!("run did not finish");
     };
-    let requests = agent.model.requests();
+    let requests = agent.model().requests();
     println!("requests {}", requests.len());
-    println!("remaining {}", agent.model.remaining());
+    println!("remaining {}", agent.model().remaining());
     println!(
         "user {}",
         requests.last().unwrap().messages.last().unwrap().content
     );
     assert_eq!(requests.len(), 1);
-    assert_eq!(agent.model.remaining(), 0);
+    assert_eq!(agent.model().remaining(), 0);
     assert_eq!(requests[0].messages.last().unwrap().content, "hi");
 
     support::poll(conformance(MemJournal::new));
-    let sample = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let sample = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     println!("conformance ok events {}", sample.len());
     assert!(!sample.is_empty());
 }

@@ -333,7 +333,7 @@ fn a_long_history_compacts_once_at_the_turn_boundary() {
     let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
         panic!("compact run did not finish");
     };
-    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
     let edit = compact_edit(&log);
     let edits = log
         .iter()
@@ -362,7 +362,7 @@ fn a_long_history_compacts_once_at_the_turn_boundary() {
     );
     assert!(!seen.lock().unwrap().contains("ada@b.ch"));
     assert!(
-        worker.model.requests()[0]
+        worker.model().requests()[0]
             .messages
             .iter()
             .all(|message| !message.content.contains("m0"))
@@ -372,7 +372,7 @@ fn a_long_history_compacts_once_at_the_turn_boundary() {
         .find(|rec| matches!(rec.event, Event::HistoryEdited { .. }))
         .unwrap();
     let compact_idem = IdemKey::new(format!("{}:compact:0", input.run));
-    let again = ready(worker.journal.append(
+    let again = ready(worker.journal().append(
         &input.run,
         Seq::new(99),
         Epoch::new(0),
@@ -394,7 +394,7 @@ fn below_the_threshold_nothing_compacts() {
     let input = long_chat("short", u64::MAX);
     let (mut worker, n, _) = with_memo(vec![Ok(text("done"))]);
     ready(worker.run(&input)).unwrap();
-    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
     assert_eq!(n.load(Ordering::Relaxed), 0);
     assert!(
         log.iter()
@@ -463,7 +463,7 @@ fn compaction_keeps_a_tool_call_with_its_result() {
     let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
         panic!("pair run did not finish");
     };
-    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
     assert_eq!(compact_edit(&log).to, 3);
     assert_eq!(
         (
@@ -495,11 +495,11 @@ fn default_recover_retries_then_succeeds() {
         (
             state.stop,
             answer(&state).as_deref(),
-            worker.model.remaining()
+            worker.model().remaining()
         ),
         (Some(StopReason::Completed), Some("finally"), 0)
     );
-    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
     let retries = log
         .iter()
         .filter(|rec| {
@@ -533,7 +533,7 @@ fn a_rate_limit_honours_retry_after() {
         panic!("rate limit run did not finish");
     };
     assert_eq!(
-        (worker.clock.now(), answer(&state).as_deref()),
+        (worker.clock().now(), answer(&state).as_deref()),
         (Timestamp::new(2_000), Some("later"))
     );
 }
@@ -555,7 +555,7 @@ fn exhausted_attempts_end_failed() {
         panic!("exhausted run did not finish");
     };
     assert_eq!(
-        (state.state, state.stop, worker.model.remaining()),
+        (state.state, state.stop, worker.model().remaining()),
         (State::Failed, Some(StopReason::Failed), 1)
     );
 }
@@ -575,7 +575,7 @@ fn context_length_does_not_retry() {
         panic!("context run did not finish");
     };
     assert_eq!(
-        (state.stop, worker.model.remaining()),
+        (state.stop, worker.model().remaining()),
         (Some(StopReason::Failed), 1)
     );
 }
@@ -599,7 +599,7 @@ fn fallback_switches_then_clears_on_the_next_turn() {
     let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
         panic!("fallback run did not finish");
     };
-    let reqs = worker.model.requests();
+    let reqs = worker.model().requests();
     assert_eq!(
         (
             reqs[0].model.as_str(),
@@ -638,10 +638,10 @@ fn a_recover_hook_beats_the_default() {
         panic!("hook run did not finish");
     };
     assert_eq!(
-        (state.stop, worker.model.remaining()),
+        (state.stop, worker.model().remaining()),
         (Some(StopReason::Failed), 1)
     );
-    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
     assert!(log.iter().any(|rec| matches!(
         &rec.event,
         Event::ModelFailed {
@@ -760,7 +760,7 @@ fn allow_registered_does_not_allow_unknown_tools() {
     .with_hooks(default_hooks());
     let input = input("ghost");
     ready(worker.run(&input)).unwrap();
-    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
     assert!(log.iter().any(|rec| matches!(
         &rec.event,
         Event::ToolGated {
@@ -810,7 +810,7 @@ fn validate_tool_args_in_default_hooks_denies_invalid_and_allows_retry() {
     let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
         panic!("run did not finish");
     };
-    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
 
     assert_eq!(
         (
@@ -844,7 +844,7 @@ fn validate_tool_args_in_default_hooks_denies_invalid_and_allows_retry() {
             ..
         } if call.as_str() == "c2" && hook == "allow_registered"
     )));
-    assert!(worker.model.requests()[1].messages.iter().any(|msg| {
+    assert!(worker.model().requests()[1].messages.iter().any(|msg| {
         msg.role == Role::Tool
             && msg.tool_call_id == Some(CallId::new("c1"))
             && msg.content
@@ -883,14 +883,14 @@ fn validate_output_schema_in_default_hooks_revises_then_accepts() {
     let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
         panic!("run did not finish");
     };
-    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
 
     assert_eq!(
         (
             state.stop,
             state.repairs,
             answer(&state).as_deref(),
-            worker.model.requests().len(),
+            worker.model().requests().len(),
         ),
         (
             Some(StopReason::Completed),
@@ -907,7 +907,7 @@ fn validate_output_schema_in_default_hooks_revises_then_accepts() {
         } if hook == "validate_output_schema"
             && output.starts_with("output must match schema 'summary': ")
     )));
-    assert!(worker.model.requests()[1].messages.iter().any(|msg| {
+    assert!(worker.model().requests()[1].messages.iter().any(|msg| {
         msg.role == Role::User
             && msg
                 .content
@@ -974,7 +974,7 @@ fn require_approval_by_risk_allows_reads_parks_writes_and_handles_rejection_and_
         Signal::rejected("not authorized", Some("ops".into())),
     ))
     .unwrap();
-    let log = ready(reject_worker.journal.read(&reject_input.run, Seq::new(0))).unwrap();
+    let log = ready(reject_worker.journal().read(&reject_input.run, Seq::new(0))).unwrap();
     assert_eq!(
         (
             done.state,

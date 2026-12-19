@@ -90,7 +90,7 @@ fn run() {
     let Outcome::Parked(parked) = support::poll(agent.run(&input)).unwrap() else {
         panic!("run did not park");
     };
-    let slept_ms = agent.clock.now().as_millis();
+    let slept_ms = agent.clock().now().as_millis();
     println!("retried_ms {slept_ms}");
     println!("parked {}", parked.waits[0].id().as_str());
     assert!(slept_ms >= 200);
@@ -105,11 +105,11 @@ fn run() {
     .unwrap();
     let child = child_id(&input.run, &CallId::new("c1"));
     let open = support::poll(unfinished_children(
-        &agent.journal,
-        &agent.journal.run_ids(),
+        agent.journal(),
+        &agent.journal().run_ids(),
     ))
     .unwrap();
-    let parent_log = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let parent_log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     let redacted = started(&parent_log);
     println!("redacted {redacted}");
     println!(
@@ -145,7 +145,7 @@ fn run() {
     let Outcome::Done(child_state) = support::poll(agent.run_child(&child)).unwrap() else {
         panic!("child did not finish");
     };
-    let parent_log = support::poll(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let parent_log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     let rolled = fold(&input.run, &parent_log).unwrap();
     println!("child {}", assistant(&child_state));
     println!("rolled {}", rolled.usage.total());
@@ -153,8 +153,8 @@ fn run() {
     assert_eq!(rolled.usage.total(), 20);
     assert!(
         support::poll(unfinished_children(
-            &agent.journal,
-            &agent.journal.run_ids(),
+            agent.journal(),
+            &agent.journal().run_ids(),
         ))
         .unwrap()
         .is_empty()
@@ -163,7 +163,7 @@ fn run() {
     println!("trace {}", input.run);
     let replayed_parent = trace(&parent_log, &input.run);
     assert_eq!(replayed_parent, rolled);
-    let child_log = support::poll(agent.journal.read(&child, Seq::new(0))).unwrap();
+    let child_log = support::poll(agent.journal().read(&child, Seq::new(0))).unwrap();
     println!("trace {child}");
     let replayed_child = trace(&child_log, &child);
     assert_eq!(replayed_child, child_state);
