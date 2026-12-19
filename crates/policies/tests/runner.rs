@@ -9,11 +9,12 @@ use ecociel_agent_core::{
     Agent, CallId, Clock, Decision, Effect, Engine, Epoch, ErrorClass, Event, FinishReason,
     HarnessError, HistoryEdit, HookFuture, HookList, Hooks, IdemKey, Input, Journal, MemJournal,
     Message, ModelContext, ModelError, ModelProvider, NoopWaker, Outcome, Pin, Recorded, Recovery,
-    Request, Response, RevealError, RevealPaths, Risk, Role, RunId, RunInput, RunState, Seq, State,
-    StopReason, Timestamp, Tool, ToolCall, ToolError, ToolRegistry, Usage, fold, hook_ready,
+    Request, Response, ResponseFormat, RevealError, RevealPaths, Risk, Role, RunId, RunInput,
+    RunState, Seq, Signal, State, StopReason, Tag, Timestamp, Tool, ToolCall, ToolError,
+    ToolRegistry, Usage, Verdict, Wait, WaitId, fold, hook_ready,
 };
 use ecociel_agent_policies::{
-    AllowRegistered, DefaultRecover, DenyTainted, SlidingCompactor, default_hooks,
+    AllowRegistered, DefaultRecover, DenyTainted, RequireApproval, SlidingCompactor, default_hooks,
 };
 
 struct MaskEmail;
@@ -208,12 +209,16 @@ fn text(body: &str) -> Response {
 }
 
 fn call(id: &str, name: &str) -> Response {
+    call_with(id, name, serde_json::json!({}))
+}
+
+fn call_with(id: &str, name: &str, arguments: serde_json::Value) -> Response {
     Response {
         text: String::new(),
         tool_calls: vec![ToolCall {
             id: CallId::new(id),
             name: name.into(),
-            arguments: serde_json::json!({}),
+            arguments,
         }],
         finish: FinishReason::ToolCalls,
         usage: Usage::default(),
@@ -764,4 +769,286 @@ fn allow_registered_does_not_allow_unknown_tools() {
             ..
         } if reason == "unknown tool: ghost"
     )));
+}
+
+#[test]
+fn validate_tool_args_in_default_hooks_denies_invalid_and_allows_retry() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut transfer = named("transfer", Risk::Write, false, &hits);
+    transfer.spec.parameters = Some(serde_json::json!({
+        "type": "object",
+        "required": ["amount"],
+        "properties": {
+            "amount": {"type": "integer"}
+        },
+        "additionalProperties": false
+    }));
+    let mut tools = ToolRegistry::new();
+    tools.add(Box::new(transfer)).unwrap();
+
+    let mut worker = Agent::new(
+        MemJournal::new(),
+        ScriptedProvider::new(vec![
+            Ok(call_with(
+                "c1",
+                "transfer",
+                serde_json::json!({"amount": "fifty"}),
+            )),
+            Ok(call_with(
+                "c2",
+                "transfer",
+                serde_json::json!({"amount": 50}),
+            )),
+            Ok(text("sent")),
+        ]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_tools(tools)
+    .with_hooks(default_hooks());
+
+    let input = input("validate-args");
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("run did not finish");
+    };
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+
+    assert_eq!(
+        (
+            state.stop,
+            hits.load(Ordering::Relaxed),
+            answer(&state).as_deref()
+        ),
+        (Some(StopReason::Completed), 1, Some("sent"))
+    );
+    assert!(log.iter().any(|rec| matches!(
+        &rec.event,
+        Event::ToolGated {
+            call,
+            decision: Decision::Deny { reason },
+            by: Some(hook),
+            tags,
+        } if call.as_str() == "c1"
+            && reason == "invalid arguments for transfer: expected integer at $.amount, got string"
+            && hook == "validate_tool_args"
+            && tags == &[Tag {
+                key: "policy".into(),
+                value: "tool_schema".into(),
+            }]
+    )));
+    assert!(log.iter().any(|rec| matches!(
+        &rec.event,
+        Event::ToolGated {
+            call,
+            decision: Decision::Allow,
+            by: Some(hook),
+            ..
+        } if call.as_str() == "c2" && hook == "allow_registered"
+    )));
+    assert!(worker.model.requests()[1].messages.iter().any(|msg| {
+        msg.role == Role::Tool
+            && msg.tool_call_id == Some(CallId::new("c1"))
+            && msg.content
+                == "denied: invalid arguments for transfer: expected integer at $.amount, got string"
+    }));
+    assert_eq!(fold(&input.run, &log).unwrap(), state);
+}
+
+#[test]
+fn validate_output_schema_in_default_hooks_revises_then_accepts() {
+    let mut input = input("validate-output");
+    input.pin.max_repairs = 2;
+    input.pin.response_format = Some(ResponseFormat {
+        name: "summary".into(),
+        schema: serde_json::json!({
+            "type": "object",
+            "required": ["status", "count"],
+            "properties": {
+                "status": {"type": "string", "enum": ["ok", "error"]},
+                "count": {"type": "integer"}
+            },
+            "additionalProperties": false
+        }),
+    });
+
+    let mut worker = Agent::new(
+        MemJournal::new(),
+        ScriptedProvider::new(vec![
+            Ok(text("not json")),
+            Ok(text(r#"{"status":"ok","count":3}"#)),
+        ]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_hooks(default_hooks());
+
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("run did not finish");
+    };
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+
+    assert_eq!(
+        (
+            state.stop,
+            state.repairs,
+            answer(&state).as_deref(),
+            worker.model.requests().len(),
+        ),
+        (
+            Some(StopReason::Completed),
+            1,
+            Some(r#"{"status":"ok","count":3}"#),
+            2,
+        )
+    );
+    assert!(log.iter().any(|rec| matches!(
+        &rec.event,
+        Event::OutputChecked {
+            verdict: Verdict::Revise { output },
+            hook: Some(hook),
+        } if hook == "validate_output_schema"
+            && output.starts_with("output must match schema 'summary': ")
+    )));
+    assert!(worker.model.requests()[1].messages.iter().any(|msg| {
+        msg.role == Role::User
+            && msg
+                .content
+                .starts_with("output must match schema 'summary': ")
+    }));
+    assert_eq!(fold(&input.run, &log).unwrap(), state);
+}
+
+#[test]
+fn require_approval_by_risk_allows_reads_parks_writes_and_handles_rejection_and_approval() {
+    let (read_hits, write_hits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let make_tools = || {
+        let mut tools = ToolRegistry::new();
+        tools
+            .add(Box::new(named("read", Risk::Read, false, &read_hits)))
+            .unwrap();
+        tools
+            .add(Box::new(named("write", Risk::Write, false, &write_hits)))
+            .unwrap();
+        tools
+    };
+
+    let mut reject_worker = Agent::new(
+        MemJournal::new(),
+        ScriptedProvider::new(vec![
+            Ok(call("c1", "read")),
+            Ok(call("c2", "write")),
+            Ok(text("skipped")),
+        ]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_tools(make_tools())
+    .with_hooks(default_hooks())
+    .with_hook(
+        "require_approval",
+        RequireApproval::risk_at_least(Risk::Write),
+    );
+
+    let reject_input = input("approve-reject");
+    let Outcome::Parked(parked) = ready(reject_worker.run(&reject_input)).unwrap() else {
+        panic!("write call did not park for approval");
+    };
+    assert_eq!(
+        (
+            parked.state,
+            read_hits.load(Ordering::Relaxed),
+            write_hits.load(Ordering::Relaxed),
+            parked.waits.as_slice(),
+        ),
+        (
+            State::Suspended,
+            1,
+            0,
+            &[Wait::Approval {
+                id: WaitId::new("approve-c2"),
+                call: CallId::new("c2"),
+            }][..],
+        )
+    );
+
+    let done = ready(reject_worker.signal(
+        &reject_input.run,
+        &WaitId::new("approve-c2"),
+        Signal::rejected("not authorized", Some("ops".into())),
+    ))
+    .unwrap();
+    let log = ready(reject_worker.journal.read(&reject_input.run, Seq::new(0))).unwrap();
+    assert_eq!(
+        (
+            done.state,
+            done.stop,
+            write_hits.load(Ordering::Relaxed),
+            answer(&done).as_deref(),
+        ),
+        (State::Done, Some(StopReason::Completed), 0, Some("skipped"))
+    );
+    assert!(log.iter().any(|rec| matches!(
+        &rec.event,
+        Event::ToolGated {
+            call,
+            decision: Decision::Allow,
+            by: Some(hook),
+            ..
+        } if call.as_str() == "c1" && hook == "allow_registered"
+    )));
+    assert!(log.iter().any(|rec| matches!(
+        &rec.event,
+        Event::ToolGated {
+            call,
+            decision: Decision::Await {
+                wait: Wait::Approval { id, .. }
+            },
+            by: Some(hook),
+            tags,
+        } if call.as_str() == "c2"
+            && id.as_str() == "approve-c2"
+            && hook == "require_approval"
+            && tags == &[Tag {
+                key: "policy".into(),
+                value: "require_approval".into(),
+            }]
+    )));
+    assert!(done.history.iter().any(|msg| {
+        msg.role == Role::Tool
+            && msg.tool_call_id == Some(CallId::new("c2"))
+            && msg.content == "denied: not authorized"
+    }));
+    assert!(log.iter().all(
+        |rec| !matches!(&rec.event, Event::ToolStarted { call, .. } if call.as_str() == "c2")
+    ));
+
+    let mut approve_worker = Agent::new(
+        MemJournal::new(),
+        ScriptedProvider::new(vec![Ok(call("c3", "write")), Ok(text("written"))]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_tools(make_tools())
+    .with_hooks(default_hooks())
+    .with_hook(
+        "require_approval",
+        RequireApproval::risk_at_least(Risk::Write),
+    );
+
+    let approve_input = input("approve-grant");
+    let Outcome::Parked(parked) = ready(approve_worker.run(&approve_input)).unwrap() else {
+        panic!("write call did not park for approval");
+    };
+    assert_eq!(parked.waits[0].id(), &WaitId::new("approve-c3"));
+    let granted = ready(approve_worker.signal(
+        &approve_input.run,
+        &WaitId::new("approve-c3"),
+        Signal::approved(Some("ops".into())),
+    ))
+    .unwrap();
+    assert_eq!(
+        (
+            granted.state,
+            granted.stop,
+            write_hits.load(Ordering::Relaxed),
+            answer(&granted).as_deref(),
+        ),
+        (State::Done, Some(StopReason::Completed), 1, Some("written"))
+    );
 }

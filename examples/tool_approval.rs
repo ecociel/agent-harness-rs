@@ -98,7 +98,7 @@ fn expired_approval() {
         done.state.as_str()
     );
     assert_eq!(hits.load(Ordering::Relaxed), 0);
-    assert_eq!(answer.content, "denied");
+    assert_eq!(answer.content, "denied: expired");
     assert_eq!(done.state, State::Done);
     assert!(
         log.iter()

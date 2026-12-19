@@ -3,9 +3,36 @@
 use std::collections::BTreeSet;
 
 use ecociel_agent_core::tool::ToolSpec;
-use ecociel_agent_core::{Gate, HookFuture, HookList, Hooks, RunState, ToolCall, hook_ready};
+use ecociel_agent_core::{
+    Gate, HookFuture, HookList, Hooks, Risk, RunState, ToolCall, Wait, WaitId, hook_ready,
+};
 
-use crate::DefaultRecover;
+use crate::{DefaultRecover, ValidateOutputSchema, ValidateToolArgs};
+
+#[derive(Clone, Debug)]
+enum ToolMatcher {
+    All,
+    Tools(BTreeSet<String>),
+    RiskAtLeast(Risk),
+}
+
+impl ToolMatcher {
+    fn tools<I, S>(names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::Tools(names.into_iter().map(Into::into).collect())
+    }
+
+    fn matches(&self, call: &ToolCall, spec: Option<&ToolSpec>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Tools(names) => names.contains(&call.name),
+            Self::RiskAtLeast(min) => spec.is_some_and(|s| s.risk >= *min),
+        }
+    }
+}
 
 /// Allows every tool call that the runner knows about.
 ///
@@ -27,14 +54,14 @@ impl Hooks for AllowRegistered {
 /// Denies matching tool calls once `state.tainted` is set.
 #[derive(Clone, Debug)]
 pub struct DenyTainted {
-    tools: Option<BTreeSet<String>>,
+    matcher: ToolMatcher,
     reason: String,
 }
 
 impl DenyTainted {
     pub fn all() -> Self {
         Self {
-            tools: None,
+            matcher: ToolMatcher::All,
             reason: "tainted run".into(),
         }
     }
@@ -45,7 +72,14 @@ impl DenyTainted {
         S: Into<String>,
     {
         Self {
-            tools: Some(names.into_iter().map(Into::into).collect()),
+            matcher: ToolMatcher::tools(names),
+            reason: "tainted run".into(),
+        }
+    }
+
+    pub fn risk_at_least(min_risk: Risk) -> Self {
+        Self {
+            matcher: ToolMatcher::RiskAtLeast(min_risk),
             reason: "tainted run".into(),
         }
     }
@@ -61,16 +95,61 @@ impl Hooks for DenyTainted {
         &'a self,
         state: &'a RunState,
         call: &'a ToolCall,
-        _spec: Option<&'a ToolSpec>,
+        spec: Option<&'a ToolSpec>,
     ) -> HookFuture<'a, Option<Gate>> {
-        if !state.tainted {
+        if !state.tainted || !self.matcher.matches(call, spec) {
             return hook_ready(None);
         }
-        let matches = self
-            .tools
-            .as_ref()
-            .is_none_or(|tools| tools.contains(&call.name));
-        hook_ready(matches.then(|| Gate::deny(self.reason.clone())))
+        hook_ready(Some(
+            Gate::deny(self.reason.clone()).with_tag("policy", "deny_tainted"),
+        ))
+    }
+}
+
+/// Parks matching tool calls on an explicit approval wait before execution.
+#[derive(Clone, Debug)]
+pub struct RequireApproval {
+    matcher: ToolMatcher,
+}
+
+impl RequireApproval {
+    pub fn all() -> Self {
+        Self {
+            matcher: ToolMatcher::All,
+        }
+    }
+
+    pub fn tools<I, S>(names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            matcher: ToolMatcher::tools(names),
+        }
+    }
+
+    pub fn risk_at_least(min_risk: Risk) -> Self {
+        Self {
+            matcher: ToolMatcher::RiskAtLeast(min_risk),
+        }
+    }
+}
+
+impl Hooks for RequireApproval {
+    fn before_tool<'a>(
+        &'a self,
+        _state: &'a RunState,
+        call: &'a ToolCall,
+        spec: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        hook_ready(self.matcher.matches(call, spec).then(|| {
+            Gate::await_wait(Wait::Approval {
+                id: WaitId::new(format!("approve-{}", call.id)),
+                call: call.id.clone(),
+            })
+            .with_tag("policy", "require_approval")
+        }))
     }
 }
 
@@ -79,6 +158,8 @@ impl Hooks for DenyTainted {
 pub fn default_hooks() -> HookList {
     let mut hooks = HookList::new();
     hooks.push_fallback("default_recover", DefaultRecover::new());
+    hooks.push_fallback("validate_tool_args", ValidateToolArgs);
+    hooks.push_fallback("validate_output_schema", ValidateOutputSchema);
     hooks.push_fallback("allow_registered", AllowRegistered);
     hooks
 }
@@ -89,7 +170,8 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use ecociel_agent_core::{
-        CallId, Decision, ErrorClass, Event, ModelError, Recovery, RunId, Usage,
+        CallId, Decision, Effect, ErrorClass, Event, ModelError, Recovery, RevealPaths, RunId, Tag,
+        Usage,
     };
 
     use super::*;
@@ -111,6 +193,18 @@ mod tests {
         }
     }
 
+    fn spec(name: &str, risk: Risk) -> ToolSpec {
+        ToolSpec {
+            name: name.into(),
+            description: name.into(),
+            parameters: None,
+            risk,
+            effect: Effect::Read,
+            reveal: RevealPaths::default(),
+            untrusted: false,
+        }
+    }
+
     #[test]
     fn allow_registered_allows_any_call() {
         let state = RunState::new(RunId::new("r1"));
@@ -125,20 +219,113 @@ mod tests {
         let mut state = RunState::new(RunId::new("r1"));
         let all = DenyTainted::all();
         let shell = DenyTainted::tools(["shell"]).with_reason("blocked after taint");
+        let risky = DenyTainted::risk_at_least(Risk::Write);
+
+        let read_spec = spec("read", Risk::Read);
+        let write_spec = spec("write", Risk::Write);
+        let danger_spec = spec("shell", Risk::Dangerous);
 
         assert_eq!(ready(all.before_tool(&state, &call("shell"), None)), None);
         assert_eq!(ready(shell.before_tool(&state, &call("shell"), None)), None);
+        assert_eq!(
+            ready(risky.before_tool(&state, &call("write"), Some(&write_spec))),
+            None
+        );
 
         state.tainted = true;
         assert_eq!(
             ready(all.before_tool(&state, &call("read"), None)),
-            Some(Gate::deny("tainted run"))
+            Some(Gate::deny("tainted run").with_tag("policy", "deny_tainted"))
         );
         assert_eq!(
             ready(shell.before_tool(&state, &call("shell"), None)),
-            Some(Gate::deny("blocked after taint"))
+            Some(Gate::deny("blocked after taint").with_tag("policy", "deny_tainted"))
         );
         assert_eq!(ready(shell.before_tool(&state, &call("read"), None)), None);
+        assert_eq!(
+            ready(risky.before_tool(&state, &call("read"), Some(&read_spec))),
+            None
+        );
+        assert_eq!(ready(risky.before_tool(&state, &call("write"), None)), None);
+        assert_eq!(
+            ready(risky.before_tool(&state, &call("write"), Some(&write_spec))),
+            Some(Gate::deny("tainted run").with_tag("policy", "deny_tainted"))
+        );
+        assert_eq!(
+            ready(risky.before_tool(&state, &call("shell"), Some(&danger_spec))),
+            Some(Gate::deny("tainted run").with_tag("policy", "deny_tainted"))
+        );
+    }
+
+    #[test]
+    fn require_approval_matches_by_all_tools_or_risk_and_tags_event() {
+        let state = RunState::new(RunId::new("r1"));
+        let read_spec = spec("read", Risk::Read);
+        let write_spec = spec("write", Risk::Write);
+        let danger_spec = spec("shell", Risk::Dangerous);
+
+        let want_gate = Gate::await_wait(Wait::Approval {
+            id: WaitId::new("approve-c1"),
+            call: CallId::new("c1"),
+        })
+        .with_tag("policy", "require_approval");
+
+        let by_risk = RequireApproval::risk_at_least(Risk::Write);
+        assert_eq!(
+            ready(by_risk.before_tool(&state, &call("read"), Some(&read_spec))),
+            None
+        );
+        assert_eq!(
+            ready(by_risk.before_tool(&state, &call("write"), None)),
+            None
+        );
+        assert_eq!(
+            ready(by_risk.before_tool(&state, &call("write"), Some(&write_spec))),
+            Some(want_gate.clone())
+        );
+        assert_eq!(
+            ready(by_risk.before_tool(&state, &call("shell"), Some(&danger_spec))),
+            Some(want_gate.clone())
+        );
+
+        let by_name = RequireApproval::tools(["write"]);
+        assert_eq!(
+            ready(by_name.before_tool(&state, &call("read"), Some(&read_spec))),
+            None
+        );
+        assert_eq!(
+            ready(by_name.before_tool(&state, &call("write"), Some(&write_spec))),
+            Some(want_gate.clone())
+        );
+
+        assert_eq!(
+            ready(RequireApproval::all().before_tool(&state, &call("read"), None)),
+            Some(want_gate)
+        );
+
+        let mut hooks = default_hooks();
+        hooks.push(
+            "require_approval",
+            RequireApproval::risk_at_least(Risk::Write),
+        );
+        let event = ready(hooks.before_tool(&state, &call("write"), Some(&write_spec))).unwrap();
+        assert!(matches!(
+            event,
+            Event::ToolGated {
+                decision: Decision::Await {
+                    wait: Wait::Approval { ref id, ref call }
+                },
+                by: Some(ref name),
+                ref tags,
+                ..
+            } if id.as_str() == "approve-c1"
+                && call.as_str() == "c1"
+                && name == "require_approval"
+                && tags == &[Tag {
+                    key: "policy".into(),
+                    value: "require_approval".into(),
+                }]
+        ));
     }
 
     #[test]
@@ -154,8 +341,36 @@ mod tests {
             Event::ToolGated {
                 decision: Decision::Deny { .. },
                 by: Some(ref name),
+                ref tags,
                 ..
             } if name == "deny_tainted"
+                && tags == &[Tag {
+                    key: "policy".into(),
+                    value: "deny_tainted".into(),
+                }]
+        ));
+
+        let bad_spec = ToolSpec {
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "required": ["q"],
+                "properties": {"q": {"type": "string"}}
+            })),
+            ..spec("read", Risk::Read)
+        };
+        let invalid = ready(hooks.before_tool(&state, &call("read"), Some(&bad_spec))).unwrap();
+        assert!(matches!(
+            invalid,
+            Event::ToolGated {
+                decision: Decision::Deny { .. },
+                by: Some(ref name),
+                ref tags,
+                ..
+            } if name == "validate_tool_args"
+                && tags == &[Tag {
+                    key: "policy".into(),
+                    value: "tool_schema".into(),
+                }]
         ));
 
         let read = ready(hooks.before_tool(&state, &call("read"), None)).unwrap();

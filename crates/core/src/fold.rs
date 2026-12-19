@@ -565,7 +565,13 @@ fn close_batch(s: &mut RunState) {
     for c in s.calls.drain(..) {
         let content = match c.outcome {
             Some(ToolOutcome::Ok { content }) => content,
-            Some(ToolOutcome::Denied { .. }) => "denied".into(),
+            Some(ToolOutcome::Denied { reason }) => {
+                if reason.is_empty() {
+                    "denied".into()
+                } else {
+                    format!("denied: {reason}")
+                }
+            }
             Some(ToolOutcome::Failed { message }) => message,
             Some(ToolOutcome::Cancelled) => "cancelled".into(),
             Some(ToolOutcome::Proposed { approval }) => {
@@ -682,7 +688,8 @@ pub(crate) mod tests {
         }
         assert_eq!((s.turn, s.repairs, s.usage.input), (5, 1, 8));
         let texts: Vec<_> = s.history.iter().map(|m| m.content.as_str()).collect();
-        let want = "kb hi ok 42 ok shorter ok sent expired ok go denied denied skipped";
+        let want =
+            "kb hi ok 42 ok shorter ok sent expired ok go denied: expired denied: expired skipped";
         assert_eq!(texts.join(" "), want);
         assert_eq!(s.history[10].role, Role::User);
 
@@ -1386,7 +1393,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(rejected.state, State::Compose);
-        assert_eq!(rejected.history[0].content, "denied");
+        assert_eq!(rejected.history[0].content, "denied: denied by cfo");
 
         let connector_rerun = resolve(
             suspended(

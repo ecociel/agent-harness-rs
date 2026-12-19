@@ -2322,7 +2322,7 @@ mod tests {
             (
                 shell_hits.load(Ordering::Relaxed),
                 state.stop,
-                state.history.iter().any(|m| m.content == "denied"),
+                state.history.iter().any(|m| m.content == "denied: expired"),
             ),
             (0, Some(StopReason::Completed), true)
         );
@@ -2624,19 +2624,16 @@ mod tests {
                 ..
             } if reason == "unknown tool: missing"
         )));
-        assert!(
-            state
-                .history
-                .iter()
-                .any(|message| message.role == Role::Tool && message.content == "denied")
-        );
+        assert!(state.history.iter().any(|message| {
+            message.role == Role::Tool && message.content == "denied: unknown tool: missing"
+        }));
         assert!(
             worker
                 .model
                 .requests()
                 .iter()
                 .flat_map(|request| &request.messages)
-                .any(|message| message.content == "denied")
+                .any(|message| message.content == "denied: unknown tool: missing")
         );
         assert_eq!(answer(&state).as_deref(), Some("after"));
     }
@@ -2839,7 +2836,7 @@ mod tests {
             denied
                 .history
                 .iter()
-                .any(|message| message.role == Role::Tool && message.content == "denied")
+                .any(|message| message.role == Role::Tool && message.content == "denied: expired")
         );
 
         let timed = input("run-8b");
@@ -4510,7 +4507,7 @@ mod tests {
         assert!(
             done.history
                 .iter()
-                .any(|m| m.role == Role::Tool && m.content == "denied")
+                .any(|m| m.role == Role::Tool && m.content == "denied: denied by cfo")
         );
         assert_eq!(
             (done.state, answer(&done).as_deref()),
