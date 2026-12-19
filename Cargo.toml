@@ -1,38 +1,92 @@
-[package]
-name = "ecociel-agent-harness"
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/core",
+    "crates/policies",
+    "crates/redact",
+    "crates/anthropic",
+    "crates/eval",
+]
+
+[workspace.package]
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Agent harness with a durable journal and pure fold, next and hooks"
 repository = "https://github.com/ecociel/agent-harness-rs"
+
+[package]
+name = "ecociel-agent-harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Agent harness with a durable journal and pure fold, next and hooks"
+repository.workspace = true
 readme = "README.md"
 keywords = ["agent", "journal", "llm", "redaction", "state-machine"]
 categories = ["asynchronous", "rust-patterns"]
 include = ["/src/**", "/examples/**", "/README.md", "/LICENSE"]
 
 [features]
-default = []
-testing = []
-anthropic = ["dep:base64"]
+default = ["policies", "redact"]
+policies = ["dep:ecociel-agent-policies"]
+redact = ["dep:ecociel-agent-redact"]
+anthropic = ["dep:ecociel-agent-anthropic"]
+eval = ["dep:ecociel-agent-eval"]
+testing = ["ecociel-agent-core/testing"]
 
 [dependencies]
-aho-corasick = "1.1"
-base64 = { version = "0.22", optional = true }
-hmac = "0.12"
-regex = "1"
-sha2 = "0.10"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
+ecociel-agent-core = { version = "0.2.0", path = "crates/core" }
+ecociel-agent-policies = { version = "0.2.0", path = "crates/policies", optional = true }
+ecociel-agent-redact = { version = "0.2.0", path = "crates/redact", optional = true }
+ecociel-agent-anthropic = { version = "0.2.0", path = "crates/anthropic", optional = true }
+ecociel-agent-eval = { version = "0.2.0", path = "crates/eval", optional = true }
 
 [dev-dependencies]
 serde_json = "1"
+
+[[example]]
+name = "anthropic_stub"
+required-features = ["anthropic"]
+
+[[example]]
+name = "background"
+required-features = ["policies", "redact"]
+
+[[example]]
+name = "compaction"
+required-features = ["policies", "redact"]
+
+[[example]]
+name = "demo"
+required-features = ["policies", "redact"]
+
+[[example]]
+name = "hooks"
+required-features = ["policies", "redact"]
+
+[[example]]
+name = "observe"
+required-features = ["policies", "redact"]
+
+[[example]]
+name = "one_turn"
+required-features = ["policies", "redact"]
+
+[[example]]
+name = "pseudonym"
+required-features = ["redact"]
+
+[[example]]
+name = "redaction"
+required-features = ["policies", "redact"]
 
 [[example]]
 name = "testing"
 required-features = ["testing"]
 
 [[example]]
-name = "anthropic_stub"
-required-features = ["anthropic"]
+name = "tool_approval"
+required-features = ["policies", "redact"]

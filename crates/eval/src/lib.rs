@@ -5,6 +5,8 @@
 //! check is data. A [`Target`] plays a [`Scenario`], and [`evaluate`] turns
 //! a play error into data too.
 
+#![forbid(unsafe_code)]
+
 mod grade;
 mod local;
 mod scenario;
@@ -19,7 +21,7 @@ pub use grade::{Check, grade};
 pub use local::Local;
 pub use scenario::{Mechanism, Reply, Scenario, ToolFake};
 
-use crate::{Recorded, RunId, RunState};
+use ecociel_agent_core::{HarnessError, Recorded, RunId, RunState};
 
 /// What a target left behind: the run's journal and the state its runner holds.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,7 +58,7 @@ pub enum PlayError {
     #[error("invalid scenario: {0}")]
     Scenario(String),
     #[error(transparent)]
-    Harness(#[from] crate::HarnessError),
+    Harness(#[from] HarnessError),
 }
 
 /// Runs a scenario. A host implements this over its own runner and journal.

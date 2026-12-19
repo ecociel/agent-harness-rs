@@ -1,0 +1,745 @@
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ecociel_agent_core::testing::ScriptedProvider;
+use ecociel_agent_core::tool::ToolSpec;
+use ecociel_agent_core::{
+    Agent, CallId, Clock, Decision, Effect, Engine, Epoch, ErrorClass, Event, FinishReason,
+    HarnessError, HistoryEdit, HookList, Hooks, IdemKey, Input, Journal, MemJournal, Message,
+    ModelError, ModelProvider, NoopWaker, Outcome, Pin, Recorded, Recovery, Request, Response,
+    RevealError, RevealPaths, Risk, Role, RunId, RunInput, RunState, Seq, State, StopReason,
+    Timestamp, Tool, ToolCall, ToolError, ToolRegistry, Usage, fold,
+};
+use ecociel_agent_policies::{
+    AllowRegistered, DefaultRecover, DenyTainted, SlidingCompactor, default_hooks,
+};
+
+struct MaskEmail;
+
+impl Engine for MaskEmail {
+    fn text<'a>(
+        &'a self,
+        input: &'a str,
+    ) -> impl Future<Output = Result<String, HarnessError>> + Send {
+        std::future::ready(Ok(input.replace("ada@b.ch", "[masked]")))
+    }
+
+    fn value<'a>(
+        &'a self,
+        _value: &'a mut serde_json::Value,
+    ) -> impl Future<Output = Result<(), HarnessError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn reveal<'a>(
+        &'a self,
+        paths: &'a RevealPaths,
+        args: &'a serde_json::Value,
+    ) -> impl Future<Output = Result<serde_json::Value, RevealError>> + Send {
+        std::future::ready(if paths.iter().next().is_none() {
+            Ok(args.clone())
+        } else {
+            Err(RevealError)
+        })
+    }
+}
+
+type TestAgent<J = MemJournal> = Agent<J, ScriptedProvider, Manual, NoopWaker, MaskEmail>;
+
+struct Manual(Mutex<Timestamp>);
+
+impl Clock for Manual {
+    fn now(&self) -> Timestamp {
+        *self.0.lock().unwrap()
+    }
+
+    fn sleep_until(&self, until: Timestamp) -> impl Future<Output = ()> + Send {
+        let mut now = self.0.lock().unwrap();
+        if *now < until {
+            *now = until;
+        }
+        std::future::ready(())
+    }
+}
+
+struct Once(Arc<AtomicUsize>);
+
+impl Tool for Once {
+    fn spec(&self) -> &ToolSpec {
+        &SPEC
+    }
+
+    fn call<'a>(
+        &'a self,
+        call: &'a CallId,
+        _key: &'a IdemKey,
+        _: &'a serde_json::Value,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+        assert_eq!(call.as_str(), "c1");
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Box::pin(std::future::ready(Ok("42".into())))
+    }
+}
+
+static SPEC: std::sync::LazyLock<ToolSpec> = std::sync::LazyLock::new(|| ToolSpec {
+    name: "grep".into(),
+    description: "find".into(),
+    parameters: None,
+    risk: Risk::Read,
+    effect: Effect::Once,
+    reveal: RevealPaths::default(),
+    untrusted: false,
+});
+
+struct NamedTool {
+    spec: ToolSpec,
+    hits: Arc<AtomicUsize>,
+}
+
+impl Tool for NamedTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn call<'a>(
+        &'a self,
+        _: &'a CallId,
+        _: &'a IdemKey,
+        _: &'a serde_json::Value,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        let name = self.spec.name.clone();
+        Box::pin(std::future::ready(Ok(name)))
+    }
+}
+
+fn named(name: &str, risk: Risk, untrusted: bool, hits: &Arc<AtomicUsize>) -> NamedTool {
+    NamedTool {
+        spec: ToolSpec {
+            name: name.into(),
+            description: name.into(),
+            parameters: None,
+            risk,
+            effect: Effect::Read,
+            reveal: RevealPaths::default(),
+            untrusted,
+        },
+        hits: hits.clone(),
+    }
+}
+
+fn ready<F: Future>(fut: F) -> F::Output {
+    let mut fut = std::pin::pin!(fut);
+    let waker = std::task::Waker::noop();
+    match fut
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(waker))
+    {
+        std::task::Poll::Ready(value) => value,
+        std::task::Poll::Pending => panic!("runner future stayed pending"),
+    }
+}
+
+fn message(role: Role, content: String) -> Message {
+    Message {
+        role,
+        content,
+        parts: Vec::new(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        name: None,
+        source: None,
+        opaque: None,
+    }
+}
+
+fn answer(state: &RunState) -> Option<String> {
+    state
+        .history
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::Assistant && message.tool_calls.is_empty())
+        .map(|message| message.content.clone())
+}
+
+fn pin() -> Pin {
+    Pin {
+        schema: 1,
+        instructions: String::new(),
+        model: "m".into(),
+        max_turns: 4,
+        max_repairs: 1,
+        max_tokens: None,
+        budget_tokens: None,
+        temperature: None,
+        max_child_depth: None,
+        max_children: None,
+        max_repeat_calls: None,
+        max_model_attempts: None,
+        fallback_models: Vec::new(),
+        compact_tokens: None,
+        tools: std::collections::BTreeMap::new(),
+    }
+}
+
+fn input(run: &str) -> Input {
+    Input {
+        run: RunId::new(run),
+        input: RunInput {
+            messages: vec![message(Role::User, "hi".into())],
+        },
+        pin: pin(),
+    }
+}
+
+fn text(body: &str) -> Response {
+    Response {
+        text: body.into(),
+        tool_calls: vec![],
+        finish: FinishReason::Stop,
+        usage: Usage::default(),
+        opaque: None,
+        source: None,
+    }
+}
+
+fn call(id: &str, name: &str) -> Response {
+    Response {
+        text: String::new(),
+        tool_calls: vec![ToolCall {
+            id: CallId::new(id),
+            name: name.into(),
+            arguments: serde_json::json!({}),
+        }],
+        finish: FinishReason::ToolCalls,
+        usage: Usage::default(),
+        opaque: None,
+        source: None,
+    }
+}
+
+fn fail(class: ErrorClass, retry_after: Option<Duration>) -> ModelError {
+    ModelError {
+        class,
+        retry_after,
+        usage: Usage::default(),
+        message: "down".into(),
+    }
+}
+
+fn agent(
+    replies: Vec<Result<Response, ModelError>>,
+    tools: ToolRegistry,
+    mut hooks: HookList,
+) -> TestAgent {
+    hooks.push_fallback("default_recover", DefaultRecover::new());
+    hooks.push_fallback("allow_registered", AllowRegistered);
+    Agent::new(
+        MemJournal::new(),
+        ScriptedProvider::new(replies),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_tools(tools)
+    .with_hooks(hooks)
+    .with_guard(MaskEmail)
+}
+
+fn grep(hits: &Arc<AtomicUsize>) -> ToolRegistry {
+    let mut tools = ToolRegistry::new();
+    tools.add(Box::new(Once(hits.clone()))).unwrap();
+    tools
+}
+
+struct Memo {
+    n: Arc<AtomicUsize>,
+    seen: Arc<Mutex<String>>,
+}
+
+impl ModelProvider for Memo {
+    async fn complete(&self, req: Request) -> Result<Response, ModelError> {
+        self.n.fetch_add(1, Ordering::Relaxed);
+        *self.seen.lock().unwrap() = req
+            .messages
+            .iter()
+            .map(|m| m.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(Response {
+            text: "gist".into(),
+            tool_calls: Vec::new(),
+            finish: FinishReason::Stop,
+            usage: Usage {
+                input: 4,
+                output: 1,
+                ..Usage::default()
+            },
+            opaque: None,
+            source: None,
+        })
+    }
+}
+
+type MemoRun = (TestAgent, Arc<AtomicUsize>, Arc<Mutex<String>>);
+
+fn with_memo(replies: Vec<Result<Response, ModelError>>) -> MemoRun {
+    let (n, seen) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(Mutex::new(String::new())),
+    );
+    let worker = agent(replies, ToolRegistry::new(), HookList::new()).with_compactor(
+        SlidingCompactor::new(Memo {
+            n: n.clone(),
+            seen: seen.clone(),
+        }),
+    );
+    (worker, n, seen)
+}
+
+fn long_chat(run: &str, limit: u64) -> Input {
+    let mut input = input(run);
+    input.pin.compact_tokens = Some(limit);
+    input.input.messages = (0..10)
+        .map(|i| message(Role::User, format!("m{i} {}", "x".repeat(40))))
+        .collect();
+    input.input.messages[0].content = "m0 ada@b.ch".into();
+    input
+}
+
+fn compact_edit(log: &[Recorded]) -> &HistoryEdit {
+    log.iter()
+        .find_map(|rec| match &rec.event {
+            Event::HistoryEdited { hook, edit } if hook == "compact" => Some(edit),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_long_history_compacts_once_at_the_turn_boundary() {
+    let input = long_chat("compact", 8);
+    let (mut worker, n, seen) = with_memo(vec![Ok(text("done"))]);
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("compact run did not finish");
+    };
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let edit = compact_edit(&log);
+    let edits = log
+        .iter()
+        .filter(|rec| matches!(rec.event, Event::HistoryEdited { .. }))
+        .count();
+    assert_eq!(
+        (
+            n.load(Ordering::Relaxed),
+            state.stop,
+            state.usage.total(),
+            edit.from,
+            edits
+        ),
+        (1, Some(StopReason::Completed), 5, 0, 1)
+    );
+    assert!(
+        state.history[0]
+            .content
+            .starts_with("[Summary of the earlier conversation]")
+    );
+    assert!(
+        state
+            .history
+            .iter()
+            .all(|message| !message.content.contains("m0"))
+    );
+    assert!(!seen.lock().unwrap().contains("ada@b.ch"));
+    assert!(
+        worker.model.requests()[0]
+            .messages
+            .iter()
+            .all(|message| !message.content.contains("m0"))
+    );
+    let rec = log
+        .iter()
+        .find(|rec| matches!(rec.event, Event::HistoryEdited { .. }))
+        .unwrap();
+    let compact_idem = IdemKey::new(format!("{}:compact:0", input.run));
+    let again = ready(worker.journal.append(
+        &input.run,
+        Seq::new(99),
+        Epoch::new(0),
+        &compact_idem,
+        Timestamp::new(0),
+        std::slice::from_ref(&rec.event),
+    ))
+    .unwrap();
+    assert_eq!(
+        (again, fold(&input.run, &log).unwrap().history),
+        (rec.seq, state.history.clone())
+    );
+    ready(worker.run(&input)).unwrap();
+    assert_eq!(n.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn below_the_threshold_nothing_compacts() {
+    let input = long_chat("short", u64::MAX);
+    let (mut worker, n, _) = with_memo(vec![Ok(text("done"))]);
+    ready(worker.run(&input)).unwrap();
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    assert_eq!(n.load(Ordering::Relaxed), 0);
+    assert!(
+        log.iter()
+            .all(|rec| !matches!(rec.event, Event::HistoryEdited { .. }))
+    );
+}
+
+#[test]
+fn context_length_compacts_once_and_a_second_gives_up() {
+    let mut input = long_chat("ctx-ok", u64::MAX);
+    let (mut worker, n, _) = with_memo(vec![
+        Err(fail(ErrorClass::ContextLength, None)),
+        Ok(text("fits")),
+    ]);
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("context-length run did not finish");
+    };
+    assert_eq!(
+        (
+            state.stop,
+            answer(&state).as_deref(),
+            n.load(Ordering::Relaxed)
+        ),
+        (Some(StopReason::Completed), Some("fits"), 1)
+    );
+    input.run = RunId::new("ctx-stop");
+    let (mut worker, n, _) = with_memo(vec![
+        Err(fail(ErrorClass::ContextLength, None)),
+        Err(fail(ErrorClass::ContextLength, None)),
+    ]);
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("second context-length did not finish");
+    };
+    assert_eq!(
+        (state.stop, n.load(Ordering::Relaxed)),
+        (Some(StopReason::Failed), 1)
+    );
+}
+
+#[test]
+fn compaction_keeps_a_tool_call_with_its_result() {
+    let mut input = input("pairs");
+    input.pin.compact_tokens = Some(1);
+    let mut call = message(Role::Assistant, "look".into());
+    call.tool_calls = vec![ToolCall {
+        id: CallId::new("c1"),
+        name: "grep".into(),
+        arguments: serde_json::json!({}),
+    }];
+    let mut result = message(Role::Tool, "hit".into());
+    result.tool_call_id = Some(CallId::new("c1"));
+    result.name = Some("grep".into());
+    input.input.messages = vec![
+        message(Role::User, "old-a".into()),
+        message(Role::User, "old-b".into()),
+        message(Role::User, "old-c".into()),
+        call,
+        result,
+        message(Role::User, "keep-a".into()),
+        message(Role::User, "keep-b".into()),
+        message(Role::User, "keep-c".into()),
+        message(Role::User, "keep-d".into()),
+        message(Role::User, "keep-e".into()),
+    ];
+    let (mut worker, _, _) = with_memo(vec![Ok(text("done"))]);
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("pair run did not finish");
+    };
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    assert_eq!(compact_edit(&log).to, 3);
+    assert_eq!(
+        (
+            state.history[1].role,
+            state.history[1].tool_calls.is_empty(),
+            state.history[2].role
+        ),
+        (Role::Assistant, false, Role::Tool)
+    );
+}
+
+#[test]
+fn default_recover_retries_then_succeeds() {
+    let mut input = input("retry-ok");
+    input.pin.max_model_attempts = Some(3);
+    let mut worker = agent(
+        vec![
+            Err(fail(ErrorClass::Transient, None)),
+            Err(fail(ErrorClass::Transient, None)),
+            Ok(text("finally")),
+        ],
+        ToolRegistry::new(),
+        HookList::new(),
+    );
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("retry run did not finish");
+    };
+    assert_eq!(
+        (
+            state.stop,
+            answer(&state).as_deref(),
+            worker.model.remaining()
+        ),
+        (Some(StopReason::Completed), Some("finally"), 0)
+    );
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let retries = log
+        .iter()
+        .filter(|rec| {
+            matches!(
+                rec.event,
+                Event::ModelFailed {
+                    recovery: Recovery::Retry { .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(retries, 2);
+    assert_eq!(fold(&input.run, &log).unwrap().state, State::Done);
+}
+
+#[test]
+fn a_rate_limit_honours_retry_after() {
+    let mut input = input("retry-rl");
+    input.pin.max_model_attempts = Some(2);
+    let after = Duration::from_secs(2);
+    let mut worker = agent(
+        vec![
+            Err(fail(ErrorClass::RateLimit, Some(after))),
+            Ok(text("later")),
+        ],
+        ToolRegistry::new(),
+        HookList::new(),
+    );
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("rate limit run did not finish");
+    };
+    assert_eq!(
+        (worker.clock.now(), answer(&state).as_deref()),
+        (Timestamp::new(2_000), Some("later"))
+    );
+}
+
+#[test]
+fn exhausted_attempts_end_failed() {
+    let mut input = input("retry-out");
+    input.pin.max_model_attempts = Some(2);
+    let mut worker = agent(
+        vec![
+            Err(fail(ErrorClass::Transient, None)),
+            Err(fail(ErrorClass::Transient, None)),
+            Ok(text("never")),
+        ],
+        ToolRegistry::new(),
+        HookList::new(),
+    );
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("exhausted run did not finish");
+    };
+    assert_eq!(
+        (state.state, state.stop, worker.model.remaining()),
+        (State::Failed, Some(StopReason::Failed), 1)
+    );
+}
+
+#[test]
+fn context_length_does_not_retry() {
+    let input = input("retry-ctx");
+    let mut worker = agent(
+        vec![
+            Err(fail(ErrorClass::ContextLength, None)),
+            Ok(text("never")),
+        ],
+        ToolRegistry::new(),
+        HookList::new(),
+    );
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("context run did not finish");
+    };
+    assert_eq!(
+        (state.stop, worker.model.remaining()),
+        (Some(StopReason::Failed), 1)
+    );
+}
+
+#[test]
+fn fallback_switches_then_clears_on_the_next_turn() {
+    let mut input = input("retry-fb");
+    input.pin.model = "main".into();
+    input.pin.max_model_attempts = Some(1);
+    input.pin.fallback_models = vec!["backup".into()];
+    input.pin.max_turns = 4;
+    let mut worker = agent(
+        vec![
+            Err(fail(ErrorClass::Transient, None)),
+            Ok(call("c1", "grep")),
+            Ok(text("after")),
+        ],
+        grep(&Arc::new(AtomicUsize::new(0))),
+        HookList::new(),
+    );
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("fallback run did not finish");
+    };
+    let reqs = worker.model.requests();
+    assert_eq!(
+        (
+            reqs[0].model.as_str(),
+            reqs[1].model.as_str(),
+            reqs[2].model.as_str(),
+            state.model_override.as_deref(),
+            answer(&state).as_deref()
+        ),
+        ("main", "backup", "main", None, Some("after"))
+    );
+}
+
+struct GiveUpHook;
+impl Hooks for GiveUpHook {
+    fn recover(&self, _: &RunState, _: &ModelError) -> Option<Recovery> {
+        Some(Recovery::GiveUp)
+    }
+}
+
+#[test]
+fn a_recover_hook_beats_the_default() {
+    let mut input = input("retry-hook");
+    input.pin.max_model_attempts = Some(5);
+    let mut hooks = HookList::new();
+    hooks.push("stop", GiveUpHook);
+    let mut worker = agent(
+        vec![Err(fail(ErrorClass::Transient, None)), Ok(text("never"))],
+        ToolRegistry::new(),
+        hooks,
+    );
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("hook run did not finish");
+    };
+    assert_eq!(
+        (state.stop, worker.model.remaining()),
+        (Some(StopReason::Failed), 1)
+    );
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    assert!(log.iter().any(|rec| matches!(
+        &rec.event,
+        Event::ModelFailed {
+            hook: Some(h),
+            recovery: Recovery::GiveUp,
+            ..
+        } if h == "stop"
+    )));
+}
+
+#[test]
+fn sliding_compactor_custom_prompt_keep_and_prefix_runs_end_to_end() {
+    let (n, seen) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(Mutex::new(String::new())),
+    );
+    let compactor = SlidingCompactor::new(Memo {
+        n: n.clone(),
+        seen: seen.clone(),
+    })
+    .with_threshold(1)
+    .with_keep(2)
+    .with_system_prompt("CUSTOM COMPACT PROMPT")
+    .with_summary_prefix("SUMMARY::");
+    let mut input = input("custom-compact");
+    input.input.messages = (0..6)
+        .map(|i| message(Role::User, format!("m{i}")))
+        .collect();
+    let mut worker = Agent::new(
+        MemJournal::new(),
+        ScriptedProvider::new(vec![Ok(text("done"))]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_compactor(compactor);
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("run did not finish");
+    };
+    assert_eq!(n.load(Ordering::Relaxed), 1);
+    assert!(seen.lock().unwrap().contains("CUSTOM COMPACT PROMPT"));
+    assert_eq!(state.history[0].content, "SUMMARY::gist");
+    assert_eq!(state.history[1].content, "m4");
+    assert_eq!(state.history[2].content, "m5");
+}
+
+#[test]
+fn deny_tainted_policy_blocks_configured_tools_after_untrusted_result() {
+    let (fetch_hits, shell_hits, read_hits) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let mut tools = ToolRegistry::new();
+    tools
+        .add(Box::new(named("fetch", Risk::Read, true, &fetch_hits)))
+        .unwrap();
+    tools
+        .add(Box::new(named(
+            "shell",
+            Risk::Dangerous,
+            false,
+            &shell_hits,
+        )))
+        .unwrap();
+    tools
+        .add(Box::new(named("read", Risk::Read, false, &read_hits)))
+        .unwrap();
+    let mut worker = Agent::new(
+        MemJournal::new(),
+        ScriptedProvider::new(vec![
+            Ok(call("c1", "fetch")),
+            Ok(call("c2", "shell")),
+            Ok(call("c3", "read")),
+            Ok(text("done")),
+        ]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_tools(tools)
+    .with_hooks(default_hooks())
+    .with_hook("deny_tainted", DenyTainted::tools(["shell"]));
+    let input = input("deny-tainted");
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("run did not finish");
+    };
+    assert_eq!(
+        (
+            state.tainted,
+            fetch_hits.load(Ordering::Relaxed),
+            shell_hits.load(Ordering::Relaxed),
+            read_hits.load(Ordering::Relaxed),
+            answer(&state).as_deref()
+        ),
+        (true, 1, 0, 1, Some("done"))
+    );
+}
+
+#[test]
+fn allow_registered_does_not_allow_unknown_tools() {
+    let mut worker = Agent::new(
+        MemJournal::new(),
+        ScriptedProvider::new(vec![Ok(call("c1", "ghost")), Ok(text("done"))]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_hooks(default_hooks());
+    let input = input("ghost");
+    ready(worker.run(&input)).unwrap();
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    assert!(log.iter().any(|rec| matches!(
+        &rec.event,
+        Event::ToolGated {
+            decision: Decision::Deny { reason },
+            by: None,
+            ..
+        } if reason == "unknown tool: ghost"
+    )));
+}

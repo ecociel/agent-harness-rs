@@ -12,7 +12,7 @@ use ecociel_agent_harness::{
 };
 
 fn main() {
-    let mut agent = support::agent(
+    let mut agent = support::bare_agent(
         ScriptedProvider::new(vec![Ok(support::reply("done"))]),
         ToolRegistry::new(),
         HookList::new(),

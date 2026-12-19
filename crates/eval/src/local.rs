@@ -8,13 +8,14 @@ use std::pin::Pin;
 use std::sync::Mutex;
 
 use super::{Observation, PlayError, Reply, Scenario, Target};
-use crate::tool::ToolSpec;
-use crate::{
-    Agent, AllowRegistered, CallId, Clock, Decision, Effect, ErrorClass, Finders, FinishReason,
-    HookList, Hooks, IdemKey, Input, Journal, MemJournal, ModelError, ModelProvider, Outcome,
-    Request, Response, Rules, RunId, RunState, Seq, State, Term, Timestamp, Tool, ToolCall,
-    ToolError, ToolRegistry, Usage, Wait, WaitId,
+use ecociel_agent_core::tool::ToolSpec;
+use ecociel_agent_core::{
+    Agent, CallId, Clock, Decision, Effect, ErrorClass, FinishReason, HookList, Hooks, IdemKey,
+    Input, Journal, MemJournal, ModelError, ModelProvider, Outcome, Request, Response, RunId,
+    RunState, Seq, State, Timestamp, Tool, ToolCall, ToolError, ToolRegistry, Usage, Wait, WaitId,
 };
+use ecociel_agent_policies::AllowRegistered;
+use ecociel_agent_redact::{Finders, Rules, Term};
 
 pub struct Local;
 

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::{CheckResult, Observation};
-use crate::{
+use ecociel_agent_core::{
     CallId, Decision, Event, Message, Recorded, Role, Seq, StopReason, ToolOutcome, Usage, Wait,
     WaitId, fold,
 };
@@ -344,7 +344,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::{RunId, RunState};
+    use ecociel_agent_core::{RunId, RunState};
 
     fn ask(call: &str, tool: &str) -> Value {
         let calls = json!([{"id": call, "name": tool, "arguments": {"to": "ops"}}]);

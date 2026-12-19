@@ -6,7 +6,7 @@ use std::future::Future;
 use serde_json::json;
 
 use super::{Check, Local, Mechanism, Reply, Report, Scenario, ToolFake, evaluate};
-use crate::{Risk, Signal, StopReason};
+use ecociel_agent_core::{Risk, Signal, StopReason};
 
 /// Goes through JSON, so a scenario a host writes as data reads the same.
 fn scenario(id: &str, replies: Vec<Reply>, tools: Vec<ToolFake>, checks: Vec<Check>) -> Scenario {

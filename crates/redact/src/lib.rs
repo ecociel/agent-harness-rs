@@ -4,8 +4,12 @@
 //! number. `redact` returns the rewritten text and the rule names that hit.
 //! A compile error is [`RedactError`] and carries no source text.
 
+#![forbid(unsafe_code)]
+
+mod engine;
 mod finder;
 mod pseudonym;
+mod reveal;
 mod ring;
 mod vault;
 
@@ -14,8 +18,10 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::Value;
 
+pub use engine::Rules;
 pub use finder::{Finders, Term};
 pub use pseudonym::{PseudonymError, Pseudonymizer, TenantKey};
+pub use reveal::{RevealError, reveal_paths, reveal_rules, reveal_text};
 pub use ring::{Piece, Ring};
 pub use vault::{MemVault, Token, Vault, VaultError};
 

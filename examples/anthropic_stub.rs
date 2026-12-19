@@ -21,7 +21,7 @@ fn main() {
 
     let mut input = support::input("anthropic", "hi");
     input.pin.model = "claude-sonnet-4-5".into();
-    let mut agent = support::agent(
+    let mut agent = support::bare_agent(
         Anthropic::new("sk-test", Stub),
         ToolRegistry::new(),
         HookList::new(),

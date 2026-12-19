@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::request::build_body;
 use super::response::{classify, parse_response};
-use crate::{ModelError, ModelProvider, Request, Response};
+use ecociel_agent_core::{ModelError, ModelProvider, Request, Response};
 
 /// HTTP reply. The transport never logs the API key.
 pub struct RawReply {

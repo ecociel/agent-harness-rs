@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use crate::{ErrorClass, Hooks, ModelError, Recovery, RunId, RunState};
+use ecociel_agent_core::{ErrorClass, Hooks, ModelError, Recovery, RunId, RunState};
 
 /// Attempts when `Pin.max_model_attempts` is unset.
 pub const DEFAULT_ATTEMPTS: u32 = 3;
@@ -171,8 +171,9 @@ fn next_fallback(fallbacks: &[String], current: &str) -> Recovery {
 
 #[cfg(test)]
 mod tests {
+    use ecociel_agent_core::{Message, Pin, Role, Usage};
+
     use super::*;
-    use crate::{Message, Pin, Role, Usage};
 
     fn state(attempts: u32) -> RunState {
         let mut s = RunState::new(RunId::new("r1"));

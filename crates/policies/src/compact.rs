@@ -1,10 +1,10 @@
-//! Compaction planning. The runner journals one `HistoryEdit`; fold replays it.
+//! Sliding-window compaction policy built on [`Compactor`].
 
 use std::future::Future;
 
-use crate::{
-    ErrorClass, Message, ModelError, ModelProvider, Part, PartKind, Request, Response, Role,
-    RunState, Usage,
+use ecociel_agent_core::{
+    CompactionPlan, Compactor, Message, ModelError, ModelProvider, Part, PartKind, Request,
+    Response, Role, RunState,
 };
 
 /// Rough token cost counted for each non-text attachment in [`estimate`].
@@ -17,54 +17,6 @@ pub const KEEP: usize = 6;
 const DEFAULT_SYSTEM_PROMPT: &str =
     "Summarise the earlier conversation. Keep facts, decisions and open questions.";
 const DEFAULT_SUMMARY_PREFIX: &str = "[Summary of the earlier conversation]\n";
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct CompactionPlan {
-    pub from: u32,
-    pub to: u32,
-    pub request: Request,
-}
-
-pub trait Compactor: Send + Sync {
-    fn plan(&self, _state: &RunState, _force: bool) -> Option<CompactionPlan> {
-        None
-    }
-
-    fn summarize<'a>(
-        &'a self,
-        req: Request,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Response, ModelError>> + Send + 'a>>;
-
-    fn finish(&self, response: &Response) -> Vec<Message> {
-        vec![Message {
-            role: Role::User,
-            content: response.text.clone(),
-            parts: Vec::new(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-            name: None,
-            source: Some("compact".into()),
-            opaque: None,
-        }]
-    }
-}
-
-/// Used when compaction is disabled.
-pub struct NoCompact;
-
-impl Compactor for NoCompact {
-    fn summarize<'a>(
-        &'a self,
-        _: Request,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Response, ModelError>> + Send + 'a>> {
-        Box::pin(std::future::ready(Err(ModelError {
-            class: ErrorClass::Internal,
-            retry_after: None,
-            usage: Usage::default(),
-            message: "no compactor".into(),
-        })))
-    }
-}
 
 /// Summarises the older prefix of history when its token estimate reaches the threshold.
 pub struct SlidingCompactor<M> {
@@ -269,8 +221,9 @@ fn part_mark(part: &Part) -> String {
 
 #[cfg(test)]
 mod tests {
+    use ecociel_agent_core::{FinishReason, PartKind, Pin, RunId, Usage};
+
     use super::*;
-    use crate::{FinishReason, PartKind, Pin, RunId};
 
     struct FixedModel;
 
@@ -389,12 +342,5 @@ mod tests {
         assert_eq!(finished.len(), 1);
         assert_eq!(finished[0].content, "PREFIX: facts");
         assert_eq!(finished[0].source.as_deref(), Some("compact"));
-    }
-
-    #[test]
-    fn no_compact_plans_nothing() {
-        let state = state_with(10, Some(1));
-        assert!(NoCompact.plan(&state, false).is_none());
-        assert!(NoCompact.plan(&state, true).is_none());
     }
 }

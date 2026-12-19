@@ -3,7 +3,7 @@
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-use crate::{Message, Part, PartKind, Request, Role};
+use ecociel_agent_core::{Message, Part, PartKind, Request, Role};
 
 /// Anthropic Messages API JSON for one completion.
 pub fn build_body(req: &Request) -> Value {

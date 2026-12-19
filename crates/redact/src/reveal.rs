@@ -5,11 +5,12 @@
 
 use std::future::Future;
 
+use ecociel_agent_core::RevealPaths;
 use serde_json::Value;
 
-use crate::{RevealPaths, Token, Vault, VaultError};
+use crate::{Token, Vault, VaultError};
 
-pub use crate::error::RevealError;
+pub use ecociel_agent_core::RevealError;
 
 /// Replaces each `⟦class:hmac⟧` in `text` with the vault value.
 ///
@@ -75,7 +76,7 @@ impl Vault for Closed {
     }
 }
 
-pub(crate) async fn reveal_rules(paths: &RevealPaths, args: &Value) -> Result<Value, RevealError> {
+pub async fn reveal_rules(paths: &RevealPaths, args: &Value) -> Result<Value, RevealError> {
     reveal_paths(&Closed, paths, args).await
 }
 
@@ -83,10 +84,11 @@ pub(crate) async fn reveal_rules(paths: &RevealPaths, args: &Value) -> Result<Va
 mod tests {
     use std::future::Future;
 
+    use ecociel_agent_core::RevealPaths;
     use serde_json::json;
 
     use super::*;
-    use crate::{MemVault, Pseudonymizer, RevealPaths, TenantKey};
+    use crate::{MemVault, Pseudonymizer, TenantKey};
 
     fn ready<F: Future>(fut: F) -> F::Output {
         let mut fut = std::pin::pin!(fut);

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::Check;
-use crate::{ErrorClass, Pin, Risk, RunInput, Signal, ToolCall, Usage};
+use ecociel_agent_core::{ErrorClass, Pin, Risk, RunInput, Signal, ToolCall, Usage};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scenario {

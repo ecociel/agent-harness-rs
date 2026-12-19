@@ -7,10 +7,12 @@ use std::future::Future;
 use std::sync::Mutex;
 
 use ecociel_agent_harness::{
-    Agent, AllowRegistered, Clock, DefaultRecover, FinishReason, HookList, Input, MemJournal,
-    Message, ModelError, ModelProvider, NoopWaker, Pin, Request, Response, Role, Rules, RunId,
-    RunInput, Timestamp, ToolCall, ToolRegistry, Usage,
+    Agent, Clock, FinishReason, HookList, Input, MemJournal, Message, ModelError, ModelProvider,
+    NoopEngine, NoopWaker, Pin, Request, Response, Role, RunId, RunInput, Timestamp, ToolCall,
+    ToolRegistry, Usage,
 };
+#[cfg(all(feature = "policies", feature = "redact"))]
+use ecociel_agent_harness::{AllowRegistered, DefaultRecover, Rules};
 
 pub struct Fixed;
 
@@ -133,6 +135,17 @@ impl ModelProvider for Queue {
     }
 }
 
+pub fn bare_agent<M>(
+    model: M,
+    tools: ToolRegistry,
+    hooks: HookList,
+) -> Agent<MemJournal, M, Fixed, NoopWaker, NoopEngine> {
+    Agent::new(MemJournal::new(), model, Fixed)
+        .with_tools(tools)
+        .with_hooks(hooks)
+}
+
+#[cfg(all(feature = "policies", feature = "redact"))]
 pub fn agent<M>(
     model: M,
     tools: ToolRegistry,

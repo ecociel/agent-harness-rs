@@ -1,0 +1,15 @@
+[package]
+name = "ecociel-agent-policies"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Opt-in compaction, recovery, and tool gating policies for ecociel-agent-harness"
+
+[dependencies]
+ecociel-agent-core = { version = "0.2.0", path = "../core" }
+
+[dev-dependencies]
+ecociel-agent-core = { version = "0.2.0", path = "../core", features = ["testing"] }
+serde_json = "1"

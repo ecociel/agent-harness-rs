@@ -1,10 +1,10 @@
-//! Opt-in policy hooks and default presets.
+//! Opt-in tool gating hooks and default policy hook list.
 
 use std::collections::BTreeSet;
 
-use crate::{
-    Agent, Decision, DefaultRecover, HookList, Hooks, NoopWaker, Rules, RunState, ToolCall,
-};
+use ecociel_agent_core::{Decision, HookList, Hooks, RunState, ToolCall};
+
+use crate::DefaultRecover;
 
 /// Allows every tool call that the runner knows about.
 ///
@@ -74,17 +74,11 @@ pub fn default_hooks() -> HookList {
     hooks
 }
 
-/// Builds an [`Agent`] with [`default_hooks`] and universal [`Rules`] redaction.
-pub fn default_agent<J, M, C>(journal: J, model: M, clock: C) -> Agent<J, M, C, NoopWaker, Rules> {
-    Agent::new(journal, model, clock)
-        .with_hooks(default_hooks())
-        .with_guard(Rules::new())
-}
-
 #[cfg(test)]
 mod tests {
+    use ecociel_agent_core::{CallId, ErrorClass, Event, ModelError, Recovery, RunId, Usage};
+
     use super::*;
-    use crate::{CallId, ErrorClass, Event, ModelError, Recovery, RunId, Usage};
 
     fn call(name: &str) -> ToolCall {
         ToolCall {

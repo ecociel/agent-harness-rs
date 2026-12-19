@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::{CallId, ErrorClass, FinishReason, ModelError, Response, ToolCall, Usage};
+use ecociel_agent_core::{CallId, ErrorClass, FinishReason, ModelError, Response, ToolCall, Usage};
 
 /// Map a successful Anthropic JSON body to a harness reply.
 pub fn parse_response(body: &Value) -> Result<Response, ModelError> {

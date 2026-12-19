@@ -1,0 +1,13 @@
+[package]
+name = "ecociel-agent-anthropic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Anthropic Messages API provider adapter for ecociel-agent-harness"
+
+[dependencies]
+base64 = "0.22"
+ecociel-agent-core = { version = "0.2.0", path = "../core" }
+serde_json = "1"

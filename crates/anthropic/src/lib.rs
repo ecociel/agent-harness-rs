@@ -1,5 +1,7 @@
-//! Anthropic Messages API: pure JSON mapping and a thin [`ModelProvider`] over
-//! [`Transport`]. Enabled with the `anthropic` cargo feature.
+//! Anthropic Messages API: pure JSON mapping and a thin [`ecociel_agent_core::ModelProvider`]
+//! over [`Transport`].
+
+#![forbid(unsafe_code)]
 
 mod client;
 mod request;
@@ -12,7 +14,7 @@ pub use response::{classify, parse_response};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
+    use ecociel_agent_core::{
         CallId, ErrorClass, FinishReason, Message, ModelProvider, Part, PartKind, Request, Role,
         ToolCall, ToolSpec, Usage,
     };
@@ -188,7 +190,8 @@ mod tests {
             &self,
             key: &str,
             _: Value,
-        ) -> impl std::future::Future<Output = Result<RawReply, crate::ModelError>> + Send {
+        ) -> impl std::future::Future<Output = Result<RawReply, ecociel_agent_core::ModelError>> + Send
+        {
             assert_eq!(key, "sk-test");
             std::future::ready(Ok(RawReply {
                 status: 200,
