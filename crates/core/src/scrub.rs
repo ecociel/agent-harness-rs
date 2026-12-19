@@ -186,7 +186,6 @@ async fn one_message<G: Engine>(guard: &G, message: &mut Message) -> Result<(), 
     slot(guard, &mut message.content).await?;
     slot_opt(guard, &mut message.source).await?;
     for part in &mut message.parts {
-        // Bytes never enter the journal.
         part.bytes.clear();
         guard.check_part(part)?;
         slot_opt(guard, &mut part.text).await?;

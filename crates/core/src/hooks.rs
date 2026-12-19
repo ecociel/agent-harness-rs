@@ -3,10 +3,6 @@
 //! The runner journals that decision and does not call the hook again on
 //! replay. Hooks run in registration order. The first `Some` wins, and that
 //! hook's name is stored on the event (`hook`, or `by` for a tool gate).
-//!
-//! [`Phase3`] names the redaction ring, approval, and taint. This slice does
-//! not run them. `WrapModel` and `WrapTool` are also Phase 3, and they are
-//! not hooks.
 
 use crate::{
     Decision, Event, HistoryEdit, Message, ModelError, Request, RunInput, RunState, StopReason,
@@ -143,22 +139,6 @@ impl HookList {
         })
     }
 }
-
-/// Phase 3 points. Redaction wraps record. Approval is re-checked in
-/// `execute`. Taint is a folded fact the gate hook can read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Phase3 {
-    /// The redaction ring, wrapping record.
-    Redaction,
-    /// Approval re-checked at tool execution.
-    Approval,
-    /// Taint on untrusted tool output.
-    Taint,
-}
-
-/// The Phase 3 points, in a fixed order, with no behavior behind them.
-pub const PHASE3: &[Phase3] = &[Phase3::Redaction, Phase3::Approval, Phase3::Taint];
 
 #[cfg(test)]
 mod tests {

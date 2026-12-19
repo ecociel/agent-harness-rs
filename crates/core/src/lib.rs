@@ -31,7 +31,7 @@ pub use fold::{
     CallState, ChildState, FoldError, PendingModel, PendingRetry, RepeatStreak, RunState, fold,
     fold_one,
 };
-pub use hooks::{HookList, Hooks, PHASE3, Phase3};
+pub use hooks::{HookList, Hooks};
 pub use ids::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 pub use journal::{Journal, MemJournal};
 pub use journaltest::conformance;

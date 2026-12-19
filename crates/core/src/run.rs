@@ -67,7 +67,6 @@ pub enum Outcome {
     Budget(RunState),
 }
 
-/// Journal, model, tools, hooks, clock, sinks, guard, compactor, and retry sleep cap.
 pub struct Agent<J, M, C, W = NoopWaker, G = NoopEngine> {
     pub journal: J,
     pub model: M,

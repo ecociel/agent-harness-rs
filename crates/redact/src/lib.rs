@@ -453,6 +453,8 @@ struct Spec {
     max_bytes: Option<usize>,
 }
 
+const PASSWORD_MAX_BYTES: usize = (8 + 16 + 2 + 16 + 128) * 4;
+
 const UNIVERSAL_PATTERNS: &[Spec] = &[
     Spec {
         class: Class::Card,
@@ -504,10 +506,9 @@ const UNIVERSAL_PATTERNS: &[Spec] = &[
     },
     Spec {
         class: Class::Password,
-        // 8*4 keyword, 16*4 spaces, 2*4 separator, 16*4 spaces, 128*4 non-space.
         pattern: r"(?i)\b(?:password|pwd)\s{0,16}(?:[:=]|\bis\b)\s{0,16}\S{1,128}",
         check: yes,
-        max_bytes: Some(680),
+        max_bytes: Some(PASSWORD_MAX_BYTES),
     },
     Spec {
         class: Class::Email,
@@ -526,10 +527,9 @@ const UNIVERSAL_PATTERNS: &[Spec] = &[
 const SWISS_PATTERNS: &[Spec] = &[
     Spec {
         class: Class::Password,
-        // 8*4 keyword, 16*4 spaces, 2*4 separator, 16*4 spaces, 128*4 non-space.
         pattern: r"(?i)\bpasswort\s{0,16}(?:[:=]|\bis\b)\s{0,16}\S{1,128}",
         check: yes,
-        max_bytes: Some(680),
+        max_bytes: Some(PASSWORD_MAX_BYTES),
     },
     Spec {
         class: Class::Ahv,
