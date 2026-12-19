@@ -1,68 +1,123 @@
-//! Async event sink, model observer, and tool observer on a parking executor.
+//! Async event sink, model observer, tool observer, and concurrent read tools.
 //!
-//! `EventSink` receives each event after it is journaled.
-//! `WrapModel` runs `ModelObserve` around each model call.
-//! `WrapTool` runs `ToolObserve` around each tool call.
+//! `RunMeta` pinned on `Pin` arrives in `ModelObserve::before` and `ModelObserve::after` through `ModelContext`.
+//! `WrapTool` passes `ToolCallMeta` (`name`, `call`, `key`) to `ToolObserve`.
 //! `ToolObserve::before` receives redacted arguments, while `ToolObserve::after` receives the raw tool result before the runner scrubs `ToolDone`.
-//! Real exporters return `Pending`, so this program drives the run with a small parking executor.
+//! `EventSink` emits each event after it is journaled and interleaves with `WrapModel` and `WrapTool`.
+//! Two consecutive `Effect::Read` tool calls execute concurrently while recording `ToolStarted` and `ToolDone` in deterministic batch order.
 //!
 //! Run `cargo run --no-default-features --example observe`.
 
 #[path = "support/mod.rs"]
 mod support;
 
+use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{self, Thread};
+use std::task::Poll;
 use std::time::Instant;
 
 use ecociel_agent_harness::{
-    Agent, CallId, Effect, Engine, Event, EventSink, Gate, HarnessError, HookFuture, Hooks,
-    IdemKey, Journal, MemJournal, ModelContext, ModelError, ModelObserve, Outcome, Recorded,
-    Request, Response, RevealError, RevealPaths, Risk, RunState, Seq, SinkFuture, Tool, ToolCall,
-    ToolCallMeta, ToolError, ToolObserve, ToolOutcome, ToolRegistry, WrapModel, WrapTool,
-    hook_ready, tool::ToolSpec,
+    Agent, CallId, Effect, Engine, Event, EventKind, EventSink, FinishReason, Gate, HarnessError,
+    HookFuture, Hooks, IdemKey, Journal, MemJournal, ModelContext, ModelError, ModelObserve,
+    Outcome, Recorded, Request, Response, RevealError, RevealPaths, Risk, Role, RunMeta, RunState,
+    Seq, SinkFuture, Tool, ToolCall, ToolCallMeta, ToolError, ToolObserve, ToolOutcome,
+    ToolRegistry, Usage, WrapModel, WrapTool, hook_ready, tool::ToolSpec,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn main() {
     let export = Exporter::default();
-    let before_args = Arc::new(Mutex::new(Value::Null));
-    let after_raw = Arc::new(Mutex::new(String::new()));
+    let model_before_meta = Arc::new(Mutex::new(Vec::new()));
+    let model_after_meta = Arc::new(Mutex::new(Vec::new()));
+    let tool_meta_seen = Arc::new(Mutex::new(Vec::new()));
+    let notify_before_args = Arc::new(Mutex::new(Value::Null));
+    let notify_after_raw = Arc::new(Mutex::new(String::new()));
+
+    let barrier = Arc::new(BarrierState::default());
+    let shared_observer =
+        |before_args: Option<Arc<Mutex<Value>>>, after_raw: Option<Arc<Mutex<String>>>| ToolTimer {
+            export: export.clone(),
+            started: Mutex::new(BTreeMap::new()),
+            seen_meta: tool_meta_seen.clone(),
+            before_args,
+            after_raw,
+        };
 
     let mut tools = ToolRegistry::new();
     tools
         .add(Box::new(WrapTool::new(
+            BarrierRead::new("read_a", true, barrier.clone()),
+            shared_observer(None, None),
+        )))
+        .unwrap();
+    tools
+        .add(Box::new(WrapTool::new(
+            BarrierRead::new("read_b", false, barrier.clone()),
+            shared_observer(None, None),
+        )))
+        .unwrap();
+    tools
+        .add(Box::new(WrapTool::new(
             Notify::new(),
-            ToolTimer {
-                export: export.clone(),
-                started: Mutex::new(None),
-                before_args: before_args.clone(),
-                after_raw: after_raw.clone(),
-            },
+            shared_observer(
+                Some(notify_before_args.clone()),
+                Some(notify_after_raw.clone()),
+            ),
         )))
         .unwrap();
 
+    let batch_reply = Response {
+        text: String::new(),
+        tool_calls: vec![
+            ToolCall {
+                id: CallId::new("c1"),
+                name: "read_a".into(),
+                arguments: json!({"key": "alpha"}),
+            },
+            ToolCall {
+                id: CallId::new("c2"),
+                name: "read_b".into(),
+                arguments: json!({"key": "beta"}),
+            },
+            ToolCall {
+                id: CallId::new("c3"),
+                name: "notify".into(),
+                arguments: json!({"to": "ada@b.ch"}),
+            },
+        ],
+        finish: FinishReason::ToolCalls,
+        usage: Usage::default(),
+        opaque: None,
+        source: None,
+    };
+
     let model = WrapModel::new(
-        support::Queue::new(vec![
-            support::tool_call("c1", "notify", serde_json::json!({"to": "ada@b.ch"})),
-            support::reply("done"),
-        ]),
+        support::Queue::new(vec![batch_reply, support::reply("done")]),
         ModelTimer {
             export: export.clone(),
             started: Mutex::new(None),
+            before_meta: model_before_meta.clone(),
+            after_meta: model_after_meta.clone(),
         },
     );
 
     let mut agent = Agent::new(MemJournal::new(), model, support::Fixed)
         .with_tools(tools)
-        .with_hook("allow_notify", AllowNotify)
+        .with_hook("allow_demo", AllowDemoTools)
         .with_guard(MaskEmail)
         .with_sink(Events(export.clone()));
 
-    let input = support::input("observe", "notify ada@b.ch");
-    let Outcome::Done(_) = block_on(agent.run(&input)).unwrap() else {
+    let expected_meta = RunMeta {
+        owner: Some("alice".into()),
+        tenant: Some("acme-ch".into()),
+        tags: BTreeMap::from([("env".into(), "staging".into())]),
+    };
+    let mut input = support::input("observe", "notify ada@b.ch");
+    input.pin.meta = expected_meta.clone();
+
+    let Outcome::Done(done) = support::block_on(agent.run(&input)).unwrap() else {
         panic!("run did not finish");
     };
 
@@ -71,7 +126,7 @@ fn main() {
         println!("{line}");
     }
 
-    let log = block_on(agent.journal.read(&input.run, Seq::new(0))).unwrap();
+    let log = support::block_on(agent.journal.read(&input.run, Seq::new(0))).unwrap();
     let journaled: Vec<String> = log.iter().map(event_line).collect();
     let exported: Vec<String> = lines
         .iter()
@@ -80,34 +135,115 @@ fn main() {
         .collect();
     assert_eq!(exported, journaled);
 
+    assert_eq!(
+        *model_before_meta.lock().unwrap(),
+        vec![expected_meta.clone(), expected_meta.clone()]
+    );
+    assert_eq!(
+        *model_after_meta.lock().unwrap(),
+        vec![expected_meta.clone(), expected_meta]
+    );
+
     let at = |found: fn(&str) -> bool| lines.iter().position(|line| found(line)).unwrap();
     let model_started = at(|line| line.ends_with(" model_started"));
-    let model_call = at(|line| line.starts_with("model call"));
-    let model_done = at(|line| line.starts_with("model done"));
+    let model_call = at(|line| line.starts_with("model before "));
+    let model_done = at(|line| line.starts_with("model after "));
     let model_stored = at(|line| line.ends_with(" model_done"));
     assert!(model_started < model_call && model_call < model_done && model_done < model_stored);
 
-    let tool_started = at(|line| line.ends_with(" tool_started"));
-    let tool_call = at(|line| line.starts_with("tool call"));
-    let tool_done = at(|line| line.starts_with("tool done"));
-    let tool_stored = at(|line| line.ends_with(" tool_done"));
-    assert!(tool_started < tool_call && tool_call < tool_done && tool_done < tool_stored);
+    let notify_started = lines
+        .iter()
+        .rposition(|line| line.ends_with(" tool_started"))
+        .unwrap();
+    let notify_call = at(|line| line.starts_with("tool before name=notify "));
+    let notify_done = at(|line| line.starts_with("tool after name=notify "));
+    let notify_stored = lines
+        .iter()
+        .rposition(|line| line.ends_with(" tool_done"))
+        .unwrap();
+    assert!(
+        notify_started < notify_call && notify_call < notify_done && notify_done < notify_stored
+    );
 
-    let seen_before = before_args.lock().unwrap().clone();
-    let seen_after = after_raw.lock().unwrap().clone();
-    let journal_tool = log
+    assert_eq!(barrier.max_in_flight.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *barrier.finish_order.lock().unwrap(),
+        vec!["read_b", "read_a"]
+    );
+
+    let timeline: Vec<(EventKind, String)> = log
+        .iter()
+        .filter_map(|rec| match &rec.event {
+            Event::ToolStarted { call, .. } => Some((EventKind::ToolStarted, call.to_string())),
+            Event::ToolDone { call, .. } => Some((EventKind::ToolDone, call.to_string())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        timeline,
+        vec![
+            (EventKind::ToolStarted, "c1".into()),
+            (EventKind::ToolStarted, "c2".into()),
+            (EventKind::ToolDone, "c1".into()),
+            (EventKind::ToolDone, "c2".into()),
+            (EventKind::ToolStarted, "c3".into()),
+            (EventKind::ToolDone, "c3".into()),
+        ]
+    );
+
+    let started_keys: BTreeMap<String, String> = log
+        .iter()
+        .filter_map(|rec| match &rec.event {
+            Event::ToolStarted { call, key, .. } => Some((call.to_string(), key.to_string())),
+            _ => None,
+        })
+        .collect();
+    let seen_meta = tool_meta_seen.lock().unwrap();
+    for (name, call) in [("read_a", "c1"), ("read_b", "c2"), ("notify", "c3")] {
+        let want_key = started_keys.get(call).unwrap();
+        assert!(seen_meta.iter().any(|entry| {
+            entry.0 == "before"
+                && entry.1 == name
+                && entry.2 == call
+                && entry.3 == want_key.as_str()
+        }));
+        assert!(seen_meta.iter().any(|entry| {
+            entry.0 == "after" && entry.1 == name && entry.2 == call && entry.3 == want_key.as_str()
+        }));
+    }
+
+    let tool_messages: Vec<(&str, &str)> = done
+        .history
+        .iter()
+        .filter(|message| message.role == Role::Tool)
+        .map(|message| (message.name.as_deref().unwrap(), message.content.as_str()))
+        .collect();
+    assert_eq!(
+        tool_messages,
+        vec![
+            ("read_a", "result-read_a"),
+            ("read_b", "result-read_b"),
+            ("notify", "sent to [masked]"),
+        ]
+    );
+
+    assert_eq!(
+        *notify_before_args.lock().unwrap(),
+        json!({"to": "[masked]"})
+    );
+    assert_eq!(*notify_after_raw.lock().unwrap(), "sent to ada@b.ch");
+    let journal_notify = log
         .iter()
         .find_map(|rec| match &rec.event {
             Event::ToolDone {
+                call,
                 outcome: ToolOutcome::Ok { content },
                 ..
-            } => Some(content.as_str()),
+            } if call.as_str() == "c3" => Some(content.as_str()),
             _ => None,
         })
         .unwrap();
-    assert_eq!(seen_before, serde_json::json!({"to": "[masked]"}));
-    assert_eq!(seen_after, "sent to ada@b.ch");
-    assert_eq!(journal_tool, "sent to [masked]");
+    assert_eq!(journal_notify, "sent to [masked]");
     assert!(lines.iter().all(|line| !line.contains("ada@b.ch")));
 }
 
@@ -156,20 +292,29 @@ impl EventSink for Events {
 struct ModelTimer {
     export: Exporter,
     started: Mutex<Option<Instant>>,
+    before_meta: Arc<Mutex<Vec<RunMeta>>>,
+    after_meta: Arc<Mutex<Vec<RunMeta>>>,
 }
 
 impl ModelObserve for ModelTimer {
-    async fn before(&self, _ctx: &ModelContext, req: &Request) {
+    async fn before(&self, ctx: &ModelContext, req: &Request) {
         *self.started.lock().unwrap() = Some(Instant::now());
+        self.before_meta.lock().unwrap().push(ctx.meta.clone());
         let line = format!(
-            "model call {} with {} messages",
+            "model before run={} turn={} owner={} tenant={} env={} model={} messages={}",
+            ctx.run.as_ref().map_or("-", |id| id.as_str()),
+            ctx.turn,
+            ctx.meta.owner.as_deref().unwrap_or("-"),
+            ctx.meta.tenant.as_deref().unwrap_or("-"),
+            ctx.meta.tags.get("env").map_or("-", String::as_str),
             req.model,
             req.messages.len()
         );
         self.export.send(line).await;
     }
 
-    async fn after(&self, _ctx: &ModelContext, result: &Result<Response, ModelError>) {
+    async fn after(&self, ctx: &ModelContext, result: &Result<Response, ModelError>) {
+        self.after_meta.lock().unwrap().push(ctx.meta.clone());
         let took = self
             .started
             .lock()
@@ -177,55 +322,182 @@ impl ModelObserve for ModelTimer {
             .take()
             .map_or(0, |start| start.elapsed().as_micros());
         let line = match result {
-            Ok(reply) => format!("model done in {took}us, {} chars", reply.text.len()),
+            Ok(reply) => format!(
+                "model after turn={} tenant={} in {took}us, {} chars",
+                ctx.turn,
+                ctx.meta.tenant.as_deref().unwrap_or("-"),
+                reply.text.len()
+            ),
             Err(err) => format!("model failed in {took}us, {:?}", err.class),
         };
         self.export.send(line).await;
     }
 }
 
+type ToolMetaEntry = (&'static str, String, String, String);
+
 struct ToolTimer {
     export: Exporter,
-    started: Mutex<Option<Instant>>,
-    before_args: Arc<Mutex<Value>>,
-    after_raw: Arc<Mutex<String>>,
+    started: Mutex<BTreeMap<CallId, Instant>>,
+    seen_meta: Arc<Mutex<Vec<ToolMetaEntry>>>,
+    before_args: Option<Arc<Mutex<Value>>>,
+    after_raw: Option<Arc<Mutex<String>>>,
 }
 
 impl ToolObserve for ToolTimer {
-    async fn before(&self, _meta: ToolCallMeta<'_>, redacted: &Value) {
-        *self.started.lock().unwrap() = Some(Instant::now());
-        *self.before_args.lock().unwrap() = redacted.clone();
-        self.export.send(format!("tool call args {redacted}")).await;
+    async fn before(&self, meta: ToolCallMeta<'_>, redacted: &Value) {
+        self.started
+            .lock()
+            .unwrap()
+            .insert(meta.call.clone(), Instant::now());
+        self.seen_meta.lock().unwrap().push((
+            "before",
+            meta.name.to_owned(),
+            meta.call.to_string(),
+            meta.key.to_string(),
+        ));
+        if let Some(slot) = &self.before_args {
+            *slot.lock().unwrap() = redacted.clone();
+        }
+        self.export
+            .send(format!(
+                "tool before name={} call={} key={} args={redacted}",
+                meta.name, meta.call, meta.key
+            ))
+            .await;
     }
 
-    async fn after(&self, _meta: ToolCallMeta<'_>, result: &Result<String, ToolError>) {
+    async fn after(&self, meta: ToolCallMeta<'_>, result: &Result<String, ToolError>) {
         let took = self
             .started
             .lock()
             .unwrap()
-            .take()
+            .remove(meta.call)
             .map_or(0, |start| start.elapsed().as_micros());
+        self.seen_meta.lock().unwrap().push((
+            "after",
+            meta.name.to_owned(),
+            meta.call.to_string(),
+            meta.key.to_string(),
+        ));
         let line = match result {
             Ok(raw) => {
-                *self.after_raw.lock().unwrap() = raw.clone();
-                format!("tool done in {took}us, ok {} bytes", raw.len())
+                if let Some(slot) = &self.after_raw {
+                    *slot.lock().unwrap() = raw.clone();
+                }
+                format!(
+                    "tool after name={} call={} key={} in {took}us, ok {} bytes",
+                    meta.name,
+                    meta.call,
+                    meta.key,
+                    raw.len()
+                )
             }
-            Err(err) => format!("tool failed in {took}us, {err}"),
+            Err(err) => format!(
+                "tool failed name={} call={} in {took}us, {err}",
+                meta.name, meta.call
+            ),
         };
         self.export.send(line).await;
     }
 }
 
-struct AllowNotify;
+#[derive(Default)]
+struct BarrierState {
+    arrived: AtomicUsize,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+    second_done: AtomicBool,
+    finish_order: Mutex<Vec<&'static str>>,
+}
 
-impl Hooks for AllowNotify {
+struct BarrierRead {
+    spec: ToolSpec,
+    name: &'static str,
+    is_first: bool,
+    barrier: Arc<BarrierState>,
+}
+
+impl BarrierRead {
+    fn new(name: &'static str, is_first: bool, barrier: Arc<BarrierState>) -> Self {
+        Self {
+            spec: ToolSpec {
+                name: name.into(),
+                description: format!("Concurrent read {name}."),
+                parameters: Some(json!({
+                    "type": "object",
+                    "properties": { "key": { "type": "string" } }
+                })),
+                risk: Risk::Read,
+                effect: Effect::Read,
+                reveal: RevealPaths::default(),
+                untrusted: false,
+            },
+            name,
+            is_first,
+            barrier,
+        }
+    }
+}
+
+impl Tool for BarrierRead {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn call<'a>(
+        &'a self,
+        _call: &'a CallId,
+        _key: &'a IdemKey,
+        _args: &'a Value,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+        let name = self.name;
+        let is_first = self.is_first;
+        let barrier = self.barrier.clone();
+        let mut entered = false;
+        let mut yielded = false;
+        Box::pin(poll_fn(move |cx| {
+            if !entered {
+                entered = true;
+                barrier.arrived.fetch_add(1, Ordering::SeqCst);
+                let active = barrier.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                barrier.max_in_flight.fetch_max(active, Ordering::SeqCst);
+            }
+            if is_first {
+                if barrier.second_done.load(Ordering::SeqCst) {
+                    barrier.finish_order.lock().unwrap().push(name);
+                    barrier.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    Poll::Ready(Ok(format!("result-{name}")))
+                } else {
+                    Poll::Pending
+                }
+            } else if !yielded {
+                yielded = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else if barrier.arrived.load(Ordering::SeqCst) >= 2 {
+                barrier.finish_order.lock().unwrap().push(name);
+                barrier.in_flight.fetch_sub(1, Ordering::SeqCst);
+                barrier.second_done.store(true, Ordering::SeqCst);
+                cx.waker().wake_by_ref();
+                Poll::Ready(Ok(format!("result-{name}")))
+            } else {
+                Poll::Pending
+            }
+        }))
+    }
+}
+
+struct AllowDemoTools;
+
+impl Hooks for AllowDemoTools {
     fn before_tool<'a>(
         &'a self,
         _: &'a RunState,
         call: &'a ToolCall,
         _: Option<&'a ToolSpec>,
     ) -> HookFuture<'a, Option<Gate>> {
-        hook_ready((call.name == "notify").then(Gate::allow))
+        hook_ready(matches!(call.name.as_str(), "read_a" | "read_b" | "notify").then(Gate::allow))
     }
 }
 
@@ -289,7 +561,7 @@ impl Notify {
             spec: ToolSpec {
                 name: "notify".into(),
                 description: "Send a notification.".into(),
-                parameters: Some(serde_json::json!({
+                parameters: Some(json!({
                     "type": "object",
                     "properties": { "to": { "type": "string" } }
                 })),
@@ -314,25 +586,5 @@ impl Tool for Notify {
         _args: &'a Value,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
         Box::pin(std::future::ready(Ok("sent to ada@b.ch".into())))
-    }
-}
-
-struct Unpark(Thread);
-
-impl Wake for Unpark {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut fut = std::pin::pin!(fut);
-    let waker = Waker::from(Arc::new(Unpark(thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    loop {
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(value) => return value,
-            Poll::Pending => thread::park(),
-        }
     }
 }
