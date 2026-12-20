@@ -31,8 +31,7 @@ pub(crate) struct ChildLimits {
 ///
 /// `spent` is the parent's folded `Usage::total` at spawn. `budget_tokens`
 /// is the minimum of the request and the parent's remaining budget.
-/// `None` on one side of an optional cap keeps the other side. Fallback
-/// models keep the request order and drop any model the parent cannot use.
+/// `None` on one side of an optional cap keeps the other side.
 pub(crate) fn narrow_pin(parent: &Pin, spent: u64, request: &ChildLimits) -> Pin {
     let mut pin = parent.clone();
     if let Some(turns) = request.max_turns {
@@ -46,15 +45,15 @@ pub(crate) fn narrow_pin(parent: &Pin, spent: u64, request: &ChildLimits) -> Pin
         remaining(parent.budget_tokens, spent),
         request.budget_tokens,
     );
-    pin.fallback_models = request
-        .fallback_models
-        .iter()
-        .filter(|model| {
-            parent.model == model.as_str()
-                || parent.fallback_models.iter().any(|have| have == *model)
-        })
-        .cloned()
-        .collect();
+    let mut fallbacks = Vec::new();
+    for model in &request.fallback_models {
+        let allowed = parent.model == model.as_str()
+            || parent.fallback_models.iter().any(|have| have == model);
+        if allowed && !fallbacks.iter().any(|have| have == model) {
+            fallbacks.push(model.clone());
+        }
+    }
+    pin.fallback_models = fallbacks;
     pin
 }
 
@@ -419,7 +418,7 @@ mod tests {
                 max_child_depth: Some(8),
                 max_children: Some(2),
                 budget_tokens: Some(80),
-                fallback_models: vec!["b".into(), "nope".into(), "a".into()],
+                fallback_models: vec!["b".into(), "nope".into(), "a".into(), "b".into()],
             },
         );
         assert_eq!(
