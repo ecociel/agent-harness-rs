@@ -1,5 +1,7 @@
 //! Background child runs: start, run, steer, cancel, and complete the parent.
 
+use std::collections::BTreeSet;
+
 use super::*;
 
 impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
@@ -202,7 +204,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             return Ok(id);
         }
         let logged = self.journal.read(child, Seq::new(0)).await?;
-        let user_waits: std::collections::BTreeSet<WaitId> = logged
+        let user_waits: BTreeSet<WaitId> = logged
             .iter()
             .filter_map(|rec| match &rec.event {
                 Event::ToolGated {
@@ -357,7 +359,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             effect: Effect::Idempotent,
             key: key.clone(),
         };
-        let mut child_pin = ChildPin {
+        let child_pin = ChildPin {
             pin: narrow_pin(&pin, state.usage.total(), &child_limits(&call.arguments)),
             tainted: state.tainted,
         };
@@ -372,7 +374,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             .last()
             .map(|rec| rec.seq)
             .unwrap_or(Seq::new(0));
-        let Started { child, spawned } = match start_child(
+        let (Started { child, spawned }, child_pin) = match start_child(
             &self.journal,
             &state.id,
             id,
@@ -383,9 +385,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         )
         .await
         {
-            Ok(started) => started,
+            Ok(started) => (started, child_pin),
             Err(crate::HarnessError::Idempotency) => self
-                .reconcile_background(&state.id, &child_run, id, turn, &task, &mut child_pin)
+                .reconcile_background(&state.id, &child_run, id, turn, &task)
                 .await
                 .map_err(WriteError::Other)?,
             Err(err) => return Err(WriteError::Other(err)),
@@ -416,8 +418,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         call: &CallId,
         turn: u32,
         task: &ChildTask,
-        child_pin: &mut ChildPin,
-    ) -> Result<Started, crate::HarnessError> {
+    ) -> Result<(Started, ChildPin), crate::HarnessError> {
         let log = self.journal.read(child, Seq::new(0)).await?;
         let Some(rec) = log.first() else {
             return Err(crate::HarnessError::Idempotency);
@@ -434,23 +435,27 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         if &link.run != parent {
             return Err(crate::HarnessError::Idempotency);
         }
-        let prompt_ok = input
+        if input
             .messages
             .first()
-            .is_some_and(|message| message.content == task.prompt);
-        if !prompt_ok {
+            .is_none_or(|message| message.content != task.prompt)
+        {
             return Err(crate::HarnessError::Idempotency);
         }
-        child_pin.pin = pin.clone();
-        child_pin.tainted = *tainted;
-        Ok(Started {
-            child: child.clone(),
-            spawned: Event::ChildSpawned {
+        Ok((
+            Started {
                 child: child.clone(),
-                key: ChildKey::new(format!("{turn}:{}", call.as_str())),
-                task: task.clone(),
+                spawned: Event::ChildSpawned {
+                    child: child.clone(),
+                    key: ChildKey::new(format!("{turn}:{}", call.as_str())),
+                    task: task.clone(),
+                },
             },
-        })
+            ChildPin {
+                pin: pin.clone(),
+                tainted: *tainted,
+            },
+        ))
     }
 
     pub(super) async fn child_cap(

@@ -199,6 +199,52 @@ impl Journal for CrashJournal {
     }
 }
 
+/// Fails after `left` successful appends on `target` once that run has started.
+struct CrashOn {
+    inner: MemJournal,
+    target: RunId,
+    left: Mutex<Option<usize>>,
+}
+
+impl Journal for CrashOn {
+    fn append(
+        &self,
+        run: &RunId,
+        expected: Seq,
+        epoch: Epoch,
+        idem: &IdemKey,
+        at: Timestamp,
+        events: &[Event],
+    ) -> impl Future<Output = Result<Seq, HarnessError>> + Send {
+        let outcome = (|| {
+            if run == &self.target {
+                let started = !ready(self.inner.read(run, Seq::new(0)))?.is_empty();
+                if started {
+                    let mut left = self.left.lock().unwrap();
+                    if matches!(*left, Some(0)) {
+                        return Err(HarnessError::Unavailable("crash".into()));
+                    }
+                    let seq = ready(self.inner.append(run, expected, epoch, idem, at, events))?;
+                    if let Some(n) = left.as_mut() {
+                        *n -= 1;
+                    }
+                    return Ok(seq);
+                }
+            }
+            ready(self.inner.append(run, expected, epoch, idem, at, events))
+        })();
+        std::future::ready(outcome)
+    }
+
+    fn read(
+        &self,
+        run: &RunId,
+        after: Seq,
+    ) -> impl Future<Output = Result<Vec<Recorded>, HarnessError>> + Send {
+        self.inner.read(run, after)
+    }
+}
+
 struct AlwaysAwait(Wait);
 
 impl Hooks for AlwaysAwait {
@@ -1482,51 +1528,6 @@ fn a_killed_child_resumes_to_the_same_end() {
     };
     assert_eq!(answer(&want).as_deref(), Some("child-done"));
 
-    struct CrashOn {
-        inner: MemJournal,
-        target: RunId,
-        left: Mutex<Option<usize>>,
-    }
-
-    impl Journal for CrashOn {
-        fn append(
-            &self,
-            run: &RunId,
-            expected: Seq,
-            epoch: Epoch,
-            idem: &IdemKey,
-            at: Timestamp,
-            events: &[Event],
-        ) -> impl Future<Output = Result<Seq, HarnessError>> + Send {
-            let outcome = (|| {
-                if run == &self.target {
-                    let started = !ready(self.inner.read(run, Seq::new(0)))?.is_empty();
-                    if started {
-                        let mut left = self.left.lock().unwrap();
-                        if matches!(*left, Some(0)) {
-                            return Err(HarnessError::Unavailable("crash".into()));
-                        }
-                        let seq = ready(self.inner.append(run, expected, epoch, idem, at, events))?;
-                        if let Some(n) = left.as_mut() {
-                            *n -= 1;
-                        }
-                        return Ok(seq);
-                    }
-                }
-                ready(self.inner.append(run, expected, epoch, idem, at, events))
-            })();
-            std::future::ready(outcome)
-        }
-
-        fn read(
-            &self,
-            run: &RunId,
-            after: Seq,
-        ) -> impl Future<Output = Result<Vec<Recorded>, HarnessError>> + Send {
-            self.inner.read(run, after)
-        }
-    }
-
     let want_log = ready(clean.journal.read(&child, Seq::new(0))).unwrap();
     // Crash after the durable start, on each later child append.
     let n = want_log.len().saturating_sub(1);
@@ -2240,51 +2241,6 @@ fn steer_writes_nothing_for_a_foreign_or_unready_child() {
 
 #[test]
 fn steer_ignores_non_user_wait_resolved_history() {
-    struct CrashOn {
-        inner: MemJournal,
-        target: RunId,
-        left: Mutex<Option<usize>>,
-    }
-
-    impl Journal for CrashOn {
-        fn append(
-            &self,
-            run: &RunId,
-            expected: Seq,
-            epoch: Epoch,
-            idem: &IdemKey,
-            at: Timestamp,
-            events: &[Event],
-        ) -> impl Future<Output = Result<Seq, HarnessError>> + Send {
-            let outcome = (|| {
-                if run == &self.target {
-                    let started = !ready(self.inner.read(run, Seq::new(0)))?.is_empty();
-                    if started {
-                        let mut left = self.left.lock().unwrap();
-                        if matches!(*left, Some(0)) {
-                            return Err(HarnessError::Unavailable("crash".into()));
-                        }
-                        let seq = ready(self.inner.append(run, expected, epoch, idem, at, events))?;
-                        if let Some(n) = left.as_mut() {
-                            *n -= 1;
-                        }
-                        return Ok(seq);
-                    }
-                }
-                ready(self.inner.append(run, expected, epoch, idem, at, events))
-            })();
-            std::future::ready(outcome)
-        }
-
-        fn read(
-            &self,
-            run: &RunId,
-            after: Seq,
-        ) -> impl Future<Output = Result<Vec<Recorded>, HarnessError>> + Send {
-            self.inner.read(run, after)
-        }
-    }
-
     let hits = Arc::new(AtomicUsize::new(0));
     let mut tools = ToolRegistry::new();
     tools.add(Box::new(Once(hits.clone()))).unwrap();
@@ -2311,21 +2267,14 @@ fn steer_ignores_non_user_wait_resolved_history() {
     };
     assert!(ready(worker.run_child(&child)).is_err());
     *worker.journal.left.lock().unwrap() = None;
-    assert!(matches!(
-        ready(worker.run_child(&child)).unwrap(),
-        Outcome::Parked(_)
-    ));
-    let lost = ready(worker.journal.read(&child, Seq::new(0))).unwrap();
-    let wait = lost
+    let Outcome::Parked(parked) = ready(worker.run_child(&child)).unwrap() else {
+        panic!("child did not park");
+    };
+    let wait = parked
+        .waits
         .iter()
-        .rev()
-        .find_map(|rec| match &rec.event {
-            Event::ToolLost { .. } => fold(&child, &lost).ok().and_then(|state| {
-                state.waits.iter().find_map(|wait| match wait {
-                    Wait::UnknownOutcome { id, .. } => Some(id.clone()),
-                    _ => None,
-                })
-            }),
+        .find_map(|wait| match wait {
+            Wait::UnknownOutcome { id, .. } => Some(id.clone()),
             _ => None,
         })
         .expect("unknown outcome wait");

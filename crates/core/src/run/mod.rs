@@ -21,10 +21,6 @@
 //! conflict reloads. A child that ends, or parks on an approval or unknown
 //! outcome, appends `ChildCompleted` to its parent at the parent's epoch,
 //! with no claim.
-//!
-//! [`crate::Engine`] redacts payloads once before the model call; the journal
-//! stores that same scrubbed request (attachment `bytes` stay empty until a
-//! host hydrates them from `reference` for the provider).
 
 use std::borrow::Cow;
 use std::future::Future;
