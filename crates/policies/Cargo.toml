@@ -8,8 +8,8 @@ repository.workspace = true
 description = "Opt-in compaction, recovery, and tool gating policies for ecociel-agent-harness"
 
 [dependencies]
-ecociel-agent-core = { version = "0.4.0", path = "../core" }
+ecociel-agent-core = { version = "0.5.0", path = "../core" }
 serde_json = "1"
 
 [dev-dependencies]
-ecociel-agent-core = { version = "0.4.0", path = "../core", features = ["testing"] }
+ecociel-agent-core = { version = "0.5.0", path = "../core", features = ["testing"] }
