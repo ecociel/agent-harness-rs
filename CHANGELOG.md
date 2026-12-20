@@ -19,7 +19,7 @@ Features a host needs to run every agent turn through `Agent::run` (longshift#10
 
 ### Fixed
 
-- A reply whose every tool call has unreadable arguments goes back to the model with each call's error. It failed the run with `IllegalTransition { from: Model, event: "model_done" }`.
+- A reply whose every tool call has unreadable arguments goes back to the model with each call's error. It failed the run with `IllegalTransition { from: Model, event: "model_done" }` (#105).
 
 ### Breaking
 
