@@ -398,5 +398,40 @@ mod tests {
                 ..
             } if name == "default_recover"
         ));
+
+        let mut approval = default_hooks();
+        approval.push(
+            "require_approval",
+            RequireApproval::risk_at_least(Risk::Write),
+        );
+        let write_spec = spec("write", Risk::Write);
+        let write_bad = ToolSpec {
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {"path": {"type": "string"}}
+            })),
+            ..write_spec.clone()
+        };
+        let over_await =
+            ready(approval.before_tool(&state, &call("write"), Some(&write_bad))).unwrap();
+        assert!(matches!(
+            over_await,
+            Event::ToolGated {
+                decision: Decision::Deny { .. },
+                by: Some(ref name),
+                ..
+            } if name == "validate_tool_args"
+        ));
+        let await_ok =
+            ready(approval.before_tool(&state, &call("write"), Some(&write_spec))).unwrap();
+        assert!(matches!(
+            await_ok,
+            Event::ToolGated {
+                decision: Decision::Await { .. },
+                by: Some(ref name),
+                ..
+            } if name == "require_approval"
+        ));
     }
 }
