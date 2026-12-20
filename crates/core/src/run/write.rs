@@ -68,7 +68,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         state: RunState,
         epoch: Epoch,
     ) -> crate::HarnessError {
-        let key = step_key(&state.id, state.seq, EventKind::RunStopping);
+        let key = step_key(&state.id, epoch, state.seq, EventKind::RunStopping);
         self.stop_for_redaction(state, epoch, key, &[]).await
     }
 
@@ -147,7 +147,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         epoch: Epoch,
         event: Event,
     ) -> Result<RunState, WriteError> {
-        let key = step_key(&state.id, state.seq, event.kind());
+        let key = step_key(&state.id, epoch, state.seq, event.kind());
         self.write_step(state, epoch, key, event).await
     }
 }
@@ -231,8 +231,13 @@ pub(super) async fn emit(sinks: &mut [Box<dyn EventSink>], recorded: &[Recorded]
     }
 }
 
-pub(super) fn step_key(run: &RunId, seq: Seq, kind: EventKind) -> IdemKey {
-    IdemKey::new(format!("{run}:{}:{}", seq.as_u64(), kind.as_str()))
+pub(super) fn step_key(run: &RunId, epoch: Epoch, seq: Seq, kind: EventKind) -> IdemKey {
+    IdemKey::new(format!(
+        "{run}:{}:{}:{}",
+        epoch.as_u64(),
+        seq.as_u64(),
+        kind.as_str()
+    ))
 }
 
 pub(super) fn wait_key(run: &RunId, wait: &WaitId) -> IdemKey {

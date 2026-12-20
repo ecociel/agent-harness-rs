@@ -1,6 +1,6 @@
 //! The runner reads the journal, folds it, and performs what `next` decides.
 //! It claims a higher epoch, and every append uses that epoch and a key of
-//! run, expected seq, and event kind. `Sleep` awaits [`Clock`]. `Park`
+//! run, claim epoch, expected seq, and event kind. `Sleep` awaits [`Clock`]. `Park`
 //! returns [`Outcome::Parked`] unless a timer wait is due, in which case the
 //! runner records `WaitResolved`. `signal` and `cancel` append with stable
 //! keys. `ToolStarted` is journaled before the tool runs.
@@ -198,8 +198,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         max_steps: u32,
     ) -> Result<Outcome, crate::HarnessError> {
         let mut state = self.load(&input.run).await?;
-        let epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
         for _ in 0..max_steps {
+            let epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
             let claim = Event::RunClaimed { epoch };
             if state.epoch < epoch && legal(state.state, &claim) {
                 match self.record_step(state, epoch, claim).await {

@@ -90,6 +90,8 @@ pub struct Started {
 
 /// Writes only the child's `RunStarted { parent }`.
 ///
+/// New child journals start at [`Epoch::new(0)`] so the first claim can take
+/// `Epoch(1)`. The parent claim epoch must not be written onto the child.
 /// Returns the child id after that start is durable, plus the `ChildSpawned`
 /// event the caller must append on the parent. The same call again is a
 /// no-op on the child journal and returns the same values.

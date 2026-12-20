@@ -12,9 +12,11 @@ use crate::{Epoch, Event, HarnessError, IdemKey, Recorded, RunId, SCHEMA_VERSION
 /// A durable, ordered log of events for each run.
 ///
 /// `append` is idempotent on `idem`. The same key and the same events return
-/// the original seq and write nothing. The same key with different events is
+/// the original seq and write nothing when the caller's epoch is at least the
+/// stored one. The same key with different events is
 /// [`HarnessError::Idempotency`]. An epoch older than the one stored for the
-/// run is [`HarnessError::Fenced`], and that call writes nothing.
+/// run is [`HarnessError::Fenced`] even when the idem key matches, and that
+/// call writes nothing.
 ///
 /// The returned future is ready immediately for [`MemJournal`]. The trait
 /// returns `impl Future` so a later journal can await IO without a runtime
@@ -131,15 +133,15 @@ impl MemJournal {
     ) -> Result<Seq, HarnessError> {
         let mut runs = self.lock();
         if let Some(log) = runs.get(run) {
+            if epoch < log.epoch {
+                return Err(HarnessError::Fenced(log.epoch));
+            }
             if let Some((seq, prev)) = log.idem.get(idem) {
                 return if prev == events {
                     Ok(*seq)
                 } else {
                     Err(HarnessError::Idempotency)
                 };
-            }
-            if epoch < log.epoch {
-                return Err(HarnessError::Fenced(log.epoch));
             }
             let last = log.events.last().map(|e| e.seq).unwrap_or(Seq::new(0));
             if last != expected {
@@ -271,7 +273,9 @@ mod tests {
         let epoch = Epoch::new(1);
         let seq = ready(j.append(&run, Seq::new(0), epoch, &key, at, &events)).unwrap();
         assert_eq!(seq, Seq::new(3));
-        let again = ready(j.append(&run, Seq::new(99), Epoch::new(0), &key, at, &events)).unwrap();
+        let stale_idem = ready(j.append(&run, Seq::new(99), Epoch::new(0), &key, at, &events));
+        assert!(matches!(stale_idem, Err(HarnessError::Fenced(e)) if e == epoch));
+        let again = ready(j.append(&run, Seq::new(99), Epoch::new(2), &key, at, &events)).unwrap();
         assert_eq!(again, seq);
 
         let all = ready(j.read(&run, Seq::new(0))).unwrap();
