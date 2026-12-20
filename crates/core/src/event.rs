@@ -333,7 +333,6 @@ pub struct Completion {
     pub reason: StopReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
-    /// Child spend. Fold adds it to the parent. Omitted usage is zero.
     #[serde(default, skip_serializing_if = "usage_empty")]
     pub usage: crate::Usage,
     /// The child was tainted, so this result sticks taint on the parent.

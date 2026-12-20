@@ -562,6 +562,9 @@ fn turn_attempt(state: &RunState) -> (u32, u32) {
 }
 
 fn answer(state: &RunState) -> Option<String> {
+    if state.stop != Some(StopReason::Completed) {
+        return None;
+    }
     state
         .history
         .iter()

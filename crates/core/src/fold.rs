@@ -46,6 +46,7 @@ pub struct RepeatStreak {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChildState {
     pub key: ChildKey,
+    pub usage_credited: Usage,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -439,8 +440,13 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     return Err(illegal());
                 }
             } else {
-                s.children
-                    .insert(child.clone(), ChildState { key: key.clone() });
+                s.children.insert(
+                    child.clone(),
+                    ChildState {
+                        key: key.clone(),
+                        usage_credited: Usage::default(),
+                    },
+                );
             }
             from
         }
@@ -455,8 +461,8 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 return Err(illegal());
             };
             let entry = s.undelivered.remove(at);
-            let content = match entry.output.as_deref() {
-                Some(out) if !out.is_empty() => out.to_owned(),
+            let content = match (entry.reason, entry.output.as_deref()) {
+                (StopReason::Completed, Some(out)) if !out.is_empty() => out.to_owned(),
                 _ => format!("child {} ended: {}", entry.child, entry.reason.as_str()),
             };
             s.history.push(Message {
@@ -484,6 +490,9 @@ fn note_completion(s: &mut RunState, from: State, completion: &Completion) -> St
     if !seen(&s.undelivered) && !seen(&s.delivered) {
         s.undelivered.push(completion.clone());
         s.usage = s.usage.add(&completion.usage);
+        if let Some(child) = s.children.get_mut(&completion.child) {
+            child.usage_credited = child.usage_credited.add(&completion.usage);
+        }
         if completion.untrusted {
             s.tainted = true;
         }
@@ -596,7 +605,7 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{ErrorClass, HistoryEdit, IdemKey, Request, RunInput, RunMeta, Signal};
+    use crate::{ChildTask, ErrorClass, HistoryEdit, IdemKey, Request, RunInput, RunMeta, Signal};
 
     #[rustfmt::skip]
     fn rec(seq: u64, event: Event) -> Recorded {
@@ -1012,6 +1021,93 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn child_usage_deltas_accumulate_per_child() {
+        let parent = RunId::new("parent");
+        let child = RunId::new("kid");
+        let pin = Pin {
+            schema: 1,
+            instructions: String::new(),
+            model: "m".into(),
+            max_turns: 4,
+            max_repairs: 0,
+            max_tokens: None,
+            budget_tokens: None,
+            temperature: None,
+            max_child_depth: None,
+            max_children: None,
+            max_repeat_calls: None,
+            max_model_attempts: None,
+            fallback_models: Vec::new(),
+            compact_tokens: None,
+            meta: RunMeta::default(),
+            response_format: None,
+            tools: BTreeMap::new(),
+        };
+        let started = rec(
+            1,
+            Event::RunStarted {
+                input: RunInput::default(),
+                pin,
+                parent: None,
+                tainted: false,
+            },
+        );
+        let spawned = rec(
+            2,
+            Event::ChildSpawned {
+                child: child.clone(),
+                key: ChildKey::new("k"),
+                task: ChildTask {
+                    prompt: "look".into(),
+                },
+            },
+        );
+        let park = rec(
+            3,
+            Event::ChildCompleted {
+                completion: Completion {
+                    child: child.clone(),
+                    end_seq: Seq::new(5),
+                    reason: StopReason::Suspended,
+                    output: None,
+                    usage: Usage {
+                        input: 10,
+                        output: 0,
+                        cached: 0,
+                        reasoning: 0,
+                    },
+                    untrusted: false,
+                },
+            },
+        );
+        let done = rec(
+            4,
+            Event::ChildCompleted {
+                completion: Completion {
+                    child: child.clone(),
+                    end_seq: Seq::new(9),
+                    reason: StopReason::Completed,
+                    output: Some("ok".into()),
+                    usage: Usage {
+                        input: 5,
+                        output: 2,
+                        cached: 0,
+                        reasoning: 0,
+                    },
+                    untrusted: false,
+                },
+            },
+        );
+        let state = fold(&parent, &[started, spawned, park, done]).unwrap();
+        assert_eq!(state.usage.total(), 17);
+        assert_eq!(
+            state.children.get(&child).map(|c| c.usage_credited.total()),
+            Some(17)
+        );
+        assert_eq!(state.undelivered.len(), 2);
+    }
+
+    #[test]
     fn child_usage_stops_the_parent_at_the_next_turn() {
         let parent = RunId::new("parent");
         let pin = Pin {
@@ -1174,7 +1270,7 @@ pub(crate) mod tests {
             child: RunId::new("kid-2"),
             end_seq: Seq::new(7),
             reason: StopReason::Failed,
-            output: None,
+            output: Some("secret failure text".into()),
             usage: Usage::default(),
             untrusted: false,
         };

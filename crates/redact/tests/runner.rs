@@ -8,9 +8,9 @@ use ecociel_agent_core::{
     Agent, CallId, Clock, Effect, Engine, Epoch, Event, FinishReason, Gate, HarnessError,
     HookFuture, HookList, Hooks, IdemKey, Input, Journal, MemJournal, Message, ModelContext,
     ModelError, ModelObserve, NoopWaker, Outcome, Part, PartKind, Pin, Recorded, Request, Response,
-    RevealPaths, Risk, Role, RunId, RunInput, RunState, Seq, Signal, Timestamp, Tool, ToolCall,
-    ToolCallMeta, ToolError, ToolObserve, ToolRegistry, Usage, Wait, WaitId, WrapModel, WrapTool,
-    hook_ready,
+    RevealPaths, Risk, Role, RunId, RunInput, RunState, Seq, Signal, StopReason, Timestamp, Tool,
+    ToolCall, ToolCallMeta, ToolError, ToolObserve, ToolRegistry, Usage, Wait, WaitId, WrapModel,
+    WrapTool, hook_ready,
 };
 use ecociel_agent_redact::{MemVault, Pseudonymizer, Rules, TenantKey, Token, Vault, VaultError};
 
@@ -293,8 +293,14 @@ mod redact_proof {
         let (input, mut worker) = secret_worker("redact-fail", Pseudonymizer::new(Down, key()));
         let err = ready(worker.run(&input)).unwrap_err();
         assert_eq!(err.to_string(), "redaction failed");
-        let body = dump(&ready(worker.journal().read(&input.run, Seq::new(0))).unwrap());
-        assert!(!leaked(&body) && body.contains("\"output\":\"redaction failed\""));
+        let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
+        let body = dump(&log);
+        assert!(!leaked(&body));
+        let ended = log.iter().find_map(|rec| match &rec.event {
+            Event::RunEnded { reason, output } => Some((*reason, output.clone())),
+            _ => None,
+        });
+        assert_eq!(ended, Some((StopReason::Failed, None)));
         assert_eq!(worker.model().requests().len(), 0);
     }
 

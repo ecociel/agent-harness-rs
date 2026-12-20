@@ -52,12 +52,15 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         failed: &[Event],
     ) -> crate::HarnessError {
         let batch = failure_batch(&state, failed);
-        if !batch.is_empty()
-            && let Err(err) = self
-                .append_plain_step(state, epoch, key, &batch)
-                .await
-                .map_err(WriteError::into_harness)
-        {
+        let ended = if batch.is_empty() {
+            state
+        } else {
+            match self.append_plain_step(state, epoch, key, &batch).await {
+                Ok(next) => next,
+                Err(err) => return err.into_harness(),
+            }
+        };
+        if let Err(err) = self.complete_parent(&ended, false).await {
             return err;
         }
         crate::HarnessError::Redaction
@@ -239,7 +242,7 @@ pub(super) fn failure_batch(state: &RunState, failed: &[Event]) -> Vec<Event> {
     };
     let ended = Event::RunEnded {
         reason: StopReason::Failed,
-        output: Some("redaction failed".into()),
+        output: None,
     };
     let cursor = if batch.is_empty() {
         state.state
