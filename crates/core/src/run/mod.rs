@@ -11,6 +11,11 @@
 //! never runs. A source error stops the run `Failed`, with the error as the
 //! detail.
 //!
+//! `run_call` starts a run with one call a person approved. The runner
+//! allows it with the approval's tags and asks no hook, runs it as any
+//! call, and ends the run once it settles. `resolve` writes a wait's
+//! resolution with only a journal, a guard and a clock.
+//!
 //! The host ends a run no one drives with `stop`, and journals a run it
 //! will not start with `refuse`. Both write what `stop_batch` derives from
 //! the folded state, so a rerun after a crash writes the same and a rerun
@@ -59,8 +64,8 @@ use crate::{
     CallId, CancelToken, ChildTask, CompactionPlan, Completion, Decision, DeltaSink, Deltas, Epoch,
     Event, EventKind, EventSink, HookList, Hooks, IdemKey, Journal, ModelContext, ModelProvider,
     NoCompact, Pin, Recorded, Request, Role, RunId, RunInput, RunMeta, RunState, Seq, Signal,
-    Started, Step, StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, ToolSource, Verdict,
-    Wait, WaitId, fold, fold_one, legal, next, observe, start_child,
+    Started, Step, StopReason, StoredCall, Tag, Timestamp, ToolCall, ToolOutcome, ToolRegistry,
+    ToolSource, Verdict, Wait, WaitId, fold, fold_one, legal, next, observe, start_child,
 };
 
 /// Builtin that starts a durable child. Enabled when `Pin.tools` has this key.
@@ -225,21 +230,53 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         input: &Input,
         cancel: &CancelToken,
     ) -> Result<Outcome, crate::HarnessError> {
-        self.drive(input, u32::MAX, cancel).await
+        self.drive(&input.run, &started(input, None), u32::MAX, cancel)
+            .await
     }
 
-    async fn drive(
+    /// Runs `call`, which a person has already approved, as a run of its
+    /// own, such as an accepted proposal. The run asks no model and no gate
+    /// hook. Its `ToolGated` allows the call with `granted`, the approval's
+    /// tags, and the tool reads them in [`crate::ToolCtx::tags`].
+    /// `after_tool` and the tool's observers run as for any call.
+    ///
+    /// The journal reads `RunStarted` with the call, `ToolGated`,
+    /// `ToolStarted`, `ToolDone`, then `RunEnded`: `Completed` with the
+    /// call's content as the output, or `Failed` with the call's reply as
+    /// the detail. A worker lost while the call ran is recovered as in any
+    /// run: a `Once` call parks on its unknown outcome, and any other call
+    /// runs again. A run that has already started goes on from its journal,
+    /// so a second call after the end writes nothing.
+    pub async fn run_call(
         &mut self,
         input: &Input,
+        call: ToolCall,
+        granted: Vec<Tag>,
+        cancel: &CancelToken,
+    ) -> Result<Outcome, crate::HarnessError> {
+        let stored = StoredCall {
+            call,
+            tags: granted,
+        };
+        let start = started(input, Some(stored));
+        self.drive(&input.run, &start, u32::MAX, cancel).await
+    }
+
+    /// Drives `run` from its journal. `start` is the `RunStarted` an empty
+    /// journal gets.
+    async fn drive(
+        &mut self,
+        run: &RunId,
+        start: &Event,
         max_steps: u32,
         cancel: &CancelToken,
     ) -> Result<Outcome, crate::HarnessError> {
-        let mut state = self.load(&input.run).await?;
+        let mut state = self.load(run).await?;
         let mut epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
         for _ in 0..max_steps {
             if cancel.is_cancelled() {
                 return self
-                    .stop_cancelled(state, epoch, input, cancel.detail())
+                    .stop_cancelled(state, epoch, start, cancel.detail())
                     .await;
             }
             if state.epoch > epoch {
@@ -312,7 +349,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                         state = self.sync(state).await?;
                     }
                 }
-                step => match self.act(state, step, fence, input).await {
+                step => match self.act(state, step, fence, start).await {
                     Ok(next_state) => state = next_state,
                     Err(WriteError::Conflict(s, _) | WriteError::Cancelled(s)) => state = *s,
                     Err(err) => return Err(err.into_harness()),
@@ -359,10 +396,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         state: RunState,
         step: Step,
         fence: Fence<'_>,
-        input: &Input,
+        start: &Event,
     ) -> Result<RunState, WriteError> {
         match step {
-            Step::Start => self.record_step(state, fence, started(input)).await,
+            Step::Start => self.record_step(state, fence, start.clone()).await,
             Step::Compose { model } => self.compose(state, fence, &model).await,
             Step::LoseModel => {
                 let turn = state.turn;
@@ -652,12 +689,13 @@ fn turn_attempt(state: &RunState) -> (u32, u32) {
     }
 }
 
-fn started(input: &Input) -> Event {
+fn started(input: &Input, stored: Option<StoredCall>) -> Event {
     Event::RunStarted {
         input: input.input.clone(),
         pin: input.pin.clone(),
         parent: None,
         tainted: false,
+        stored: stored.map(Box::new),
     }
 }
 
@@ -669,15 +707,21 @@ fn ended(state: &RunState) -> Event {
     }
 }
 
+/// The output of a completed run: the model's last reply, or the stored
+/// call's content.
 fn answer(state: &RunState) -> Option<String> {
     if state.stop != Some(StopReason::Completed) {
         return None;
     }
+    let role = match state.stored {
+        Some(_) => Role::Tool,
+        None => Role::Assistant,
+    };
     state
         .history
         .iter()
         .rev()
-        .find(|message| message.role == Role::Assistant && message.tool_calls.is_empty())
+        .find(|message| message.role == role && message.tool_calls.is_empty())
         .map(|message| message.content.clone())
 }
 
@@ -687,8 +731,9 @@ mod tools;
 mod write;
 
 use children::{background_enabled, background_spec};
+pub use control::resolve;
 use tools::{required, tool_key};
-use write::{Fence, WriteError, compact_key, step_key, still_legal, stop_key, wait_key};
+use write::{Fence, WriteError, compact_key, emit, fold_events, step_key, stop_key, wait_key};
 
 #[cfg(test)]
 mod tests;

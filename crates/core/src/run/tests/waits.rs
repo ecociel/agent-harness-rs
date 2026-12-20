@@ -584,7 +584,10 @@ fn a_rerun_may_ask_for_a_sign_in_again_under_the_same_id() {
     let repeat = ready(worker.resolve_wait(&case.run, sign_in("c1").id(), Signal::rerun(None)));
     assert_eq!(repeat.unwrap(), done);
     let other = ready(worker.resolve_wait(&case.run, sign_in("c1").id(), Signal::expired()));
-    assert!(matches!(other, Err(HarnessError::StaleSignal)));
+    assert!(
+        matches!(&other, Err(ResolveError::AlreadyResolved { signal }) if signal == &Signal::rerun(None)),
+        "{other:?}"
+    );
     assert_eq!(log_of(&worker, &case.run).len(), records);
 }
 
@@ -653,12 +656,13 @@ fn a_resolution_that_loses_a_race_reads_what_won() {
         hook: None,
         detail: None,
     }];
+    let rejected = Signal::rejected("no", None);
     let cases = [
-        (won(Signal::rerun(None)), true),
-        (won(Signal::rejected("no", None)), false),
-        (stopped, false),
+        (won(Signal::rerun(None)), None),
+        (won(rejected.clone()), Some(Some(rejected))),
+        (stopped, Some(None)),
     ];
-    for (rival, same) in cases {
+    for (rival, want) in cases {
         let case = input("race");
         let connect = connect(Effect::Idempotent, 1);
         let mut worker = Agent::new(
@@ -675,10 +679,13 @@ fn a_resolution_that_loses_a_race_reads_what_won() {
         *worker.journal.rival.lock().unwrap() = rival;
         let got = ready(worker.resolve_wait(&case.run, wait.id(), Signal::rerun(None)));
         let log = log_of(&worker, &case.run);
-        if same {
-            assert_eq!(got.unwrap(), fold(&case.run, &log).unwrap());
-        } else {
-            assert!(matches!(got, Err(HarnessError::StaleSignal)), "{got:?}");
+        match want {
+            None => assert_eq!(got.unwrap(), fold(&case.run, &log).unwrap()),
+            Some(Some(signal)) => assert!(
+                matches!(&got, Err(ResolveError::AlreadyResolved { signal: won }) if won == &signal),
+                "{got:?}"
+            ),
+            Some(None) => assert!(matches!(got, Err(ResolveError::NoSuchWait)), "{got:?}"),
         }
         assert!(resolutions(&log) <= 1);
     }
@@ -716,7 +723,8 @@ fn to_the_end(worker: &mut Sweeper, case: &Input) -> Result<RunState, HarnessErr
             Wait::UnknownOutcome { .. } => Signal::value("sent", None),
             other => panic!("unexpected wait {other:?}"),
         };
-        state = ready(worker.signal(&case.run, wait.id(), signal, &CancelToken::new()))?;
+        state = ready(worker.signal(&case.run, wait.id(), signal, &CancelToken::new()))
+            .map_err(harness)?;
     }
     panic!("the run never ended: {:?}", state.waits)
 }

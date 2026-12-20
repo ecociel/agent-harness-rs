@@ -7,8 +7,8 @@ use std::time::Duration;
 use crate::{
     CallId, ChildKey, Completion, Decision, EDGES, Effect, Epoch, Event, FinishReason,
     HarnessError, Message, ParentRef, Pin, Recorded, Recovery, Resolution, Role, RunId, Seq,
-    Signal, State, StopReason, Tag, Timestamp, ToolCall, ToolOutcome, ToolTexts, Usage, Verdict,
-    Wait, WaitId,
+    Signal, State, StopReason, StoredCall, Tag, Timestamp, ToolCall, ToolOutcome, ToolTexts, Usage,
+    Verdict, Wait, WaitId,
 };
 
 pub type FoldError = HarnessError;
@@ -129,6 +129,9 @@ pub struct RunState {
     /// Admission hooks have already run once for this journal.
     pub before_run_done: bool,
     pub pending_user: Vec<String>,
+    /// The call a run from `run_call` makes. Such a run asks no model and
+    /// ends when the call settles.
+    pub stored: Option<StoredCall>,
 }
 
 impl RunState {
@@ -163,6 +166,7 @@ impl RunState {
             tainted: false,
             before_run_done: false,
             pending_user: Vec::new(),
+            stored: None,
         }
     }
 }
@@ -193,6 +197,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             pin,
             parent,
             tainted,
+            stored,
         } => {
             s.pin = Some(pin.clone());
             s.parent = parent.clone();
@@ -200,7 +205,21 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             if *tainted {
                 s.tainted = true;
             }
-            State::Compose
+            match stored {
+                None => State::Compose,
+                Some(stored) => {
+                    if stored.call.id.as_str().is_empty() {
+                        return Err(illegal());
+                    }
+                    s.history.push(Message {
+                        tool_calls: vec![stored.call.clone()],
+                        ..message(Role::Assistant, String::new())
+                    });
+                    s.calls = vec![open_call(&stored.call)];
+                    s.stored = Some(StoredCall::clone(stored));
+                    settle(&mut s)
+                }
+            }
         }
         Event::RunClaimed { epoch } => {
             if *epoch <= s.epoch {
@@ -274,22 +293,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             s.fallback_index = None;
             s.history.push(reply.clone());
             track_repeat(&mut s, &reply.tool_calls);
-            s.calls = reply
-                .tool_calls
-                .iter()
-                .map(|call| CallState {
-                    call: call.clone(),
-                    decision: None,
-                    tags: Vec::new(),
-                    arguments: None,
-                    resolved: Vec::new(),
-                    started: None,
-                    outcome: call
-                        .invalid
-                        .clone()
-                        .map(|message| ToolOutcome::Failed { message }),
-                })
-                .collect();
+            s.calls = reply.tool_calls.iter().map(open_call).collect();
             match finish_stop(*finish) {
                 Some(reason) => {
                     s.stop = Some(reason);
@@ -410,7 +414,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
         }
         Event::WaitResolved { wait, signal } => {
             let Some(at) = s.waits.iter().position(|w| w.id() == wait) else {
-                return Err(HarnessError::StaleSignal);
+                return Err(illegal());
             };
             let wait = s.waits.remove(at);
             if let Some(c) = wait.call().and_then(|call| call_mut(&mut s.calls, call)) {
@@ -493,7 +497,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     Wait::Child { .. },
                     Resolution::Expired | Resolution::Value { .. } | Resolution::Rejected { .. },
                 ) => {}
-                _ => return Err(HarnessError::StaleSignal),
+                _ => return Err(illegal()),
             }
             match denial {
                 Some(reason) => {
@@ -541,11 +545,16 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             s.fallback_index = None;
             State::Closing
         }
-        Event::RunEnded { .. } => match s.stop {
-            Some(StopReason::Completed) => State::Done,
-            Some(StopReason::Failed) => State::Failed,
-            _ => State::Stopped,
-        },
+        Event::RunEnded { .. } => {
+            if from == State::Compose && s.stored.is_none() {
+                return Err(illegal());
+            }
+            match s.stop {
+                Some(StopReason::Completed) => State::Done,
+                Some(StopReason::Failed) => State::Failed,
+                _ => State::Stopped,
+            }
+        }
         Event::ChildSpawned { child, key, .. } => {
             if let Some(existing) = s.children.get(child) {
                 if &existing.key != key {
@@ -640,6 +649,23 @@ fn open_wait(s: &mut RunState, wait: &Wait) {
     }
 }
 
+/// A call the run has yet to rule on. One whose arguments could not be
+/// read settles as failed and never runs.
+fn open_call(call: &ToolCall) -> CallState {
+    CallState {
+        call: call.clone(),
+        decision: None,
+        tags: Vec::new(),
+        arguments: None,
+        resolved: Vec::new(),
+        started: None,
+        outcome: call
+            .invalid
+            .clone()
+            .map(|message| ToolOutcome::Failed { message }),
+    }
+}
+
 fn call_mut<'a>(calls: &'a mut [CallState], id: &CallId) -> Option<&'a mut CallState> {
     calls.iter_mut().find(|c| c.call.id == *id)
 }
@@ -691,8 +717,32 @@ fn settle(s: &mut RunState) -> State {
     if open().any(|c| c.decision == Some(Decision::Allow)) {
         return State::Tools;
     }
+    let ran = s
+        .calls
+        .iter()
+        .all(|c| matches!(c.outcome, Some(ToolOutcome::Ok { .. })));
     close_batch(s);
+    if s.stored.is_some() {
+        end_stored(s, ran);
+    }
     State::Compose
+}
+
+/// A stored run ends with its call. It completes when the call returned
+/// content, and fails with the call's reply as the detail otherwise. `next`
+/// then writes `RunEnded`, unless a stop comes first with its own reason.
+fn end_stored(s: &mut RunState, ran: bool) {
+    if ran {
+        s.stop = Some(StopReason::Completed);
+        return;
+    }
+    s.stop = Some(StopReason::Failed);
+    s.stop_detail = s
+        .history
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Tool)
+        .map(|m| m.content.clone());
 }
 
 /// Answers every call in the history and empties the batch.
@@ -802,7 +852,7 @@ pub(crate) mod tests {
         let kb = HistoryEdit { from: 0, to: 0, insert: vec![msg(Role::System, "kb")], source: None, usage: Usage::default() };
         let (w, c) = (|id: &str| WaitId::new(id), |id: &str| CallId::new(id));
         let script = vec![
-            (Event::RunStarted { input: RunInput { messages: vec![msg(Role::User, "hi")] }, pin, parent: None, tainted: false }, S::Compose),
+            (Event::RunStarted { input: RunInput { messages: vec![msg(Role::User, "hi")] }, pin, parent: None, tainted: false, stored: None }, S::Compose),
             (Event::HistoryEdited { hook: "memory".into(), edit: kb }, S::Compose),
             (model(0), S::Model),
             (reply(&["c1"]), S::Gate),
@@ -946,6 +996,7 @@ pub(crate) mod tests {
                     pin,
                     parent: None,
                     tainted: false,
+                    stored: None,
                 },
                 Event::ModelStarted {
                     turn: 1,
@@ -1175,6 +1226,18 @@ pub(crate) mod tests {
     fn bad_events_are_errors_not_panics() {
         let (run, (j, _)) = (RunId::new("r1"), journal());
         let illegal = |from, event| HarnessError::IllegalTransition { from, event };
+        let mut unnamed_call = j[0].event.clone();
+        if let Event::RunStarted { stored, .. } = &mut unnamed_call {
+            *stored = Some(Box::new(StoredCall {
+                call: ToolCall {
+                    id: CallId::new(""),
+                    name: "send".into(),
+                    arguments: json!({}),
+                    invalid: None,
+                },
+                tags: Vec::new(),
+            }));
+        }
         #[rustfmt::skip]
         let cases = [
             (0, rec(1, j[2].event.clone()), illegal(State::Start, "model_started")),
@@ -1182,7 +1245,10 @@ pub(crate) mod tests {
             (1, rec(2, Event::HistoryEdited { hook: "memory".into(), edit: HistoryEdit { from: 1, to: 0,
                 insert: vec![], source: None, usage: Usage::default() } }), illegal(State::Compose, "history_edited")),
             (23, rec(24, j[22].event.clone()), HarnessError::Fenced(Epoch::new(1))),
-            (24, rec(25, j[23].event.clone()), HarnessError::StaleSignal),
+            (24, rec(25, j[23].event.clone()), illegal(State::Suspended, "wait_resolved")),
+            (1, rec(2, Event::RunEnded { reason: StopReason::Completed, output: None, detail: None }),
+                illegal(State::Compose, "run_ended")),
+            (0, rec(1, unnamed_call), illegal(State::Start, "run_started")),
         ];
         for (n, bad, want) in cases {
             let err = fold(&run, &j[..n]).and_then(|s| fold_one(s, &bad));
@@ -1224,6 +1290,7 @@ pub(crate) mod tests {
                 pin,
                 parent: None,
                 tainted: false,
+                stored: None,
             },
             Event::ModelStarted {
                 turn: 1,
@@ -1325,6 +1392,7 @@ pub(crate) mod tests {
                 pin,
                 parent: None,
                 tainted: false,
+                stored: None,
             },
         );
         let first = rec(
@@ -1379,6 +1447,7 @@ pub(crate) mod tests {
                 pin,
                 parent: None,
                 tainted: false,
+                stored: None,
             },
         );
         let spawned = rec(
@@ -1467,6 +1536,7 @@ pub(crate) mod tests {
                 pin,
                 parent: None,
                 tainted: false,
+                stored: None,
             },
         );
         let done = rec(
@@ -1528,6 +1598,7 @@ pub(crate) mod tests {
                 pin,
                 parent: None,
                 tainted: false,
+                stored: None,
             },
         );
         let raw = r#"{"schema":1,"seq":2,"at":1,"kind":"child_completed","completion":{"child":"kid","end_seq":1,"reason":"completed","output":"ok"}}"#;
@@ -1618,6 +1689,7 @@ pub(crate) mod tests {
                     pin,
                     parent: None,
                     tainted: false,
+                    stored: None,
                 },
             ),
             rec(
@@ -1800,7 +1872,13 @@ pub(crate) mod tests {
                     assert!(next.waits.is_empty(), "{wait:?} on {name}");
                 } else {
                     assert!(
-                        matches!(result, Err(HarnessError::StaleSignal)),
+                        matches!(
+                            result,
+                            Err(HarnessError::IllegalTransition {
+                                event: "wait_resolved",
+                                ..
+                            })
+                        ),
                         "expected {wait:?} to reject {name}"
                     );
                 }

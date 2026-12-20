@@ -52,6 +52,7 @@ pub(crate) fn sample() -> Vec<Event> {
             pin,
             parent: None,
             tainted: false,
+            stored: None,
         },
         Event::ModelStarted {
             turn: 1,

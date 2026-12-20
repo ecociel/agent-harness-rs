@@ -128,7 +128,7 @@ impl Event {
 /// states. One row per (from, kind). Terminal states have no rows.
 #[rustfmt::skip]
 pub const EDGES: &[(State, EventKind, &[State])] = &[
-    (S::Start, E::RunStarted, &[S::Compose]),
+    (S::Start, E::RunStarted, &[S::Compose, S::Gate]),
 
     (S::Compose, E::HistoryEdited, &[S::Compose]),
     (S::Compose, E::BeforeRunPassed, &[S::Compose]),
@@ -140,6 +140,7 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Compose, E::ChildCancelRequested, &[S::Compose]),
     (S::Compose, E::RunClaimed, &[S::Compose]),
     (S::Compose, E::RunStopping, &[S::Closing]),
+    (S::Compose, E::RunEnded, &[S::Done, S::Stopped, S::Failed]),
 
     (S::Model, E::ModelDone, &[S::Gate, S::Verify, S::Compose, S::Closing]),
     (S::Model, E::ModelFailed, &[S::Compose, S::Suspended, S::Closing]),
@@ -345,6 +346,7 @@ mod tests {
             },
             parent: None,
             tainted: false,
+            stored: None,
         };
         let model_started = Event::ModelStarted {
             turn: 1,

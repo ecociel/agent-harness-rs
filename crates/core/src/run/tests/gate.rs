@@ -550,7 +550,7 @@ fn a_rejection_closes_the_other_approvals_of_its_batch() {
             Signal::approved(None),
             &CancelToken::new(),
         )),
-        Err(HarnessError::StaleSignal)
+        Err(ResolveError::NoSuchWait)
     ));
     assert_eq!(desk.pay.hits(), 0);
 }
@@ -597,7 +597,8 @@ fn to_the_end(worker: &mut Sweeper, case: &Input) -> Result<RunState, HarnessErr
             Wait::UnknownOutcome { .. } => Signal::value("sent", None),
             other => panic!("unexpected wait {other:?}"),
         };
-        state = ready(worker.signal(&case.run, wait.id(), signal, &CancelToken::new()))?;
+        state = ready(worker.signal(&case.run, wait.id(), signal, &CancelToken::new()))
+            .map_err(harness)?;
     }
     Ok(state)
 }

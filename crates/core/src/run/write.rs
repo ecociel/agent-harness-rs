@@ -257,7 +257,7 @@ pub(super) fn fold_events(
     Ok(cursor)
 }
 
-pub(super) fn still_legal(state: &RunState, events: &[Event], at: Timestamp) -> bool {
+fn still_legal(state: &RunState, events: &[Event], at: Timestamp) -> bool {
     fold_events(state, events, at).is_ok()
 }
 
@@ -298,6 +298,7 @@ pub(super) fn failure_batch(state: &RunState, failed: &[Event]) -> Vec<Event> {
             pin,
             parent: parent.clone(),
             tainted: *tainted,
+            stored: None,
         });
     }
     let detail = Some("redaction failed".to_owned());

@@ -126,6 +126,7 @@ pub async fn start_child<J: Journal>(
             run: parent.clone(),
         }),
         tainted: child_pin.tainted,
+        stored: None,
     };
     let child_log = journal.read(&child, Seq::new(0)).await?;
     let expected = child_log.last().map(|rec| rec.seq).unwrap_or(Seq::new(0));
@@ -242,6 +243,7 @@ mod tests {
             pin: pin(),
             parent: None,
             tainted: false,
+            stored: None,
         };
         ready(journal.append(
             parent,

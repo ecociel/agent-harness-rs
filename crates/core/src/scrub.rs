@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::request::{self, RequestRecord};
 use crate::{
     Decision, Event, HarnessError, Message, Request, Resolution, ResponseFormat, RevealError,
-    RevealPaths, RunMeta, RunState, Signal, ToolOutcome, ToolSpec, Verdict,
+    RevealPaths, RunMeta, RunState, Signal, ToolCall, ToolOutcome, ToolSpec, Verdict,
 };
 
 pub trait Engine: Send + Sync {
@@ -143,8 +143,16 @@ pub(crate) async fn scrub_event<G: Engine>(
 ) -> Result<Event, HarnessError> {
     let mut event = event.clone();
     match &mut event {
-        Event::RunStarted { input, pin, .. } => {
+        Event::RunStarted {
+            input, pin, stored, ..
+        } => {
             messages(guard, &mut input.messages).await?;
+            if let Some(stored) = stored {
+                tool_call(guard, &mut stored.call).await?;
+                for tag in &mut stored.tags {
+                    slot(guard, &mut tag.value).await?;
+                }
+            }
             slot(guard, &mut pin.instructions).await?;
             for text in pin.texts.iter_mut() {
                 slot(guard, text).await?;
@@ -332,10 +340,14 @@ async fn one_message<G: Engine>(guard: &G, message: &mut Message) -> Result<(), 
         slot_opt(guard, &mut part.reference).await?;
     }
     for call in &mut message.tool_calls {
-        guard.value(&mut call.arguments).await?;
-        slot_opt(guard, &mut call.invalid).await?;
+        tool_call(guard, call).await?;
     }
     Ok(())
+}
+
+async fn tool_call<G: Engine>(guard: &G, call: &mut ToolCall) -> Result<(), HarnessError> {
+    guard.value(&mut call.arguments).await?;
+    slot_opt(guard, &mut call.invalid).await
 }
 
 async fn outcome_text<G: Engine>(guard: &G, outcome: &mut ToolOutcome) -> Result<(), HarnessError> {
@@ -655,11 +667,37 @@ mod tests {
             },
             parent: None,
             tainted: false,
+            stored: Some(Box::new(crate::StoredCall {
+                call: ToolCall {
+                    id: crate::CallId::new("c1"),
+                    name: "send".into(),
+                    arguments: serde_json::json!({"to": "ada@b.ch"}),
+                    invalid: Some("bad ada@b.ch".into()),
+                },
+                tags: vec![crate::Tag {
+                    key: "action_summary".into(),
+                    value: "Mail ada@b.ch".into(),
+                }],
+            })),
         };
-        let Event::RunStarted { pin, .. } = ready(scrub_event(&MaskEngine, &started)).unwrap()
+        let Event::RunStarted { pin, stored, .. } =
+            ready(scrub_event(&MaskEngine, &started)).unwrap()
         else {
             panic!("expected RunStarted");
         };
+        let stored = stored.expect("the stored call");
+        assert_eq!(
+            (
+                &stored.call.arguments,
+                stored.call.invalid.as_deref(),
+                stored.tags[0].value.as_str()
+            ),
+            (
+                &serde_json::json!({"to": "[masked]"}),
+                Some("bad [masked]"),
+                "Mail [masked]"
+            )
+        );
         assert_eq!(pin.meta.owner.as_deref(), Some("[masked]"));
         assert_eq!(pin.meta.tenant.as_deref(), Some("tenant-[masked]"));
         assert_eq!(

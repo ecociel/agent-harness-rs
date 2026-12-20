@@ -39,7 +39,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             Lookup::Cancelled => return Ok(state),
             found => found,
         };
-        let hook = self.hooks.before_tool(&state, &call, found.spec()).await;
+        let hook = match &state.stored {
+            Some(stored) => Some(granted_by_person(&id, stored)),
+            None => self.hooks.before_tool(&state, &call, found.spec()).await,
+        };
         let event = match found.spec() {
             None => unresolved(&id, &call, hook),
             Some(_) => {
@@ -63,10 +66,14 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             Lookup::Cancelled => return Ok(state),
             found => found,
         };
-        let fresh = self
-            .hooks
-            .before_tool(&state, &first.call, found.spec())
-            .await;
+        let fresh = match state.stored {
+            Some(_) => None,
+            None => {
+                self.hooks
+                    .before_tool(&state, &first.call, found.spec())
+                    .await
+            }
+        };
         if found.spec().is_none() {
             let event = unresolved(&id, &first.call, fresh);
             return self.record_step(state, fence, event).await;
@@ -362,6 +369,18 @@ fn unresolved(id: &CallId, call: &ToolCall, hook: Option<Event>) -> Event {
             },
         ) => event,
         _ => denied(id, format!("unknown tool: {}", call.name)),
+    }
+}
+
+/// The ruling on a stored call: a person approved it before the run, so no
+/// hook rules on it again.
+fn granted_by_person(id: &CallId, stored: &StoredCall) -> Event {
+    Event::ToolGated {
+        call: id.clone(),
+        decision: Decision::Allow,
+        by: None,
+        tags: stored.tags.clone(),
+        arguments: None,
     }
 }
 

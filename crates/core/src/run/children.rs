@@ -26,7 +26,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             pin,
         };
         let outcome = {
-            let mut driven = std::pin::pin!(self.drive(&input, u32::MAX, cancel));
+            let start = started(&input, None);
+            let mut driven = std::pin::pin!(self.drive(child, &start, u32::MAX, cancel));
             std::future::poll_fn(|cx| {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     driven.as_mut().poll(cx)
@@ -54,14 +55,15 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     /// Resolves a user wait on `child`, records `ChildSteered`, then signals.
     ///
     /// Writes nothing when `child` is not this parent's child or has no matching
-    /// wait. Re-delivering the same signal is `Ok` and appends no second resolution.
+    /// wait, which is [`crate::ResolveError::NoSuchWait`]. Re-delivering the same
+    /// signal is `Ok` and appends no second resolution.
     pub async fn steer(
         &mut self,
         parent: &RunId,
         child: &RunId,
         message: &str,
         cancel: &CancelToken,
-    ) -> Result<RunState, crate::HarnessError> {
+    ) -> Result<RunState, crate::ResolveError> {
         self.require_child(parent, child).await?;
         let wait = self.steer_target(child, message).await?;
         let state = self
@@ -165,7 +167,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         &self,
         child: &RunId,
         message: &str,
-    ) -> Result<WaitId, crate::HarnessError> {
+    ) -> Result<WaitId, crate::ResolveError> {
         let signal = scrub::scrub_signal(&self.guard, Signal::value(message, None)).await?;
         let state = self.load(child).await?;
         if let Some(id) = state.waits.iter().find_map(|wait| match wait {
@@ -181,7 +183,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 Event::WaitResolved { wait, signal: prev } if prev == &signal => Some(wait.clone()),
                 _ => None,
             })
-            .ok_or(crate::HarnessError::StaleSignal)
+            .ok_or(crate::ResolveError::NoSuchWait)
     }
 
     /// Appends `ChildCompleted` to the parent at the parent's epoch. No claim.

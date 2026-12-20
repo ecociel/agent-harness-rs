@@ -27,11 +27,11 @@ mod wrap;
 pub use cancel::CancelToken;
 pub use compact::{CompactionPlan, Compactor, NoCompact};
 pub use delta::{Delta, DeltaKind, DeltaSink, Deltas};
-pub use error::{HarnessError, RevealError};
+pub use error::{HarnessError, ResolveError, RevealError};
 pub use event::{
     ChildTask, Completion, Decision, Event, HistoryEdit, ParentRef, Pin, Recorded, Recovery,
-    Resolution, RunInput, RunMeta, SCHEMA_VERSION, Signal, StopReason, Tag, Timestamp, ToolTexts,
-    Verdict, Wait, WaitId,
+    Resolution, RunInput, RunMeta, SCHEMA_VERSION, Signal, StopReason, StoredCall, Tag, Timestamp,
+    ToolTexts, Verdict, Wait, WaitId,
 };
 pub use fold::{
     CallState, ChildState, FoldError, PendingModel, PendingRetry, RepeatStreak, ResolvedWait,
@@ -48,7 +48,7 @@ pub use model::{
 };
 pub use next::{Step, next};
 pub use request::{Params, RequestHash, RequestRecord, Splice, requests};
-pub use run::{Agent, Clock, Input, Outcome, START_BACKGROUND};
+pub use run::{Agent, Clock, Input, Outcome, START_BACKGROUND, resolve};
 pub use scrub::{Engine, NoopEngine, TextStream};
 pub use sink::{EventSink, SinkFuture, observe};
 pub use state::{EDGES, EventKind, State, legal};

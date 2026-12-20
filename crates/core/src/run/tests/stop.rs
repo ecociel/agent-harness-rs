@@ -228,7 +228,7 @@ fn stop_ends_a_parked_run_once_and_closes_its_wait() {
         Signal::approved(None),
         &CancelToken::new(),
     ));
-    assert!(matches!(late, Err(HarnessError::StaleSignal)), "{late:?}");
+    assert!(matches!(late, Err(ResolveError::NoSuchWait)), "{late:?}");
     assert_eq!((&again, &driven), (&state, &state));
     assert_eq!(
         (log_of(&worker, &input.run), hits.load(Ordering::SeqCst)),
@@ -248,7 +248,10 @@ fn stop_settles_the_calls_a_dead_worker_left_open_as_unknown() {
         HookList::new(),
     );
     die_mid_call(worker.run(&batch, &CancelToken::new()));
-    let Outcome::Budget(_) = ready(worker.drive(&batch, 2, &CancelToken::new())).unwrap() else {
+    let start = started(&batch, None);
+    let Outcome::Budget(_) =
+        ready(worker.drive(&batch.run, &start, 2, &CancelToken::new())).unwrap()
+    else {
         panic!("the takeover did not stop at its step budget");
     };
     let state = ready(worker.stop(&batch.run, StopReason::Failed, Some(detail))).unwrap();
@@ -384,7 +387,7 @@ fn refuse_journals_a_failed_run_and_calls_no_model() {
     let state = ready(worker.refuse(&input, StopReason::Failed, Some(detail))).unwrap();
     let log = log_of(&worker, &input.run);
     let [stopping, ended] = ending(StopReason::Failed, detail);
-    assert_eq!(log, [started(&input), stopping, ended]);
+    assert_eq!(log, [started(&input, None), stopping, ended]);
     assert_eq!(
         (state.state, state.stop_detail.as_deref()),
         (State::Failed, Some(detail))

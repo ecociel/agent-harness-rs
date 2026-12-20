@@ -27,7 +27,7 @@ pub use local::Local;
 pub use scenario::{Mechanism, Reply, Scenario, ToolFake};
 pub use suite::{Regression, SuiteReport, evaluate_suite};
 
-use ecociel_agent_core::{HarnessError, Recorded, RunId, RunState};
+use ecociel_agent_core::{HarnessError, Recorded, ResolveError, RunId, RunState};
 
 /// What a target left behind: the run's journal and the state its runner holds.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +65,9 @@ pub enum PlayError {
     Scenario(String),
     #[error(transparent)]
     Harness(#[from] HarnessError),
+    /// A scripted signal resolved no wait.
+    #[error(transparent)]
+    Resolve(#[from] ResolveError),
 }
 
 /// Runs a scenario. A host implements this over its own runner and journal.

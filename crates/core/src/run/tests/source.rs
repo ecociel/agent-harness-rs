@@ -754,7 +754,7 @@ fn a_call_rerun_after_a_crash_sees_its_new_ruling_and_keeps_its_approval() {
     let mut worker = agent(&shelf, CrashJournal::after(done_at - 1));
     assert!(matches!(
         drive(&mut worker),
-        Err(HarnessError::Unavailable(_))
+        Err(ResolveError::Harness(HarnessError::Unavailable(_)))
     ));
     let first_tags = last_tags(&log_of(&worker, &case.run), "c1");
     worker.journal.clear();

@@ -76,6 +76,7 @@ fn log_events() -> Vec<Event> {
         pin: pin.clone(),
         parent: None,
         tainted: false,
+        stored: None,
     };
     let first = Recorded {
         schema: SCHEMA_VERSION,

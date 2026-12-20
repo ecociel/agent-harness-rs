@@ -719,7 +719,7 @@ fn a_fired_token_stops_a_run_that_has_not_started_or_waits_for_approval() {
     let [stopping, ended] = stop("space archived");
     assert_eq!(
         events(&log_of(&worker, &fresh.run)),
-        [started(&fresh), stopping.clone(), ended.clone()]
+        [started(&fresh, None), stopping.clone(), ended.clone()]
     );
     assert_eq!(
         (state.state, worker.model.requests().len()),
@@ -763,7 +763,7 @@ fn cancel_to_end<J: Journal>(
             Outcome::Parked(state) => {
                 let wait = state.waits[0].id().clone();
                 let answer = Signal::value("outcome unknown", None);
-                ready(worker.resolve_wait(&input.run, &wait, answer))?;
+                ready(worker.resolve_wait(&input.run, &wait, answer)).map_err(harness)?;
             }
             Outcome::Budget(state) => panic!("step budget at {:?}", state.state),
         }

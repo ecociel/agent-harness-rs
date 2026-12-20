@@ -2,7 +2,7 @@
 //!
 //! A run outcome such as a stop reason or an open wait is data, not an error.
 
-use crate::{Epoch, Seq, State};
+use crate::{Epoch, Seq, Signal, State};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -15,8 +15,6 @@ pub enum HarnessError {
     Fenced(Epoch),
     #[error("no such run")]
     NoSuchRun,
-    #[error("stale signal")]
-    StaleSignal,
     #[error("run is not a child of parent")]
     NotAChild,
     #[error("illegal transition from {from:?} on {event}")]
@@ -29,6 +27,19 @@ pub enum HarnessError {
     RequestMismatch(Seq),
     #[error("journal unavailable: {0}")]
     Unavailable(String),
+}
+
+/// Why a signal resolved no wait.
+#[derive(Debug, thiserror::Error)]
+pub enum ResolveError {
+    /// The run has no open wait with this id, and none resolved under it.
+    #[error("no such wait")]
+    NoSuchWait,
+    /// The wait resolved under another signal, `signal`, the latest one.
+    #[error("wait already resolved")]
+    AlreadyResolved { signal: Signal },
+    #[error(transparent)]
+    Harness(#[from] HarnessError),
 }
 
 /// A declared path could not be restored. The source text is not in this error.
@@ -50,7 +61,6 @@ mod tests {
             (HarnessError::Idempotency, "idempotency conflict"),
             (HarnessError::Fenced(Epoch::new(3)), "run fenced by epoch 3"),
             (HarnessError::NoSuchRun, "no such run"),
-            (HarnessError::StaleSignal, "stale signal"),
             (HarnessError::NotAChild, "run is not a child of parent"),
             (
                 HarnessError::IllegalTransition {
@@ -74,6 +84,22 @@ mod tests {
             ),
         ];
         for (err, want) in cases {
+            assert_eq!(err.to_string(), want);
+        }
+        let resolve = [
+            (ResolveError::NoSuchWait, "no such wait"),
+            (
+                ResolveError::AlreadyResolved {
+                    signal: Signal::expired(),
+                },
+                "wait already resolved",
+            ),
+            (
+                ResolveError::Harness(HarnessError::NoSuchRun),
+                "no such run",
+            ),
+        ];
+        for (err, want) in resolve {
             assert_eq!(err.to_string(), want);
         }
     }

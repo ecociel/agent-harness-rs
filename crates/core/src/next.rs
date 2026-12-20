@@ -58,6 +58,7 @@ impl Step {
 pub fn next(s: &RunState, now: Timestamp) -> Step {
     match s.state {
         State::Start => Step::Start,
+        State::Compose if s.stored.is_some() => Step::Close,
         State::Compose => compose(s, now),
         State::Model => Step::LoseModel,
         State::Gate => {
