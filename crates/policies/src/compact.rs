@@ -347,8 +347,8 @@ mod tests {
             arguments: json!({"q": "rust"}),
         };
         let plain = msg(Role::Assistant, "go", Vec::new());
-        let with = with_tools(msg(Role::Assistant, "go", Vec::new()), vec![call.clone()]);
-        assert!(estimate(&[with.clone()]) > estimate(&[plain]));
+        let with = with_tools(msg(Role::Assistant, "go", Vec::new()), vec![call]);
+        assert!(estimate(std::slice::from_ref(&with)) > estimate(&[plain]));
         let out = transcript(&[with]);
         assert!(out.contains("[tool_call search c1"));
         assert!(out.contains("rust"));
