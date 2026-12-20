@@ -7,7 +7,7 @@ The journal is the record of the run.
 `next` chooses the next `Step` from the folded state and a `Timestamp`.
 `fold` and `next` perform no IO.
 Async `Hooks` inspect `RunState` and return decisions that the runner appends to the journal.
-Replay reads the journal and calls no hooks, no model, and no tools.
+Replay reads the journal and calls no hooks, no model, no tools, and no tool source.
 
 `MemJournal` keeps the record in memory.
 Implement `Journal` when the record must outlive the process.
@@ -32,12 +32,14 @@ This workspace includes no database driver, no HTTP client, and no async runtime
 - A provider that cannot read a tool call's arguments sets `ToolCall::invalid` and keeps the raw text in `arguments`. The run never gates or runs that call. It settles as `Failed`, and the model reads the error in the next request.
 - `Event::CompletionDelivered` appends finished child output into a resumed parent's history.
 - Consecutive `Effect::Read` tool calls run concurrently and record `ToolStarted` and `ToolDone` in batch order.
+- `Agent::with_tools` takes a `ToolSource`. The runner asks it for the tools to advertise before every model call, and resolves each call by name when it gates the call and again when it runs it, so tools may appear or vanish mid-run. `resolve` may answer a name that step did not advertise. A name it does not resolve is denied with `unknown tool: <name>` and never runs. A source error ends the run `Failed`, with the error as the detail. `ToolRegistry` is a fixed source. Each `ModelStarted` records the advertised tools when they change, so a tool that appears mid-run is on the record of the call that first offered it.
+- `Tool::call` gets a `ToolCtx`: the run, the call as journaled, the idempotency key, the tags of the gate ruling, and the waits that held the call with the signals that resolved them, such as the approval that let it run. It returns a `ToolOutput`. Its `meta` is host data, such as where a large result was stored. It is journaled on `ToolOutcome::Ok` through the guard and never reaches the model.
 
 ## Workspace crates
 
 | Crate | Purpose | Dependencies beyond workspace crates |
 |---|---|---|
-| `ecociel-agent-core` | Pure state machine, `Agent`, `resolve_wait`, `stop`, `refuse`, `CancelToken`, streamed `Delta`s, async `Hooks`, typed `Resolution` and `Signal`, `RunMeta`, `ResponseFormat`, `CompletionDelivered`, parallel `Effect::Read` batches, IO traits, `MemJournal`, `NoopEngine`, `NoCompact`, and `conformance` | `serde`, `serde_json`, `thiserror` |
+| `ecociel-agent-core` | Pure state machine, `Agent`, `ToolSource`, `resolve_wait`, `stop`, `refuse`, `CancelToken`, streamed `Delta`s, async `Hooks`, typed `Resolution` and `Signal`, `RunMeta`, `ResponseFormat`, `CompletionDelivered`, parallel `Effect::Read` batches, IO traits, `MemJournal`, `NoopEngine`, `NoCompact`, and `conformance` | `serde`, `serde_json`, `thiserror` |
 | `ecociel-agent-policies` | `DefaultRecover`, `SlidingCompactor`, `AllowRegistered`, `DenyTainted`, `RequireApproval`, `ValidateToolArgs`, `ValidateOutputSchema`, `validate_json`, and `default_hooks` | `serde_json` |
 | `ecociel-agent-redact` | Universal and Swiss `Rules`, fuzzy `Finders`, `Pseudonymizer`, streaming `Ring`, `Vault`, and `reveal_text` | `aho-corasick`, `hmac`, `regex`, `serde_json`, `sha2`, `thiserror` |
 | `ecociel-agent-anthropic` | `Anthropic` Messages API provider over a host `Transport` | `base64`, `serde_json` |

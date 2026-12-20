@@ -4,6 +4,7 @@
 //! Calling a registered tool with no hooks fails closed.
 //! Adding a custom `Hooks` implementation allows the tool while `NoopEngine` leaves payloads raw.
 //! Plugging a custom `Engine` via `with_guard` masks secrets without enabling the `redact` feature.
+//! A custom `ToolSource` offers a tool from the step after another tool connected it.
 //!
 //! Run `cargo run --no-default-features --example bare_core`.
 
@@ -12,12 +13,13 @@ mod support;
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ecociel_agent_harness::{
     Agent, CancelToken, Decision, Effect, Engine, Event, Gate, HarnessError, HookFuture, Hooks,
     Journal, MemJournal, Outcome, Recorded, RevealError, RevealPaths, Risk, RunState, Seq, Tool,
-    ToolCall, ToolCtx, ToolFuture, ToolOutcome, ToolRegistry, hook_ready, tool::ToolSpec,
+    ToolCall, ToolCtx, ToolError, ToolFuture, ToolOutcome, ToolRegistry, ToolSource, hook_ready,
+    tool::ToolSpec,
 };
 use serde_json::Value;
 
@@ -25,6 +27,7 @@ fn main() {
     fail_closed_without_hooks();
     allow_hook_with_noop_engine();
     custom_engine_masks_secret();
+    source_adds_a_tool_mid_run();
 }
 
 fn fail_closed_without_hooks() {
@@ -130,6 +133,114 @@ fn custom_engine_masks_secret() {
     assert!(serialized.contains("[masked]"));
 }
 
+fn source_adds_a_tool_mid_run() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let connected = Arc::new(AtomicBool::new(false));
+    let source = Connectable {
+        connect: Arc::new(Connect(connected.clone())),
+        echo: Arc::new(Echo::new(hits.clone())),
+        connected,
+    };
+    let mut agent = Agent::new(
+        MemJournal::new(),
+        support::Script::new(vec![
+            Ok(support::tool_call("c1", "connect", serde_json::json!({}))),
+            Ok(support::tool_call(
+                "c2",
+                "echo",
+                serde_json::json!({"text": "hi"}),
+            )),
+            Ok(support::reply("done")),
+        ]),
+        support::Fixed,
+    )
+    .with_tools(source)
+    .with_hook("allow_echo", AllowEcho);
+
+    let input = support::input("bare-source", "connect, then echo");
+    let Outcome::Done(_) = support::poll(agent.run(&input, &CancelToken::new())).unwrap() else {
+        panic!("run did not finish");
+    };
+    let advertised: Vec<Vec<String>> = agent
+        .model()
+        .requests()
+        .iter()
+        .map(|request| request.tools.iter().map(|t| t.name.clone()).collect())
+        .collect();
+
+    println!("part4 advertised {advertised:?}");
+    assert_eq!(
+        advertised,
+        [
+            vec!["connect"],
+            vec!["connect", "echo"],
+            vec!["connect", "echo"]
+        ]
+    );
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+}
+
+/// Offers `echo` once `connect` has run, as a host offers a connector's
+/// tools after a person connects it.
+struct Connectable {
+    connect: Arc<dyn Tool>,
+    echo: Arc<dyn Tool>,
+    connected: Arc<AtomicBool>,
+}
+
+impl Connectable {
+    fn offered(&self) -> Vec<&Arc<dyn Tool>> {
+        let mut tools = vec![&self.connect];
+        if self.connected.load(Ordering::SeqCst) {
+            tools.push(&self.echo);
+        }
+        tools
+    }
+}
+
+impl ToolSource for Connectable {
+    fn specs<'a>(&'a self, _: &'a RunState) -> ToolFuture<'a, Result<Vec<ToolSpec>, ToolError>> {
+        let specs = self.offered().iter().map(|t| t.spec().clone()).collect();
+        Box::pin(std::future::ready(Ok(specs)))
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        _: &'a RunState,
+        name: &'a str,
+    ) -> ToolFuture<'a, Result<Option<Arc<dyn Tool>>, ToolError>> {
+        let tool = self
+            .offered()
+            .into_iter()
+            .find(|t| t.spec().name == name)
+            .cloned();
+        Box::pin(std::future::ready(Ok(tool)))
+    }
+}
+
+struct Connect(Arc<AtomicBool>);
+
+static CONNECT: std::sync::LazyLock<ToolSpec> = std::sync::LazyLock::new(|| ToolSpec {
+    name: "connect".into(),
+    description: "Connect the echo service.".into(),
+    parameters: None,
+    risk: Risk::Write,
+    effect: Effect::Idempotent,
+    reveal: RevealPaths::default(),
+    untrusted: false,
+});
+
+impl Tool for Connect {
+    fn spec(&self) -> &ToolSpec {
+        &CONNECT
+    }
+
+    fn call<'a>(&'a self, _: ToolCtx<'a>, _: &'a Value) -> ToolFuture<'a> {
+        self.0.store(true, Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok("connected".into())))
+    }
+}
+
 fn echo_tools(hits: &Arc<AtomicUsize>) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     tools.add(Box::new(Echo::new(hits.clone()))).unwrap();
@@ -166,7 +277,7 @@ impl Hooks for AllowEcho {
         call: &'a ToolCall,
         _: Option<&'a ToolSpec>,
     ) -> HookFuture<'a, Option<Gate>> {
-        hook_ready((call.name == "echo").then(Gate::allow))
+        hook_ready(matches!(call.name.as_str(), "echo" | "connect").then(Gate::allow))
     }
 }
 

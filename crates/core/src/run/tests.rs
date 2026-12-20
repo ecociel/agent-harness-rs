@@ -4870,4 +4870,5 @@ fn a_float_in_exponent_form_rebuilds_after_jsonb() {
 }
 
 mod cancel;
+mod source;
 mod stop;
