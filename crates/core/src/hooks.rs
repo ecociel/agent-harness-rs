@@ -92,8 +92,8 @@ pub trait Hooks: Send + Sync {
         hook_ready(None)
     }
 
-    /// Mutates the request in place. The runner journals the final request
-    /// on `ModelStarted`, not a separate hook event.
+    /// Mutates the request in place. `ModelStarted` journals the changes in
+    /// its [`crate::RequestRecord`], not a separate hook event.
     fn before_model<'a>(
         &'a self,
         _state: &'a RunState,

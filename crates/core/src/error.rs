@@ -25,6 +25,8 @@ pub enum HarnessError {
     Decode(String),
     #[error("redaction failed")]
     Redaction,
+    #[error("request at seq {0} does not match its record")]
+    RequestMismatch(Seq),
     #[error("journal unavailable: {0}")]
     Unavailable(String),
 }
@@ -62,6 +64,10 @@ mod tests {
                 "journal decode failed: unknown kind",
             ),
             (HarnessError::Redaction, "redaction failed"),
+            (
+                HarnessError::RequestMismatch(Seq::new(5)),
+                "request at seq 5 does not match its record",
+            ),
             (
                 HarnessError::Unavailable("timeout".into()),
                 "journal unavailable: timeout",

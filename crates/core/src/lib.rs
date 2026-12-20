@@ -12,6 +12,7 @@ mod journaltest;
 mod lineage;
 mod model;
 mod next;
+mod request;
 mod run;
 mod scrub;
 mod sink;
@@ -44,6 +45,7 @@ pub use model::{
     Request, Response, ResponseFormat, Role, ToolCall, ToolSpec, Usage,
 };
 pub use next::{Step, next};
+pub use request::{Params, RequestHash, RequestRecord, Splice, requests};
 pub use run::{Agent, Clock, Input, Outcome, START_BACKGROUND};
 pub use scrub::{Engine, NoopEngine, TextStream};
 pub use sink::{EventSink, SinkFuture, observe};

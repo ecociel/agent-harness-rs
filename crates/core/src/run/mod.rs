@@ -39,11 +39,11 @@ use crate::tool::{Effect, Risk, ToolSpec};
 use crate::wake::{NoopWaker, Waker};
 use crate::{
     CallId, ChildKey, ChildTask, CompactionPlan, Completion, Decision, DeltaSink, Deltas, Epoch,
-    ErrorClass, Event, EventKind, EventSink, HookList, Hooks, IdemKey, Journal, Message,
-    ModelContext, ModelProvider, NoCompact, Pin, Recorded, Recovery, Request, Role, RunId,
-    RunInput, RunMeta, RunState, Seq, Signal, Started, Step, StopReason, Timestamp, ToolCall,
-    ToolOutcome, ToolRegistry, Usage, Verdict, Wait, WaitId, child_id, fold, fold_one, legal, next,
-    observe, start_child,
+    ErrorClass, Event, EventKind, EventSink, HookList, Hooks, IdemKey, Journal, ModelContext,
+    ModelProvider, NoCompact, Pin, Recorded, Recovery, Request, Role, RunId, RunInput, RunMeta,
+    RunState, Seq, Signal, Started, Step, StopReason, Timestamp, ToolCall, ToolOutcome,
+    ToolRegistry, Usage, Verdict, Wait, WaitId, child_id, fold, fold_one, legal, next, observe,
+    start_child,
 };
 
 /// Builtin that starts a durable child. Enabled when `Pin.tools` has this key.
@@ -427,17 +427,14 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         }
         let mut request = self.request(&state, model);
         self.hooks.before_model(&state, &mut request).await;
-        if scrub::scrub_request(&self.guard, &mut request)
-            .await
-            .is_err()
-        {
+        let Ok(record) = scrub::record(&self.guard, &state, &mut request).await else {
             return Err(WriteError::Other(self.fail_redaction(state, epoch).await));
-        }
+        };
         let (turn, attempt) = turn_attempt(&state);
         let started = Event::ModelStarted {
             turn,
             attempt,
-            request: request.clone(),
+            request: record,
         };
         let key = step_key(&state.id, epoch, state.seq, EventKind::ModelStarted);
         let state = self
@@ -596,15 +593,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     }
 
     fn request(&self, state: &RunState, model: &str) -> Request {
-        let mut messages = Vec::new();
-        if let Some(pin) = state
-            .pin
-            .as_ref()
-            .filter(|pin| !pin.instructions.is_empty())
-        {
-            messages.push(message(Role::System, pin.instructions.clone()));
-        }
-        messages.extend(state.history.iter().cloned());
+        let messages = crate::request::base(state).map(Cow::into_owned).collect();
         let mut tools: Vec<_> = self.tools.specs().map(|spec| spec.model_spec()).collect();
         if background_enabled(state) {
             tools.push(background_spec().model_spec());
@@ -695,19 +684,6 @@ fn answer(state: &RunState) -> Option<String> {
         .rev()
         .find(|message| message.role == Role::Assistant && message.tool_calls.is_empty())
         .map(|message| message.content.clone())
-}
-
-fn message(role: Role, content: String) -> Message {
-    Message {
-        role,
-        content,
-        parts: Vec::new(),
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-        name: None,
-        source: None,
-        opaque: None,
-    }
 }
 
 mod children;

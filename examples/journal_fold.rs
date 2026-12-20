@@ -3,6 +3,8 @@
 //! `fold`, `fold_one`, `legal`, and `next` are pure functions in `ecociel-agent-core`.
 //! The same log rebuilds the same state, and the same state picks the same next step.
 //! A replay in `model` picks `lose_model` because no model result is recorded yet.
+//! `ModelStarted` records only what the log before it does not hold, and
+//! `requests` rebuilds the whole request from the log.
 //!
 //! Run `cargo run --no-default-features --example journal_fold`.
 
@@ -10,8 +12,9 @@
 mod support;
 
 use ecociel_agent_harness::{
-    Epoch, Event, IdemKey, Journal, MemJournal, Request, Role, RunId, RunInput, Seq, Step,
-    StopReason, Timestamp, Verdict, fold, fold_one, legal, next,
+    Epoch, Event, IdemKey, Journal, MemJournal, Recorded, Request, RequestRecord, Role, RunId,
+    RunInput, SCHEMA_VERSION, Seq, Step, StopReason, Timestamp, Verdict, fold, fold_one, legal,
+    next, requests,
 };
 
 fn main() {
@@ -54,30 +57,47 @@ fn main() {
     );
     assert_eq!(fold(&run, &log).unwrap(), state);
     assert!(matches!(next(&state, at), Step::End));
+
+    let (seq, request) = &requests(&run, &log).unwrap()[0];
+    assert_eq!(request.messages, [support::message(Role::User, "hi")]);
+    println!(
+        "{seq} rebuilt {} with {} message",
+        request.model,
+        request.messages.len()
+    );
 }
 
 fn log_events() -> Vec<Event> {
     let pin = support::pin();
-    vec![
-        Event::RunStarted {
-            input: RunInput {
-                messages: vec![support::message(Role::User, "hi")],
-            },
-            pin: pin.clone(),
-            parent: None,
-            tainted: false,
+    let started = Event::RunStarted {
+        input: RunInput {
+            messages: vec![support::message(Role::User, "hi")],
         },
+        pin: pin.clone(),
+        parent: None,
+        tainted: false,
+    };
+    let first = Recorded {
+        schema: SCHEMA_VERSION,
+        seq: Seq::new(1),
+        at: Timestamp::new(0),
+        event: started.clone(),
+    };
+    let request = Request {
+        model: pin.model.clone(),
+        messages: vec![support::message(Role::User, "hi")],
+        tools: Vec::new(),
+        max_tokens: None,
+        temperature: None,
+        response_format: None,
+    };
+    let sent_from = fold(&RunId::new("fold"), &[first]).unwrap();
+    vec![
+        started,
         Event::ModelStarted {
             turn: 1,
             attempt: 0,
-            request: Request {
-                model: pin.model.clone(),
-                messages: vec![support::message(Role::User, "hi")],
-                tools: Vec::new(),
-                max_tokens: None,
-                temperature: None,
-                response_format: None,
-            },
+            request: RequestRecord::new(&sent_from, &request),
         },
         Event::ModelDone {
             turn: 1,

@@ -8,8 +8,8 @@ use crate::testing::ScriptedProvider;
 use crate::tool::ToolSpec;
 use crate::{
     Effect, ErrorClass, FinishReason, Gate, HarnessError, HistoryEdit, HookFuture, Hooks, Journal,
-    MemJournal, ModelError, Part, PartKind, Recovery, Resolution, Response, ResponseFormat, Risk,
-    State, Tool, ToolError, Usage, hook_ready,
+    MemJournal, Message, ModelError, Part, PartKind, Recovery, Resolution, Response,
+    ResponseFormat, Risk, State, Tool, ToolError, Usage, hook_ready,
 };
 
 type TestAgent<J = MemJournal> = Agent<J, ScriptedProvider, Manual, NoopWaker, NoopEngine>;
@@ -255,6 +255,19 @@ impl Hooks for AlwaysAwait {
         _: Option<&'a ToolSpec>,
     ) -> HookFuture<'a, Option<Gate>> {
         hook_ready(Some(Gate::await_wait(self.0.clone())))
+    }
+}
+
+fn message(role: Role, content: String) -> Message {
+    Message {
+        role,
+        content,
+        parts: Vec::new(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        name: None,
+        source: None,
+        opaque: None,
     }
 }
 
@@ -1363,11 +1376,8 @@ fn resume_keeps_the_journaled_pin() {
     let state =
         ready(worker.signal(&first.run, &WaitId::new("user"), Signal::value("go", None))).unwrap();
     let log = ready(worker.journal.read(&first.run, Seq::new(0))).unwrap();
-    let started = log.iter().rev().find_map(|rec| match &rec.event {
-        Event::ModelStarted { request, .. } => Some(request),
-        _ => None,
-    });
-    let request = started.expect("model started after resume");
+    let requests = crate::requests(&first.run, &log).unwrap();
+    let (_, request) = requests.last().expect("model started after resume");
     assert_eq!(request.model, "m");
     assert!(
         request
@@ -1396,6 +1406,10 @@ fn a_crash_after_every_append_resumes_to_the_same_end() {
     let clean_in = input("sweep");
     let want = run_until_stop(&mut clean, &clean_in).unwrap();
     let want_log = ready(clean.journal.read(&clean_in.run, Seq::new(0))).unwrap();
+    assert_eq!(
+        sent_requests(&want_log, &clean_in.run),
+        clean.model.requests()
+    );
     let n = want_log.len();
     let once_cut = want_log
         .iter()
@@ -1428,6 +1442,7 @@ fn a_crash_after_every_append_resumes_to_the_same_end() {
         .with_hooks(await_hooks(wait.clone()));
         let case = input("sweep");
         let first = run_until_stop(&mut worker, &case);
+        let mut sent = worker.model.requests();
         let state = match first {
             Ok(state) => state,
             Err(HarnessError::Unavailable(_)) => {
@@ -1439,6 +1454,7 @@ fn a_crash_after_every_append_resumes_to_the_same_end() {
                 worker.tools = sweep_tools(&hits);
                 worker.hooks = await_hooks(wait.clone());
                 let state = run_until_stop(&mut worker, &case).expect("resume");
+                sent.extend(worker.model.requests());
                 assert!(
                     state.epoch > epoch,
                     "k={k}: epoch {:?} then {:?}",
@@ -1451,6 +1467,7 @@ fn a_crash_after_every_append_resumes_to_the_same_end() {
         };
         let log = ready(worker.journal.read(&case.run, Seq::new(0))).unwrap();
         fold(&case.run, &log).expect("fold after resume");
+        assert_eq!(sent_requests(&log, &case.run), sent, "k={k}");
         assert_eq!(hits.load(Ordering::Relaxed), 1, "k={k}");
         assert_eq!(
             (state.state, state.stop, answer(&state).as_deref()),
@@ -3159,11 +3176,8 @@ fn model_started_is_scrubbed_once_for_journal_and_provider() {
     };
     let seen = worker.model.requests();
     let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
-    let journaled = log.iter().find_map(|rec| match &rec.event {
-        Event::ModelStarted { request, .. } => Some(request),
-        _ => None,
-    });
-    let request = journaled.expect("model started");
+    let journaled = crate::requests(&input.run, &log).unwrap();
+    let (_, request) = journaled.first().expect("model started");
     assert_eq!(seen.len(), 1);
     assert_eq!(&seen[0], request);
     let user = request
@@ -3171,14 +3185,14 @@ fn model_started_is_scrubbed_once_for_journal_and_provider() {
         .iter()
         .find(|message| message.role == Role::User)
         .expect("user message");
-    assert_eq!(user.content.matches('|').count(), 2);
+    assert_eq!(user.content.matches('|').count(), 1);
     assert!(user.parts.iter().all(|part| part.bytes.is_empty()));
     assert_eq!(
         user.parts[0]
             .text
             .as_deref()
             .map(|text| text.matches('|').count()),
-        Some(2)
+        Some(1)
     );
     assert!(state.history[0].parts[0].bytes.is_empty());
 }
@@ -4734,4 +4748,333 @@ fn a_wrapping_provider_rewrites_what_its_inner_provider_streams() {
     );
     ready(quiet.run(&input)).unwrap();
     assert!(!quiet.model.0.contexts()[0].deltas.is_active());
+}
+
+fn sent_requests(log: &[Recorded], run: &RunId) -> Vec<Request> {
+    crate::requests(run, log)
+        .unwrap()
+        .into_iter()
+        .map(|(_, request)| request)
+        .collect()
+}
+
+fn records(log: &[Recorded]) -> Vec<&crate::RequestRecord> {
+    log.iter()
+        .filter_map(|rec| match &rec.event {
+            Event::ModelStarted { request, .. } => Some(request),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ping_tools() -> ToolRegistry {
+    let mut tools = ToolRegistry::new();
+    tools.add(Box::new(Ping)).unwrap();
+    tools
+}
+
+#[test]
+fn a_twenty_call_run_journals_each_model_started_at_the_same_size() {
+    let mut input = input("twenty");
+    input.pin.instructions = "policy ".repeat(1_000);
+    input.pin.max_turns = 25;
+    let step = |i: usize| {
+        let mut reply = call(&format!("c{i}"), "ping");
+        reply.text = "step ".repeat(400);
+        Ok(reply)
+    };
+    let mut replies: Vec<_> = (1..20).map(step).collect();
+    replies.push(Ok(text("done")));
+    let mut worker = agent(replies, ping_tools(), HookList::new());
+    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+        panic!("twenty-call run did not finish");
+    };
+    let log = journal_of(&worker, &input.run);
+    let sent = worker.model.requests();
+    assert_eq!(sent_requests(&log, &input.run), sent);
+
+    let sizes: Vec<usize> = log
+        .iter()
+        .filter(|rec| matches!(rec.event, Event::ModelStarted { .. }))
+        .map(|rec| serde_json::to_string(rec).unwrap().len())
+        .collect();
+    assert_eq!(sizes.len(), 20);
+    let later = &sizes[1..];
+    let (low, high) = (later.iter().min().unwrap(), later.iter().max().unwrap());
+    assert!(high - low <= 2 && *high < 200, "{sizes:?}");
+    let last = serde_json::to_string(&sent[19]).unwrap().len();
+    assert!(last > 40_000, "{last}");
+}
+
+/// Changes every request: amends the system message, adds a memory line
+/// after it and a reminder at the end. The second call also sets a
+/// temperature and drops `grep`.
+struct Amend;
+
+impl Hooks for Amend {
+    fn before_model<'a>(
+        &'a self,
+        state: &'a RunState,
+        request: &'a mut Request,
+    ) -> HookFuture<'a, ()> {
+        request.messages[0].content.push_str(" today");
+        let memory = message(Role::User, "memory: tea".into());
+        request.messages.insert(1, memory);
+        request
+            .messages
+            .push(message(Role::User, "reminder".into()));
+        if state.turn == 1 {
+            request.temperature = Some(0.25);
+            request.tools.retain(|tool| tool.name != "grep");
+        }
+        hook_ready(())
+    }
+}
+
+/// Records the request every earlier hook made.
+#[derive(Clone, Default)]
+struct Witness(Arc<Mutex<Vec<Request>>>);
+
+impl Hooks for Witness {
+    fn before_model<'a>(&'a self, _: &'a RunState, request: &'a mut Request) -> HookFuture<'a, ()> {
+        self.0.lock().unwrap().push(request.clone());
+        hook_ready(())
+    }
+}
+
+/// Folds the first three history entries into one summary, once.
+struct Summarize;
+
+impl crate::Compactor for Summarize {
+    fn plan(&self, state: &RunState, _: bool) -> Option<CompactionPlan> {
+        let done = state
+            .history
+            .iter()
+            .any(|m| m.source.as_deref() == Some("compact"));
+        (!done && state.history.len() >= 5).then(|| CompactionPlan {
+            from: 0,
+            to: 3,
+            request: Request {
+                model: "m".into(),
+                messages: state.history[..3].to_vec(),
+                tools: Vec::new(),
+                max_tokens: None,
+                temperature: None,
+                response_format: None,
+            },
+        })
+    }
+
+    fn summarize<'a>(
+        &'a self,
+        _: &'a ModelContext,
+        _: Request,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Response, ModelError>> + Send + 'a>> {
+        Box::pin(std::future::ready(Ok(text("summary"))))
+    }
+}
+
+#[test]
+fn compaction_and_before_model_edits_rebuild_to_the_request_the_hooks_made() {
+    let mut input = input("amend");
+    input.pin.instructions = "be brief".into();
+    let witness = Witness::default();
+    let mut hooks = HookList::new();
+    hooks.push("amend", Amend);
+    hooks.push("witness", witness.clone());
+    let mut tools = ping_tools();
+    tools
+        .add(Box::new(Once(Arc::new(AtomicUsize::new(0)))))
+        .unwrap();
+    let mut odd = call("c3", "ping");
+    odd.tool_calls[0].arguments = serde_json::json!({"x": 985.6906946328695});
+    let replies = vec![
+        Ok(call("c1", "ping")),
+        Ok(call("c2", "ping")),
+        Ok(odd),
+        Ok(text("done")),
+    ];
+    let mut worker = agent(replies, tools, hooks).with_compactor(Summarize);
+    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+        panic!("amended run did not finish");
+    };
+    let log = journal_of(&worker, &input.run);
+    let rebuilt = sent_requests(&log, &input.run);
+    assert_eq!(rebuilt, worker.model.requests());
+    assert_eq!(rebuilt, *witness.0.lock().unwrap());
+
+    let compacted = log
+        .iter()
+        .position(
+            |rec| matches!(&rec.event, Event::HistoryEdited { hook, .. } if hook == "compact"),
+        )
+        .expect("compaction journaled");
+    assert_eq!(records(&log[compacted..]).len(), 2);
+    assert_eq!(rebuilt[2].messages[2].content, "summary");
+
+    let records = records(&log);
+    let added: Vec<usize> = records
+        .iter()
+        .map(|r| r.edits.iter().map(|edit| edit.with.len()).sum())
+        .collect();
+    assert_eq!(added, [3, 3, 3, 3]);
+    let tools: Vec<Option<Vec<&str>>> = records
+        .iter()
+        .map(|r| {
+            r.tools
+                .as_ref()
+                .map(|tools| tools.iter().map(|tool| tool.name.as_str()).collect())
+        })
+        .collect();
+    assert_eq!(
+        tools,
+        [
+            Some(vec!["ping", "grep"]),
+            Some(vec!["ping"]),
+            Some(vec!["ping", "grep"]),
+            None
+        ]
+    );
+    let temperatures: Vec<Option<f64>> = records
+        .iter()
+        .map(|r| r.params.as_ref().and_then(|params| params.temperature))
+        .collect();
+    assert_eq!(temperatures, [None, Some(0.25), None, None]);
+}
+
+/// Appends `!` to every text it scrubs, so a second pass would show.
+struct Bang;
+
+impl Engine for Bang {
+    fn text<'a>(
+        &'a self,
+        input: &'a str,
+    ) -> impl Future<Output = Result<String, HarnessError>> + Send {
+        std::future::ready(Ok(format!("{input}!")))
+    }
+
+    fn value<'a>(
+        &'a self,
+        _: &'a mut serde_json::Value,
+    ) -> impl Future<Output = Result<(), HarnessError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn reveal<'a>(
+        &'a self,
+        _: &'a crate::RevealPaths,
+        args: &'a serde_json::Value,
+    ) -> impl Future<Output = Result<serde_json::Value, crate::RevealError>> + Send {
+        std::future::ready(Ok(args.clone()))
+    }
+}
+
+#[test]
+fn the_provider_gets_what_the_journal_rebuilds_with_each_text_guarded_once() {
+    let mut input = input("bang");
+    input.pin.instructions = "be brief".into();
+    let mut hooks = HookList::new();
+    hooks.push("amend", Amend);
+    let replies = vec![Ok(call("c1", "ping")), Ok(text("done"))];
+    let mut worker = agent(replies, ping_tools(), hooks).with_guard(Bang);
+    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+        panic!("guarded run did not finish");
+    };
+    let log = journal_of(&worker, &input.run);
+    let sent = worker.model.requests();
+    assert_eq!(sent_requests(&log, &input.run), sent);
+    let texts = |request: &Request| -> Vec<String> {
+        request
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect()
+    };
+    assert_eq!(
+        texts(&sent[0]),
+        ["be brief! today!", "memory: tea!", "hi!", "reminder!"]
+    );
+    assert_eq!(
+        texts(&sent[1]),
+        [
+            "be brief! today!",
+            "memory: tea!",
+            "hi!",
+            "!",
+            "pong!",
+            "reminder!"
+        ]
+    );
+    assert_eq!(sent[1].tools[0].description, "pong!");
+}
+
+#[test]
+fn an_edited_history_fails_the_next_request_rebuild() {
+    let input = input("edited");
+    let replies = vec![Ok(call("c1", "ping")), Ok(text("done"))];
+    let mut worker = agent(replies, ping_tools(), HookList::new());
+    ready(worker.run(&input)).unwrap();
+    let mut log = journal_of(&worker, &input.run);
+    assert_eq!(sent_requests(&log, &input.run), worker.model.requests());
+
+    let done = log
+        .iter()
+        .position(|rec| matches!(rec.event, Event::ToolDone { .. }))
+        .unwrap();
+    if let Event::ToolDone { outcome, .. } = &mut log[done].event {
+        *outcome = ToolOutcome::Ok {
+            content: "pwned".into(),
+        };
+    }
+    let next = log[done..]
+        .iter()
+        .find(|rec| matches!(rec.event, Event::ModelStarted { .. }))
+        .unwrap()
+        .seq;
+    assert!(matches!(
+        crate::requests(&input.run, &log),
+        Err(HarnessError::RequestMismatch(seq)) if seq == next
+    ));
+}
+
+fn requests_after_jsonb(arguments: serde_json::Value) -> (Vec<Request>, Vec<Request>) {
+    let input = input("jsonb");
+    let mut reply = call("c1", "ping");
+    reply.tool_calls[0].arguments = arguments;
+    let mut worker = agent(
+        vec![Ok(reply), Ok(text("done"))],
+        ping_tools(),
+        HookList::new(),
+    );
+    ready(worker.run(&input)).unwrap();
+    let log = crate::journal::through_jsonb(&journal_of(&worker, &input.run));
+    (sent_requests(&log, &input.run), worker.model.requests())
+}
+
+#[test]
+fn a_negative_zero_argument_rebuilds_after_jsonb() {
+    let (rebuilt, sent) = requests_after_jsonb(serde_json::json!({"x": -0.0}));
+    assert_eq!(rebuilt, sent);
+}
+
+#[test]
+fn arguments_with_keys_out_of_order_rebuild_after_jsonb() {
+    let (rebuilt, sent) =
+        requests_after_jsonb(serde_json::json!({"zeta": 1, "alpha": {"yy": 2, "b": 3}}));
+    assert_eq!(rebuilt, sent);
+}
+
+#[test]
+fn a_float_in_exponent_form_rebuilds_after_jsonb() {
+    let (rebuilt, sent) = requests_after_jsonb(serde_json::json!({"big": 1e17, "small": 1e-7}));
+    assert_eq!(rebuilt.len(), sent.len());
+    let args = &rebuilt[1]
+        .messages
+        .iter()
+        .find(|m| !m.tool_calls.is_empty())
+        .unwrap()
+        .tool_calls[0]
+        .arguments;
+    assert_eq!(args["big"].as_f64(), Some(1e17));
+    assert_eq!(args["small"].as_f64(), Some(1e-7));
 }
