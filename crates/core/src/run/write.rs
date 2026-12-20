@@ -112,7 +112,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                         for rec in &fresh {
                             state = fold_one(state, rec).map_err(WriteError::Other)?;
                         }
-                        emit(&mut self.sinks, &fresh).await;
+                        emit(&self.sinks, &state.id, &fresh).await;
                         return Ok(state);
                     }
                     return self
@@ -148,7 +148,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     }
 
     pub(super) async fn catch_up(
-        &mut self,
+        &self,
         mut state: RunState,
         after: Seq,
     ) -> Result<RunState, crate::HarnessError> {
@@ -156,7 +156,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         for rec in &fresh {
             state = fold_one(state, rec)?;
         }
-        emit(&mut self.sinks, &fresh).await;
+        emit(&self.sinks, &state.id, &fresh).await;
         Ok(state)
     }
 
@@ -324,13 +324,10 @@ pub(super) fn failure_batch(state: &RunState, failed: &[Event]) -> Vec<Event> {
     batch
 }
 
-pub(super) async fn emit(sinks: &mut [Box<dyn EventSink>], recorded: &[Recorded]) {
-    let mut refs: Vec<&mut dyn EventSink> = Vec::with_capacity(sinks.len());
-    for sink in sinks {
-        refs.push(sink.as_mut());
-    }
+pub(super) async fn emit(sinks: &[Box<dyn EventSink>], run: &RunId, recorded: &[Recorded]) {
+    let refs: Vec<&dyn EventSink> = sinks.iter().map(|sink| sink.as_ref()).collect();
     for rec in recorded {
-        observe(&mut refs, rec).await;
+        observe(&refs, run, rec).await;
     }
 }
 

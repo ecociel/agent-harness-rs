@@ -663,7 +663,7 @@ impl Hooks for FireAt {
 struct Watch(Arc<Mutex<Vec<(bool, Event)>>>, CancelToken);
 
 impl EventSink for Watch {
-    fn emit<'a>(&'a mut self, recorded: &'a Recorded) -> crate::SinkFuture<'a> {
+    fn emit<'a>(&'a self, _: &'a RunId, recorded: &'a Recorded) -> crate::SinkFuture<'a> {
         let fired = self.1.is_cancelled();
         self.0.lock().unwrap().push((fired, recorded.event.clone()));
         Box::pin(std::future::ready(Ok(())))
@@ -864,4 +864,82 @@ fn a_crash_around_the_cancel_resumes_to_the_same_stop() {
             assert_eq!(ran, usize::from(case != "model"), "{case} k={k}");
         }
     }
+}
+
+/// Asks to fold the first three entries, and every summary hits a rate limit
+/// that asks the runner to back off for a minute.
+struct RateLimited(Arc<AtomicUsize>);
+
+impl crate::Compactor for RateLimited {
+    fn plan(&self, state: &RunState, _: bool) -> Option<CompactionPlan> {
+        (state.history.len() >= 5).then(|| CompactionPlan {
+            from: 0,
+            to: 3,
+            request: Request {
+                model: "m".into(),
+                messages: state.history[..3].to_vec(),
+                tools: Vec::new(),
+                max_tokens: None,
+                temperature: None,
+                response_format: None,
+            },
+        })
+    }
+
+    fn summarize<'a>(
+        &'a self,
+        _: &'a ModelContext,
+        _: Request,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Response, ModelError>> + Send + 'a>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(Err(ModelError {
+            class: crate::ErrorClass::RateLimit,
+            retry_after: Some(Duration::from_secs(60)),
+            usage: Usage::default(),
+            message: "slow down".into(),
+        })))
+    }
+}
+
+/// A clock whose every sleep fires the token and never wakes.
+struct Asleep(CancelToken);
+
+impl Clock for Asleep {
+    fn now(&self) -> Timestamp {
+        Timestamp::new(0)
+    }
+
+    fn sleep_until(&self, _: Timestamp) -> impl Future<Output = ()> + Send {
+        self.0.cancel(Some("person spoke"));
+        std::future::pending()
+    }
+}
+
+#[test]
+fn a_token_fired_during_a_compaction_backoff_stops_the_run_without_waiting() {
+    let mut input = input("cancel-compact-backoff");
+    input.input.messages = (0..5)
+        .map(|i| message(Role::User, format!("m{i}")))
+        .collect();
+    let token = CancelToken::new();
+    let summaries = Arc::new(AtomicUsize::new(0));
+    let mut worker = Agent::new(
+        MemJournal::new(),
+        ScriptedProvider::new(vec![Ok(text("unused"))]),
+        Asleep(token.clone()),
+    )
+    .with_hooks(allow_hooks())
+    .with_compactor(RateLimited(summaries.clone()));
+    let Outcome::Done(state) = ready(worker.run(&input, &token)).unwrap() else {
+        panic!("a cancelled backoff did not end the run");
+    };
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    assert_eq!(events(&log[log.len() - 2..]), stop("person spoke"));
+    assert_eq!(state.stop, Some(StopReason::Cancelled));
+    assert!(
+        !log.iter()
+            .any(|rec| matches!(rec.event, Event::HistoryEdited { .. }))
+    );
+    assert_eq!(summaries.load(Ordering::SeqCst), 1);
+    assert_eq!(worker.model.remaining(), 1);
 }

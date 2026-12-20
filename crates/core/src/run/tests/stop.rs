@@ -369,15 +369,10 @@ fn stop_on_a_missing_run_writes_nothing() {
     let missing = RunId::new("missing");
     let err = ready(worker.stop(&missing, StopReason::Cancelled, None)).unwrap_err();
     assert!(
-        matches!(
-            err,
-            HarnessError::IllegalTransition {
-                from: State::Start,
-                event: "run_stopping",
-            }
-        ) && ready(worker.journal.read(&missing, Seq::new(0)))
-            .unwrap()
-            .is_empty()
+        matches!(err, HarnessError::NoSuchRun)
+            && ready(worker.journal.read(&missing, Seq::new(0)))
+                .unwrap()
+                .is_empty()
     );
 }
 
