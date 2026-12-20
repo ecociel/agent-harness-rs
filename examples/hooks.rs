@@ -2,7 +2,10 @@
 //!
 //! `default_hooks` installs `DefaultRecover`, `ValidateToolArgs`, `ValidateOutputSchema`,
 //! and `AllowRegistered` in the fallback tier.
-//! Primary hooks added with `with_hook` run first, and the first `Some` decision wins.
+//! Primary hooks added with `with_hook` run before fallbacks. `before_tool` and
+//! `check_output` merge every `Some` by precedence (Halt > Deny > ungranted Await >
+//! Allow or granted Await; Block > Revise > Accept), so a later validator can still
+//! beat an earlier Allow. Other decision hooks keep first-`Some`.
 //! `Gate::with_tag` attaches audit tags persisted on `Event::ToolGated`.
 //! `RequireApproval::risk_at_least` and `DenyTainted::risk_at_least` match tools by `spec.risk`.
 //! `ValidateToolArgs` rejects malformed arguments with a `policy=tool_schema` tag so the model retries.
@@ -191,8 +194,8 @@ fn main() {
     assert_eq!(lookup_hits.load(Ordering::Relaxed), 1);
     assert_eq!(deploy_hits.load(Ordering::Relaxed), 1);
     assert_eq!(fetch_hits.load(Ordering::Relaxed), 1);
-    assert_eq!(async_checks.load(Ordering::Relaxed), 1);
-    assert!(!shadowed_called.load(Ordering::Relaxed));
+    assert_eq!(async_checks.load(Ordering::Relaxed), 2);
+    assert!(shadowed_called.load(Ordering::Relaxed));
     assert!(done.tainted);
     assert_eq!(done.repairs, 1);
     assert_eq!(answer.content, r#"{"status":"ok","approved":true}"#);
