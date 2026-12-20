@@ -70,8 +70,8 @@ impl DefaultRecover {
         let fallbacks = pin.map(|pin| pin.fallback_models.as_slice()).unwrap_or(&[]);
         let n = state.model_attempts;
 
-        if let Some(current) = state.model_override.as_deref() {
-            return next_fallback(fallbacks, current);
+        if state.model_override.is_some() {
+            return next_fallback(fallbacks, state.fallback_index);
         }
 
         if n < attempts {
@@ -82,6 +82,7 @@ impl DefaultRecover {
         match fallbacks.first() {
             Some(model) => Recovery::Fallback {
                 model: model.clone(),
+                at: Some(0),
             },
             None => Recovery::GiveUp,
         }
@@ -163,13 +164,15 @@ fn jitter(run: &RunId, attempt: u32) -> u64 {
     h.wrapping_mul(0x100000001b3)
 }
 
-fn next_fallback(fallbacks: &[String], current: &str) -> Recovery {
-    let Some(i) = fallbacks.iter().position(|model| model == current) else {
+fn next_fallback(fallbacks: &[String], at: Option<u32>) -> Recovery {
+    let Some(i) = at else {
         return Recovery::GiveUp;
     };
-    match fallbacks.get(i.saturating_add(1)) {
+    let next = i.saturating_add(1);
+    match fallbacks.get(next as usize) {
         Some(model) => Recovery::Fallback {
             model: model.clone(),
+            at: Some(next),
         },
         None => Recovery::GiveUp,
     }
@@ -240,7 +243,8 @@ mod tests {
         assert_eq!(
             default_recover(&s, &err(ErrorClass::Transient, None)),
             Recovery::Fallback {
-                model: "backup".into()
+                model: "backup".into(),
+                at: Some(0),
             }
         );
     }
@@ -249,6 +253,34 @@ mod tests {
     fn a_failed_fallback_gives_up_when_the_list_ends() {
         let mut s = state(3);
         s.model_override = Some("backup".into());
+        s.fallback_index = Some(0);
+        assert_eq!(
+            default_recover(&s, &err(ErrorClass::Transient, None)),
+            Recovery::GiveUp
+        );
+    }
+
+    #[test]
+    fn duplicate_fallbacks_advance_by_index() {
+        let mut s = state(2);
+        s.pin.as_mut().unwrap().fallback_models = vec!["same".into(), "same".into()];
+        assert_eq!(
+            default_recover(&s, &err(ErrorClass::Transient, None)),
+            Recovery::Fallback {
+                model: "same".into(),
+                at: Some(0),
+            }
+        );
+        s.model_override = Some("same".into());
+        s.fallback_index = Some(0);
+        assert_eq!(
+            default_recover(&s, &err(ErrorClass::Transient, None)),
+            Recovery::Fallback {
+                model: "same".into(),
+                at: Some(1),
+            }
+        );
+        s.fallback_index = Some(1);
         assert_eq!(
             default_recover(&s, &err(ErrorClass::Transient, None)),
             Recovery::GiveUp

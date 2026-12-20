@@ -141,7 +141,7 @@ fn fallback_model_and_primary_override() {
     assert!(log.iter().any(|rec| matches!(
         &rec.event,
         Event::ModelFailed {
-            recovery: Recovery::Fallback { model },
+            recovery: Recovery::Fallback { model, .. },
             hook: Some(name),
             ..
         } if model == "backup" && name == "default_recover"

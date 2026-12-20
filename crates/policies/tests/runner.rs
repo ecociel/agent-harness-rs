@@ -371,7 +371,7 @@ fn a_long_history_compacts_once_at_the_turn_boundary() {
         .iter()
         .find(|rec| matches!(rec.event, Event::HistoryEdited { .. }))
         .unwrap();
-    let compact_idem = IdemKey::new(format!("{}:compact:0", input.run));
+    let compact_idem = IdemKey::new(format!("{}:compact:1", input.run));
     let stale = ready(worker.journal().append(
         &input.run,
         Seq::new(99),
@@ -590,6 +590,26 @@ fn context_length_does_not_retry() {
 }
 
 #[test]
+fn context_length_fails_when_compactor_cannot_plan() {
+    let input = long_chat("ctx-noplan", u64::MAX);
+    let mut worker = agent(
+        vec![
+            Err(fail(ErrorClass::ContextLength, None)),
+            Ok(text("never")),
+        ],
+        ToolRegistry::new(),
+        HookList::new(),
+    );
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("unplannable compact did not finish");
+    };
+    assert_eq!(
+        (state.stop, worker.model().remaining()),
+        (Some(StopReason::Failed), 1)
+    );
+}
+
+#[test]
 fn fallback_switches_then_clears_on_the_next_turn() {
     let mut input = input("retry-fb");
     input.pin.model = "main".into();
@@ -701,7 +721,7 @@ fn sliding_compactor_custom_prompt_keep_and_prefix_runs_end_to_end() {
         *contexts.lock().unwrap(),
         vec![ModelContext {
             run: Some(RunId::new("custom-compact")),
-            turn: 0,
+            turn: 1,
             attempt: 0,
             meta: input.pin.meta,
         }]

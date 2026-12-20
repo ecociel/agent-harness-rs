@@ -391,11 +391,23 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             state.turn.saturating_add(1)
         };
         let blocked = state.block_through.is_some_and(|b| b >= target_turn);
-        if !blocked
-            && (state.compact_now || opens_turn)
-            && let Some(plan) = self.compactor.plan(&state, state.compact_now)
-        {
-            return self.compact(state, epoch, plan).await;
+        if !blocked && (state.compact_now || opens_turn) {
+            match self.compactor.plan(&state, state.compact_now) {
+                Some(plan) => return self.compact(state, epoch, plan, target_turn).await,
+                None if state.compact_now => {
+                    return self
+                        .record_step(
+                            state,
+                            epoch,
+                            Event::RunStopping {
+                                reason: StopReason::Failed,
+                                hook: None,
+                            },
+                        )
+                        .await;
+                }
+                None => {}
+            }
         }
         if let Some(event) = self.hooks.context(&state, &state.history).await {
             return self.record_step(state, epoch, event).await;
@@ -446,6 +458,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         state: RunState,
         epoch: Epoch,
         mut plan: CompactionPlan,
+        target_turn: u32,
     ) -> Result<RunState, WriteError> {
         if scrub::scrub_request(&self.guard, &mut plan.request)
             .await
@@ -453,7 +466,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         {
             return Err(WriteError::Other(self.fail_redaction(state, epoch).await));
         }
-        let ctx = model_context(&state, state.turn, 0);
+        let ctx = model_context(&state, target_turn, 0);
         let response = match self.compactor.summarize(&ctx, plan.request).await {
             Ok(response) => response,
             Err(_) => {
@@ -477,7 +490,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             source: Some("compact".into()),
             usage: response.usage,
         };
-        let key = compact_key(&state.id, state.turn);
+        let key = compact_key(&state.id, target_turn);
         self.write_step(
             state,
             epoch,
