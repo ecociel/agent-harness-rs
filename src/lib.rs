@@ -21,6 +21,9 @@ pub use ecociel_agent_redact::{
 #[cfg(feature = "anthropic")]
 pub use ecociel_agent_anthropic as anthropic;
 
+#[cfg(feature = "openai")]
+pub use ecociel_agent_openai as openai;
+
 #[cfg(feature = "eval")]
 pub use ecociel_agent_eval as eval;
 

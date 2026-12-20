@@ -1,0 +1,13 @@
+[package]
+name = "ecociel-agent-openai"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OpenAI-compatible chat completions provider with streaming for ecociel-agent-harness"
+
+[dependencies]
+base64 = "0.22"
+ecociel-agent-core = { version = "0.3.0", path = "../core" }
+serde_json = "1"

@@ -99,8 +99,18 @@ dependencies = [
  "ecociel-agent-anthropic",
  "ecociel-agent-core",
  "ecociel-agent-eval",
+ "ecociel-agent-openai",
  "ecociel-agent-policies",
  "ecociel-agent-redact",
+ "serde_json",
+]
+
+[[package]]
+name = "ecociel-agent-openai"
+version = "0.3.0"
+dependencies = [
+ "base64",
+ "ecociel-agent-core",
  "serde_json",
 ]
 

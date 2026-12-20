@@ -1,0 +1,32 @@
+{
+  "model": "gpt-4o-mini",
+  "messages": [
+    {"role": "system", "content": "be brief"},
+    {"role": "system", "content": "<mcp_status>ok</mcp_status>"},
+    {"role": "user", "content": [
+      {"type": "text", "text": "look"},
+      {"type": "image_url", "image_url": {"url": "data:image/png;base64,UE5H"}},
+      {"type": "text", "text": "[document a.pdf]"}
+    ]},
+    {"role": "assistant", "content": "", "tool_calls": [
+      {"id": "c1", "type": "function", "function": {"name": "search", "arguments": "{\"q\":\"rust\"}"}},
+      {"id": "c2", "type": "function", "function": {"name": "search", "arguments": "{}"}}
+    ]},
+    {"role": "tool", "content": "found", "tool_call_id": "c1"},
+    {"role": "tool", "content": "invalid JSON in tool arguments: EOF", "tool_call_id": "c2"},
+    {"role": "user", "content": "thanks"}
+  ],
+  "tools": [
+    {"type": "function", "function": {"name": "search", "description": "web search",
+      "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}},
+    {"type": "function", "function": {"name": "now", "description": "the time",
+      "parameters": {"type": "object", "properties": {}}}}
+  ],
+  "tool_choice": "auto",
+  "stream": true,
+  "stream_options": {"include_usage": true},
+  "max_tokens": 256,
+  "temperature": 0.2,
+  "response_format": {"type": "json_schema", "json_schema": {"name": "answer",
+    "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}}}
+}

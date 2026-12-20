@@ -6,6 +6,7 @@ members = [
     "crates/policies",
     "crates/redact",
     "crates/anthropic",
+    "crates/openai",
     "crates/eval",
 ]
 
@@ -34,6 +35,7 @@ default = ["policies", "redact"]
 policies = ["dep:ecociel-agent-policies"]
 redact = ["dep:ecociel-agent-redact"]
 anthropic = ["dep:ecociel-agent-anthropic"]
+openai = ["dep:ecociel-agent-openai"]
 eval = ["dep:ecociel-agent-eval"]
 testing = ["ecociel-agent-core/testing"]
 
@@ -42,6 +44,7 @@ ecociel-agent-core = { version = "0.3.0", path = "crates/core" }
 ecociel-agent-policies = { version = "0.3.0", path = "crates/policies", optional = true }
 ecociel-agent-redact = { version = "0.3.0", path = "crates/redact", optional = true }
 ecociel-agent-anthropic = { version = "0.3.0", path = "crates/anthropic", optional = true }
+ecociel-agent-openai = { version = "0.3.0", path = "crates/openai", optional = true }
 ecociel-agent-eval = { version = "0.3.0", path = "crates/eval", optional = true }
 
 [dev-dependencies]
@@ -86,6 +89,10 @@ required-features = []
 [[example]]
 name = "one_turn"
 required-features = ["policies", "redact"]
+
+[[example]]
+name = "openai_stub"
+required-features = ["openai"]
 
 [[example]]
 name = "pseudonym"

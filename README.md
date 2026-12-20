@@ -25,6 +25,7 @@ This workspace includes no database driver, no HTTP client, and no async runtime
 - `Event::ModelDone` journals the provider's `FinishReason`. A `Length` reply ends the run `Truncated` and runs none of its tool calls. A `Refusal` or `ContentFilter` reply ends it `Refused`.
 - A streaming provider pushes reply text with `ctx.deltas.text` while `complete` runs. `Agent::with_delta_sink` hands each piece to the host as a `Delta` with run, turn, and attempt, before `ModelDone` is written. Deltas are not journaled.
 - The guard's `Engine::stream` redacts deltas. `NoopEngine` passes them through, `Rules` holds back a secret split across pieces, and an `Engine` without a stream withholds them.
+- A provider that cannot read a tool call's arguments sets `ToolCall::invalid` and keeps the raw text in `arguments`. The run never gates or runs that call. It settles as `Failed`, and the model reads the error in the next request.
 - `Event::CompletionDelivered` appends finished child output into a resumed parent's history.
 - Consecutive `Effect::Read` tool calls run concurrently and record `ToolStarted` and `ToolDone` in batch order.
 
@@ -36,6 +37,7 @@ This workspace includes no database driver, no HTTP client, and no async runtime
 | `ecociel-agent-policies` | `DefaultRecover`, `SlidingCompactor`, `AllowRegistered`, `DenyTainted`, `RequireApproval`, `ValidateToolArgs`, `ValidateOutputSchema`, `validate_json`, and `default_hooks` | `serde_json` |
 | `ecociel-agent-redact` | Universal and Swiss `Rules`, fuzzy `Finders`, `Pseudonymizer`, streaming `Ring`, `Vault`, and `reveal_text` | `aho-corasick`, `hmac`, `regex`, `serde_json`, `sha2`, `thiserror` |
 | `ecociel-agent-anthropic` | `Anthropic` Messages API provider over a host `Transport` | `base64`, `serde_json` |
+| `ecociel-agent-openai` | `OpenAi` chat completions provider with streaming over a host `Transport` and `Body` | `base64`, `serde_json` |
 | `ecociel-agent-eval` | Intent-based `Scenario`, `Check`, `grade`, `Grader`, `FnGrader`, `JsonFieldGrader`, `Target`, `Local`, `evaluate_with`, `evaluate_suite`, and `SuiteReport` | `serde`, `serde_json`, `thiserror` |
 | `ecociel-agent-harness` | Root facade that re-exports `ecociel-agent-core`, optional crates behind Cargo features, and `default_agent` | Workspace crates only |
 
@@ -52,6 +54,7 @@ Enabling a feature adds re-exports and helpers and never changes the behavior of
 | `policies` | Yes | `ecociel-agent-policies` (`DefaultRecover`, `SlidingCompactor`, `AllowRegistered`, `DenyTainted`, `RequireApproval`, `ValidateToolArgs`, `ValidateOutputSchema`, `validate_json`, `default_hooks`) |
 | `redact` | Yes | `ecociel-agent-redact` (`Rules`, `RuleSet`, `Finders`, `Pseudonymizer`, `Ring`, `Vault`, `MemVault`, `reveal_text`) |
 | `anthropic` | No | `ecociel-agent-anthropic` (`anthropic::Anthropic`, `anthropic::Transport`, `anthropic::classify`) |
+| `openai` | No | `ecociel-agent-openai` (`openai::OpenAi`, `openai::Transport`, `openai::Body`, `openai::RawReply`, `openai::classify`, `openai::build_body`) |
 | `eval` | No | `ecociel-agent-eval` (`eval::Scenario`, `eval::Check`, `eval::grade`, `eval::Grader`, `eval::FnGrader`, `eval::JsonFieldGrader`, `eval::Local`, `eval::evaluate`, `eval::evaluate_with`, `eval::evaluate_suite`, `eval::SuiteReport`, `eval::Regression`) |
 | `testing` | No | `ecociel-agent-core/testing` (`ScriptedProvider`) |
 
@@ -89,7 +92,7 @@ assert!(matches!(next(&folded, Timestamp::new(0)), Step::End));
 
 ## Examples
 
-All 15 runnable programs are indexed in [examples/README.md](https://github.com/ecociel/agent-harness-rs/blob/main/examples/README.md).
+All 16 runnable programs are indexed in [examples/README.md](https://github.com/ecociel/agent-harness-rs/blob/main/examples/README.md).
 Every example runs with no API key.
 
 Run either command to get started.
