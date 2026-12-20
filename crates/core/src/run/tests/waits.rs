@@ -245,7 +245,7 @@ fn a_tool_asks_for_a_sign_in_and_runs_again_once_the_person_signs_in() {
 
     let state = parked(&mut worker, &case);
     let wait = sign_in("c1");
-    assert_eq!(state.waits, [wait.clone()]);
+    assert_eq!(state.waits, std::slice::from_ref(&wait));
     assert_eq!(state.calls[0].tags, card());
     let log = log_of(&worker, &case.run);
     assert_eq!(
@@ -493,7 +493,10 @@ fn an_approved_call_that_needs_a_sign_in_runs_after_it_without_a_second_approval
         id: WaitId::new("ap-c1"),
         call: CallId::new("c1"),
     };
-    assert_eq!(parked(&mut worker, &case).waits, [approval.clone()]);
+    assert_eq!(
+        parked(&mut worker, &case).waits,
+        std::slice::from_ref(&approval)
+    );
     let state = ready(worker.signal(
         &case.run,
         approval.id(),
