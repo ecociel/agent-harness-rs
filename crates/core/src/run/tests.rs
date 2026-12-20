@@ -4838,3 +4838,45 @@ fn an_unreadable_call_in_history_rebuilds_exactly_and_an_edit_to_it_fails() {
         Err(HarnessError::RequestMismatch(seq)) if seq == next
     ));
 }
+
+fn requests_after_jsonb(arguments: serde_json::Value) -> (Vec<Request>, Vec<Request>) {
+    let input = input("jsonb");
+    let mut reply = call("c1", "ping");
+    reply.tool_calls[0].arguments = arguments;
+    let mut worker = agent(
+        vec![Ok(reply), Ok(text("done"))],
+        ping_tools(),
+        HookList::new(),
+    );
+    ready(worker.run(&input)).unwrap();
+    let log = crate::journal::through_jsonb(&journal_of(&worker, &input.run));
+    (sent_requests(&log, &input.run), worker.model.requests())
+}
+
+#[test]
+fn a_negative_zero_argument_rebuilds_after_jsonb() {
+    let (rebuilt, sent) = requests_after_jsonb(serde_json::json!({"x": -0.0}));
+    assert_eq!(rebuilt, sent);
+}
+
+#[test]
+fn arguments_with_keys_out_of_order_rebuild_after_jsonb() {
+    let (rebuilt, sent) =
+        requests_after_jsonb(serde_json::json!({"zeta": 1, "alpha": {"yy": 2, "b": 3}}));
+    assert_eq!(rebuilt, sent);
+}
+
+#[test]
+fn a_float_in_exponent_form_rebuilds_after_jsonb() {
+    let (rebuilt, sent) = requests_after_jsonb(serde_json::json!({"big": 1e17, "small": 1e-7}));
+    assert_eq!(rebuilt.len(), sent.len());
+    let args = &rebuilt[1]
+        .messages
+        .iter()
+        .find(|m| !m.tool_calls.is_empty())
+        .unwrap()
+        .tool_calls[0]
+        .arguments;
+    assert_eq!(args["big"].as_f64(), Some(1e17));
+    assert_eq!(args["small"].as_f64(), Some(1e-7));
+}
