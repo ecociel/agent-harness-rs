@@ -198,8 +198,11 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         max_steps: u32,
     ) -> Result<Outcome, crate::HarnessError> {
         let mut state = self.load(&input.run).await?;
+        let mut epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
         for _ in 0..max_steps {
-            let epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
+            if state.epoch > epoch {
+                epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
+            }
             let claim = Event::RunClaimed { epoch };
             if state.epoch < epoch && legal(state.state, &claim) {
                 match self.record_step(state, epoch, claim).await {
@@ -209,6 +212,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     }
                     Err(WriteError::Conflict(s, _)) => {
                         state = *s;
+                        epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
                         continue;
                     }
                     Err(err) => return Err(err.into_harness()),
