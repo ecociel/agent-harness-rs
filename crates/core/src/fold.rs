@@ -87,6 +87,8 @@ pub struct RunState {
     pub tainted: bool,
     /// Admission hooks have already run once for this journal.
     pub before_run_done: bool,
+    /// Non-compact `HistoryEdited` events in the current turn.
+    pub context_edits: u32,
     pub pending_user: Vec<String>,
 }
 
@@ -120,6 +122,7 @@ impl RunState {
             block_through: None,
             tainted: false,
             before_run_done: false,
+            context_edits: 0,
             pending_user: Vec::new(),
         }
     }
@@ -133,6 +136,12 @@ pub fn fold(id: &RunId, events: &[Recorded]) -> Result<RunState, FoldError> {
 /// Applies one recorded event. Rejects an event whose edge is not in `EDGES`,
 /// whose seq does not follow the state's, or whose destination is not in its row.
 pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> {
+    if rec.schema != crate::SCHEMA_VERSION {
+        return Err(HarnessError::Decode(format!(
+            "schema version {}",
+            rec.schema
+        )));
+    }
     let (from, kind) = (s.state, rec.event.kind());
     let event = kind.as_str();
     let illegal = move || HarnessError::IllegalTransition { from, event };
@@ -185,6 +194,8 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     s.turn.saturating_add(1)
                 };
                 s.block_through = Some(served);
+            } else {
+                s.context_edits = s.context_edits.saturating_add(1);
             }
             s.compact_now = false;
             State::Compose
@@ -204,6 +215,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 s.fallback_index = None;
                 s.model_attempts = 1;
                 s.compact_now = false;
+                s.context_edits = 0;
                 if s.block_through.is_some_and(|turn| s.turn > turn) {
                     s.block_through = None;
                 }
@@ -246,7 +258,14 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                         .map(|message| ToolOutcome::Failed { message }),
                 })
                 .collect();
-            match finish_stop(*finish) {
+            let stop = match finish {
+                FinishReason::Refusal | FinishReason::ContentFilter => Some(StopReason::Refused),
+                FinishReason::Length => Some(StopReason::Truncated),
+                FinishReason::Stop | FinishReason::ToolCalls => None,
+            };
+            match stop {
+                // A cut-off reply's calls may carry partial arguments, so none
+                // runs. Each is answered "skipped" to keep the history valid.
                 Some(reason) => {
                     s.stop = Some(reason);
                     s.waits.clear();
@@ -417,8 +436,13 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 (Wait::User { .. }, Resolution::Value { content }) => {
                     s.pending_user.push(content.clone());
                 }
+                (Wait::Timer { id, call, .. }, Resolution::Expired) => {
+                    if let Some(c) = call_mut(&mut s.calls, &call) {
+                        c.decision = Some(Decision::Allow);
+                        c.granted = Some(id);
+                    }
+                }
                 (Wait::User { .. }, Resolution::Expired | Resolution::Rejected { .. })
-                | (Wait::Timer { .. }, Resolution::Expired)
                 | (
                     Wait::Child { .. },
                     Resolution::Expired | Resolution::Value { .. } | Resolution::Rejected { .. },
@@ -452,11 +476,14 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             s.fallback_index = None;
             State::Closing
         }
-        Event::RunEnded { .. } => match s.stop {
-            Some(StopReason::Completed) => State::Done,
-            Some(StopReason::Failed) => State::Failed,
-            _ => State::Stopped,
-        },
+        Event::RunEnded { reason, .. } => {
+            s.stop = Some(*reason);
+            match reason {
+                StopReason::Completed => State::Done,
+                StopReason::Failed => State::Failed,
+                _ => State::Stopped,
+            }
+        }
         Event::ChildSpawned { child, key, .. } => {
             if let Some(existing) = s.children.get(child) {
                 if &existing.key != key {
@@ -561,16 +588,6 @@ fn track_repeat(s: &mut RunState, calls: &[ToolCall]) {
     }
 }
 
-/// A reply cut off at the token limit or refused ends the run. A cut-off
-/// reply's tool calls may carry partial arguments, so none of them runs.
-fn finish_stop(finish: FinishReason) -> Option<StopReason> {
-    match finish {
-        FinishReason::Length => Some(StopReason::Truncated),
-        FinishReason::Refusal | FinishReason::ContentFilter => Some(StopReason::Refused),
-        FinishReason::Stop | FinishReason::ToolCalls => None,
-    }
-}
-
 /// The only place a tool batch picks its next state.
 fn settle(s: &mut RunState) -> State {
     let open = || s.calls.iter().filter(|c| c.outcome.is_none());
@@ -653,9 +670,10 @@ pub(crate) mod tests {
         use State as S;
         let msg = |role, text: &str| message(role, text.into());
         let model = |attempt| Event::ModelStarted { turn: 1, attempt, request: RequestRecord::stub("m") };
-        let reply = |calls: &[&str]| Event::ModelDone { turn: 1, finish: FinishReason::ToolCalls, usage: Usage { input: 2, output: 1, ..Usage::default() },
+        let reply = |calls: &[&str]| Event::ModelDone { turn: 1, usage: Usage { input: 2, output: 1, ..Usage::default() },
             reply: Message { tool_calls: calls.iter().map(|id| ToolCall { id: CallId::new(*id), name: "grep".into(),
-                arguments: json!({}), invalid: None }).collect(), ..msg(Role::Assistant, "ok") } };
+                arguments: json!({}), invalid: None }).collect(), ..msg(Role::Assistant, "ok") },
+            finish: FinishReason::ToolCalls };
         let gate = |call, decision| Event::ToolGated { call: CallId::new(call), decision, by: None, tags: vec![] };
         let ask = |call, wait| gate(call, Decision::Await { wait });
         let start = |call, effect| Event::ToolStarted { call: CallId::new(call), effect, key: IdemKey::new(call) };
@@ -798,6 +816,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn model_done_finish_maps_to_stop_reasons() {
+        let model = |finish| {
+            let mut s = RunState::new(RunId::new("r1"));
+            s.state = State::Model;
+            s.pending_model = Some(PendingModel {
+                turn: 1,
+                attempt: 0,
+            });
+            fold_one(
+                s,
+                &rec(
+                    1,
+                    Event::ModelDone {
+                        turn: 1,
+                        usage: Usage::default(),
+                        reply: message(Role::Assistant, "partial".into()),
+                        finish,
+                    },
+                ),
+            )
+            .unwrap()
+        };
+        let refused = model(FinishReason::Refusal);
+        assert_eq!(
+            (refused.state, refused.stop),
+            (State::Closing, Some(StopReason::Refused))
+        );
+        let filtered = model(FinishReason::ContentFilter);
+        assert_eq!(
+            (filtered.state, filtered.stop),
+            (State::Closing, Some(StopReason::Refused))
+        );
+        let truncated = model(FinishReason::Length);
+        assert_eq!(
+            (truncated.state, truncated.stop),
+            (State::Closing, Some(StopReason::Truncated))
+        );
+        let ok = model(FinishReason::Stop);
+        assert_eq!((ok.state, ok.stop), (State::Verify, None));
+    }
+
+    #[test]
     fn identical_tool_calls_grow_a_streak_and_a_text_reply_clears_it() {
         let (run, (j, _)) = (RunId::new("r1"), journal());
         let after_first = fold(&run, &j[..4]).unwrap();
@@ -828,7 +888,6 @@ pub(crate) mod tests {
                 Event::ModelDone {
                     turn: 2,
                     usage: Usage::default(),
-                    finish: FinishReason::ToolCalls,
                     reply: Message {
                         tool_calls: vec![ToolCall {
                             id: CallId::new("c9"),
@@ -838,6 +897,7 @@ pub(crate) mod tests {
                         }],
                         ..message(Role::Assistant, "again".into())
                     },
+                    finish: FinishReason::ToolCalls,
                 },
             )
         };
@@ -867,8 +927,8 @@ pub(crate) mod tests {
             Event::ModelDone {
                 turn: 2,
                 usage: Usage::default(),
-                finish: FinishReason::Stop,
                 reply: message(Role::Assistant, "done".into()),
+                finish: FinishReason::Stop,
             },
         );
         let cleared = fold_one(fold_one(compose, &started).unwrap(), &text).unwrap();
@@ -939,7 +999,6 @@ pub(crate) mod tests {
                     output: 1,
                     ..Usage::default()
                 },
-                finish: FinishReason::ToolCalls,
                 reply: Message {
                     tool_calls: vec![ToolCall {
                         id: call.clone(),
@@ -949,6 +1008,7 @@ pub(crate) mod tests {
                     }],
                     ..message(Role::Assistant, "ok".into())
                 },
+                finish: FinishReason::ToolCalls,
             },
             Event::ToolGated {
                 call: call.clone(),
@@ -1223,8 +1283,11 @@ pub(crate) mod tests {
                 tainted: false,
             },
         );
-        let raw = r#"{"schema":1,"seq":2,"at":1,"kind":"child_completed","completion":{"child":"kid","end_seq":1,"reason":"completed","output":"ok"}}"#;
-        let done: Recorded = serde_json::from_str(raw).unwrap();
+        let raw = format!(
+            r#"{{"schema":{},"seq":2,"at":1,"kind":"child_completed","completion":{{"child":"kid","end_seq":1,"reason":"completed","output":"ok"}}}}"#,
+            crate::SCHEMA_VERSION
+        );
+        let done: Recorded = serde_json::from_str(&raw).unwrap();
         let state = fold(&parent, &[started, done]).unwrap();
         assert_eq!((state.usage.total(), state.tainted), (0, false));
         assert_eq!(state.undelivered[0].output.as_deref(), Some("ok"));
@@ -1234,9 +1297,10 @@ pub(crate) mod tests {
     fn model_failed_usage_folds_and_old_records_without_usage_still_fold() {
         let (run, (j, _)) = (RunId::new("r1"), journal());
         let model = fold(&run, &j[..3]).unwrap();
-        let old: Recorded = serde_json::from_str(
-            r#"{"schema":1,"seq":4,"at":1,"kind":"model_failed","turn":1,"class":"transient","recovery":{"kind":"give_up"}}"#,
-        )
+        let old: Recorded = serde_json::from_str(&format!(
+            r#"{{"schema":{},"seq":4,"at":1,"kind":"model_failed","turn":1,"class":"transient","recovery":{{"kind":"give_up"}}}}"#,
+            crate::SCHEMA_VERSION
+        ))
         .unwrap();
         let without_usage = fold_one(model.clone(), &old).unwrap();
         assert_eq!(without_usage.usage.total(), 0);
@@ -1464,8 +1528,9 @@ pub(crate) mod tests {
                 Wait::Timer {
                     id: wait_id.clone(),
                     until: Timestamp::new(10),
+                    call: call_id.clone(),
                 },
-                false,
+                true,
                 &["expired"],
             ),
             (
@@ -1549,6 +1614,77 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(user_rejected.state, State::Compose);
         assert!(user_rejected.history.is_empty());
+
+        let timer_expired = resolve(
+            suspended(
+                Wait::Timer {
+                    id: wait_id.clone(),
+                    until: Timestamp::new(10),
+                    call: call_id.clone(),
+                },
+                true,
+            ),
+            Signal::expired(),
+        )
+        .unwrap();
+        assert_eq!(timer_expired.state, State::Tools);
+        assert_eq!(timer_expired.calls[0].decision, Some(Decision::Allow));
+        assert_eq!(timer_expired.calls[0].granted.as_ref(), Some(&wait_id));
+    }
+
+    #[test]
+    fn run_ended_follows_event_reason_not_prior_stop() {
+        let mut s = RunState::new(RunId::new("r1"));
+        s.state = State::Closing;
+        s.seq = Seq::new(1);
+        s.stop = Some(StopReason::Completed);
+        let next = fold_one(
+            s,
+            &rec(
+                2,
+                Event::RunEnded {
+                    reason: StopReason::Failed,
+                    output: None,
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(next.state, State::Failed);
+        assert_eq!(next.stop, Some(StopReason::Failed));
+    }
+
+    #[test]
+    fn fold_rejects_wrong_schema_version() {
+        let mut bad = rec(
+            1,
+            Event::RunStarted {
+                input: RunInput::default(),
+                pin: Pin {
+                    schema: 1,
+                    instructions: String::new(),
+                    model: "m".into(),
+                    max_turns: 1,
+                    max_repairs: 0,
+                    max_tokens: None,
+                    budget_tokens: None,
+                    temperature: None,
+                    max_child_depth: None,
+                    max_children: None,
+                    max_repeat_calls: None,
+                    max_model_attempts: None,
+                    fallback_models: Vec::new(),
+                    compact_tokens: None,
+                    meta: RunMeta::default(),
+                    response_format: None,
+                    tools: BTreeMap::new(),
+                },
+                parent: None,
+                tainted: false,
+            },
+        );
+        bad.schema = crate::SCHEMA_VERSION.wrapping_add(1);
+        let err = fold_one(RunState::new(RunId::new("r1")), &bad).unwrap_err();
+        assert!(matches!(err, HarnessError::Decode(_)));
     }
 
     #[test]
@@ -1728,7 +1864,6 @@ pub(crate) mod tests {
         let done = |ids: &[&str]| Event::ModelDone {
             turn: 1,
             usage: Usage::default(),
-            finish: FinishReason::ToolCalls,
             reply: Message {
                 tool_calls: ids
                     .iter()
@@ -1741,6 +1876,7 @@ pub(crate) mod tests {
                     .collect(),
                 ..message(Role::Assistant, "ok".into())
             },
+            finish: FinishReason::ToolCalls,
         };
         let reject = |ids: &[&str]| {
             assert!(matches!(
