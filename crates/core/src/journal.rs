@@ -192,7 +192,7 @@ impl MemJournal {
 }
 
 /// In this crate's tests, every `ModelStarted` a `MemJournal` stores must
-/// rebuild to its hash after the log goes through JSON.
+/// rebuild to its hash after the log goes through Postgres `jsonb`.
 #[cfg(test)]
 fn rebuild_requests(run: &RunId, log: &[Recorded], fresh: &[Recorded]) {
     if !fresh
@@ -201,9 +201,7 @@ fn rebuild_requests(run: &RunId, log: &[Recorded], fresh: &[Recorded]) {
     {
         return;
     }
-    let all: Vec<&Recorded> = log.iter().chain(fresh).collect();
-    let wire = serde_json::to_string(&all).expect("log encodes");
-    let back: Vec<Recorded> = serde_json::from_str(&wire).expect("log decodes");
+    let back = through_jsonb(log.iter().chain(fresh));
     let mut state = crate::RunState::new(run.clone());
     for rec in &back {
         if let Event::ModelStarted { request, .. } = &rec.event
@@ -211,11 +209,68 @@ fn rebuild_requests(run: &RunId, log: &[Recorded], fresh: &[Recorded]) {
         {
             panic!("{run}: {err}");
         }
-        match crate::fold_one(state, rec) {
-            Ok(next) => state = next,
-            Err(_) => return,
+        state = crate::fold_one(state, rec)
+            .unwrap_or_else(|err| panic!("{run}: seq {} does not fold: {err}", rec.seq));
+    }
+}
+
+/// `log` as Postgres `jsonb` gives it back (measured on Postgres 17): object
+/// keys ordered by length then bytes, and each number in plain decimal, so
+/// `-0.0` reads back as `0.0` and `1e17` as `100000000000000000`.
+#[cfg(test)]
+pub(crate) fn through_jsonb<'a>(log: impl IntoIterator<Item = &'a Recorded>) -> Vec<Recorded> {
+    use serde_json::Value;
+
+    fn jsonb(json: Value) -> Value {
+        match json {
+            Value::Object(map) => {
+                let mut keys: Vec<_> = map.into_iter().map(|(k, v)| (k, jsonb(v))).collect();
+                keys.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+                Value::Object(keys.into_iter().collect())
+            }
+            Value::Array(items) => Value::Array(items.into_iter().map(jsonb).collect()),
+            Value::Number(number) => {
+                serde_json::from_str(&numeric(&number.to_string())).expect("numeric reads")
+            }
+            other => other,
         }
     }
+
+    fn numeric(text: &str) -> String {
+        let (mantissa, exp) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+        let exp: i64 = exp.parse().expect("exponent");
+        let negative = mantissa.starts_with('-');
+        let (int, frac) = mantissa
+            .trim_start_matches('-')
+            .split_once('.')
+            .unwrap_or((mantissa.trim_start_matches('-'), ""));
+        let scale = (frac.len() as i64 - exp).max(0) as usize;
+        let mut digits = format!("{int}{frac}");
+        let point = int.len() as i64 + exp;
+        if point <= 0 {
+            digits.insert_str(0, &"0".repeat((1 - point) as usize));
+        } else if point as usize > digits.len() {
+            digits.push_str(&"0".repeat(point as usize - digits.len()));
+        }
+        let point = digits.len() - scale;
+        let int = digits[..point].trim_start_matches('0');
+        let int = if int.is_empty() { "0" } else { int };
+        let frac = &digits[point..];
+        let zero = int == "0" && frac.bytes().all(|b| b == b'0');
+        let sign = if negative && !zero { "-" } else { "" };
+        if frac.is_empty() {
+            format!("{sign}{int}")
+        } else {
+            format!("{sign}{int}.{frac}")
+        }
+    }
+
+    log.into_iter()
+        .map(|rec| {
+            let json = jsonb(serde_json::to_value(rec).expect("record encodes"));
+            serde_json::from_value(json).expect("record decodes")
+        })
+        .collect()
 }
 
 #[cfg(test)]

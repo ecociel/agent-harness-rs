@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Number, Value};
 
 use crate::{
     HarnessError, Message, Recorded, Request, ResponseFormat, Role, RunId, RunState, Seq, ToolSpec,
@@ -54,20 +55,55 @@ pub struct Splice {
     pub with: Vec<Message>,
 }
 
-/// FNV-1a 64 of a request's JSON, as 16 hex digits.
+/// FNV-1a 64 of a request's canonical JSON, as 16 hex digits. The canonical
+/// form sorts object keys and writes a float that holds an integer as that
+/// integer, so the hash survives a store that reorders keys or rewrites
+/// numbers, as Postgres `jsonb` does with `-0.0` and `1e17`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RequestHash(String);
 
 impl RequestHash {
     pub fn of(request: &Request) -> Self {
+        let mut json = serde_json::to_value(request).expect("a request serializes to JSON");
+        canonical(&mut json);
         let mut fnv = Fnv(0xcbf2_9ce4_8422_2325);
-        serde_json::to_writer(&mut fnv, request).expect("a request serializes to JSON");
+        serde_json::to_writer(&mut fnv, &json).expect("JSON writes");
         Self(format!("{:016x}", fnv.0))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+fn canonical(json: &mut Value) {
+    match json {
+        Value::Object(map) => {
+            map.sort_keys();
+            map.values_mut().for_each(canonical);
+        }
+        Value::Array(items) => items.iter_mut().for_each(canonical),
+        Value::Number(number) if number.is_f64() => {
+            if let Some(int) = number.as_f64().and_then(integer) {
+                *number = int;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The integer `float` holds, when an `i64` or `u64` can hold it.
+fn integer(float: f64) -> Option<Number> {
+    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+    if float.fract() != 0.0 {
+        None
+    } else if (0.0..2.0 * TWO_63).contains(&float) {
+        Some((float as u64).into())
+    } else if (-TWO_63..0.0).contains(&float) {
+        Some((float as i64).into())
+    } else {
+        None
     }
 }
 
