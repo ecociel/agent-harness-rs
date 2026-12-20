@@ -933,10 +933,11 @@ impl Hooks for Regating {
             .calls
             .iter()
             .any(|c| c.call.id == call.id && !c.resolved.is_empty());
-        if call.id.as_str() == "c1" && signed_in {
-            if let Some(then) = self.0.lock().unwrap().take() {
-                then();
-            }
+        if call.id.as_str() == "c1"
+            && signed_in
+            && let Some(then) = self.0.lock().unwrap().take()
+        {
+            then();
         }
         hook_ready(None)
     }
