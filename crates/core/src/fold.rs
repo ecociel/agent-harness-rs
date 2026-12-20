@@ -1,7 +1,7 @@
 //! Run state folded from the journal. Folding does no IO, reads no clock and
 //! uses no randomness, so a replay always rebuilds the same state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use crate::{
@@ -82,6 +82,7 @@ pub struct RunState {
     pub tainted: bool,
     /// Admission hooks have already run once for this journal.
     pub before_run_done: bool,
+    pub pending_user: Vec<String>,
 }
 
 impl RunState {
@@ -112,6 +113,7 @@ impl RunState {
             block_through: None,
             tainted: false,
             before_run_done: false,
+            pending_user: Vec::new(),
         }
     }
 }
@@ -198,6 +200,12 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             State::Model
         }
         Event::ModelDone { reply, usage, .. } => {
+            let mut seen = BTreeSet::new();
+            for call in &reply.tool_calls {
+                if call.id.as_str().is_empty() || !seen.insert(call.id.as_str()) {
+                    return Err(illegal());
+                }
+            }
             s.usage = s.usage.add(usage);
             s.pending_model = None;
             s.model_override = None;
@@ -376,7 +384,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     }
                 }
                 (Wait::User { .. }, Resolution::Value { content }) => {
-                    s.history.push(message(Role::User, content.clone()));
+                    s.pending_user.push(content.clone());
                 }
                 (Wait::User { .. }, Resolution::Expired | Resolution::Rejected { .. })
                 | (Wait::Timer { .. }, Resolution::Expired)
@@ -557,6 +565,9 @@ fn close_batch(s: &mut RunState) {
             ..message(Role::Tool, content)
         });
     }
+    for content in s.pending_user.drain(..) {
+        s.history.push(message(Role::User, content));
+    }
 }
 
 fn message(role: Role, content: String) -> Message {
@@ -661,9 +672,11 @@ pub(crate) mod tests {
         assert_eq!((s.turn, s.repairs, s.usage.input), (5, 1, 8));
         let texts: Vec<_> = s.history.iter().map(|m| m.content.as_str()).collect();
         let want =
-            "kb hi ok 42 ok shorter ok sent expired ok go denied: expired denied: expired skipped";
+            "kb hi ok 42 ok shorter ok sent expired ok denied: expired denied: expired skipped go";
         assert_eq!(texts.join(" "), want);
-        assert_eq!(s.history[10].role, Role::User);
+        assert_eq!(s.history[13].role, Role::User);
+        assert_eq!(s.history[13].content, "go");
+        assert!(s.history[10..13].iter().all(|m| m.role == Role::Tool));
 
         let at = |n: usize| fold(&run, &j[..n]).unwrap();
         let expired = || String::from("expired");
@@ -1511,5 +1524,101 @@ pub(crate) mod tests {
         .unwrap();
         assert!(next.waits.is_empty());
         assert_eq!(next.state, State::Compose);
+    }
+
+    #[test]
+    fn user_wait_value_lands_after_tool_replies() {
+        let run = RunId::new("r1");
+        let call = CallId::new("c1");
+        let wait = WaitId::new("user");
+        let mut s = RunState::new(run);
+        s.state = State::Suspended;
+        s.history.push(Message {
+            tool_calls: vec![ToolCall {
+                id: call.clone(),
+                name: "grep".into(),
+                arguments: json!({}),
+            }],
+            ..message(Role::Assistant, "ask".into())
+        });
+        s.calls.push(CallState {
+            call: ToolCall {
+                id: call.clone(),
+                name: "grep".into(),
+                arguments: json!({}),
+            },
+            decision: Some(Decision::Await {
+                wait: Wait::User { id: wait.clone() },
+            }),
+            granted: None,
+            started: None,
+            outcome: Some(ToolOutcome::Ok {
+                content: "42".into(),
+            }),
+        });
+        s.waits.push(Wait::User { id: wait.clone() });
+        let next = fold_one(
+            s,
+            &rec(
+                1,
+                Event::WaitResolved {
+                    wait,
+                    signal: Signal::value("go", None),
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(next.state, State::Compose);
+        assert!(next.pending_user.is_empty());
+        assert_eq!(
+            next.history
+                .iter()
+                .map(|m| (m.role, m.content.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (Role::Assistant, "ask"),
+                (Role::Tool, "42"),
+                (Role::User, "go"),
+            ]
+        );
+    }
+
+    #[test]
+    fn model_done_rejects_empty_or_duplicate_call_ids() {
+        let base = || {
+            let mut s = RunState::new(RunId::new("r1"));
+            s.state = State::Model;
+            s
+        };
+        let done = |ids: &[&str]| Event::ModelDone {
+            turn: 1,
+            usage: Usage::default(),
+            reply: Message {
+                tool_calls: ids
+                    .iter()
+                    .map(|id| ToolCall {
+                        id: CallId::new(*id),
+                        name: "grep".into(),
+                        arguments: json!({}),
+                    })
+                    .collect(),
+                ..message(Role::Assistant, "ok".into())
+            },
+        };
+        let reject = |ids: &[&str]| {
+            assert!(matches!(
+                fold_one(base(), &rec(1, done(ids))),
+                Err(HarnessError::IllegalTransition {
+                    from: State::Model,
+                    event: "model_done",
+                })
+            ));
+        };
+        reject(&[""]);
+        reject(&["c1", ""]);
+        reject(&["c1", "c1"]);
+        let ok = fold_one(base(), &rec(1, done(&["c1", "c2"]))).unwrap();
+        assert_eq!(ok.calls.len(), 2);
+        assert_eq!(ok.state, State::Gate);
     }
 }
