@@ -141,6 +141,15 @@ impl Usage {
             reasoning: self.reasoning.saturating_add(o.reasoning),
         }
     }
+
+    pub fn saturating_sub(&self, o: &Usage) -> Usage {
+        Usage {
+            input: self.input.saturating_sub(o.input),
+            output: self.output.saturating_sub(o.output),
+            cached: self.cached.saturating_sub(o.cached),
+            reasoning: self.reasoning.saturating_sub(o.reasoning),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

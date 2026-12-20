@@ -235,25 +235,30 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         if !report {
             return Ok(());
         }
-        let completion = Completion {
-            child: state.id.clone(),
-            end_seq: state.seq,
-            reason: state.stop.unwrap_or(StopReason::Suspended),
-            output: answer(state),
-            usage: state.usage,
-            untrusted: state.tainted,
-        };
-        let event = Event::ChildCompleted {
-            completion: completion.clone(),
-        };
-        let event = scrub::scrub_event(&self.guard, &event).await?;
         let key = IdemKey::new(format!(
             "{parent}:child:{}:{}",
             state.id,
-            completion.end_seq.as_u64()
+            state.seq.as_u64()
         ));
         for _ in 0..32 {
             let parent_state = self.load(&parent).await?;
+            let credited = parent_state
+                .children
+                .get(&state.id)
+                .map(|child| child.usage_credited)
+                .unwrap_or_default();
+            let completion = Completion {
+                child: state.id.clone(),
+                end_seq: state.seq,
+                reason: state.stop.unwrap_or(StopReason::Suspended),
+                output: answer(state),
+                usage: state.usage.saturating_sub(&credited),
+                untrusted: state.tainted,
+            };
+            let event = Event::ChildCompleted {
+                completion: completion.clone(),
+            };
+            let event = scrub::scrub_event(&self.guard, &event).await?;
             if !legal(parent_state.state, &event) {
                 return Err(crate::HarnessError::IllegalTransition {
                     from: parent_state.state,
@@ -264,7 +269,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 parent_state.state,
                 crate::State::Done | crate::State::Stopped | crate::State::Failed
             );
-            let batch = [event.clone()];
+            let batch = [event];
             match self
                 .journal
                 .append(
@@ -283,7 +288,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     }
                     return Ok(());
                 }
-                Err(crate::HarnessError::Conflict(_)) => continue,
+                Err(crate::HarnessError::Conflict(_)) | Err(crate::HarnessError::Fenced(_)) => {
+                    continue;
+                }
                 Err(err) => return Err(err),
             }
         }

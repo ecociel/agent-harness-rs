@@ -2472,6 +2472,87 @@ fn child_usage_is_added_to_the_parent() {
 }
 
 #[test]
+fn parked_then_terminal_child_credits_usage_once() {
+    let wait = Wait::Approval {
+        id: WaitId::new("approve"),
+        call: CallId::new("c9"),
+    };
+    let mut tools = ToolRegistry::new();
+    tools.add(Box::new(Ping)).unwrap();
+    let mut park_call = call("c9", "ping");
+    park_call.usage = Usage {
+        input: 8,
+        output: 0,
+        cached: 0,
+        reasoning: 0,
+    };
+    let mut done_usage = text("after");
+    done_usage.usage = Usage {
+        input: 4,
+        output: 2,
+        cached: 0,
+        reasoning: 0,
+    };
+    let mut worker = test_agent(
+        MemJournal::new(),
+        ScriptedProvider::new(vec![
+            Ok(spawn_call("c1", "look")),
+            Ok(text("parent")),
+            Ok(park_call),
+            Ok(done_usage),
+        ]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_tools(tools)
+    .with_hook("await-ping", AwaitApproval { wait });
+    let input = input_background("delta");
+    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+        panic!("parent did not finish");
+    };
+    let child = RunId::new("child:delta:1:c1");
+    assert!(matches!(
+        ready(worker.run_child(&child)).unwrap(),
+        Outcome::Parked(_)
+    ));
+    let after_park = fold(
+        &input.run,
+        &ready(worker.journal.read(&input.run, Seq::new(0))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        after_park
+            .children
+            .get(&child)
+            .map(|c| c.usage_credited.total()),
+        Some(8)
+    );
+    ready(worker.resolve_wait(&child, &WaitId::new("approve"), Signal::approved(None))).unwrap();
+    let Outcome::Done(_) = ready(worker.run_child(&child)).unwrap() else {
+        panic!("child did not finish");
+    };
+    let parent = fold(
+        &input.run,
+        &ready(worker.journal.read(&input.run, Seq::new(0))).unwrap(),
+    )
+    .unwrap();
+    let child_usage: u64 = parent
+        .undelivered
+        .iter()
+        .chain(parent.delivered.iter())
+        .filter(|item| item.child == child)
+        .map(|item| item.usage.total())
+        .sum();
+    assert_eq!(child_usage, 14);
+    assert_eq!(
+        parent
+            .children
+            .get(&child)
+            .map(|c| c.usage_credited.total()),
+        Some(14)
+    );
+}
+
+#[test]
 fn a_tainted_parent_starts_a_tainted_child() {
     let hits = Arc::new(AtomicUsize::new(0));
     let mut tools = ToolRegistry::new();
