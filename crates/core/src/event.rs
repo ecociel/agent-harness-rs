@@ -200,6 +200,8 @@ pub enum Recovery {
     },
     Fallback {
         model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u32>,
     },
     GiveUp,
 }

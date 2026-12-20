@@ -296,6 +296,7 @@ mod tests {
                 class: ErrorClass::Transient,
                 recovery: Recovery::Fallback {
                     model: "other".into(),
+                    at: Some(0),
                 },
                 hook: None,
                 usage: crate::Usage::default(),
@@ -321,6 +322,7 @@ mod tests {
                 class: ErrorClass::Transient,
                 recovery: Recovery::Fallback {
                     model: "backup".into(),
+                    at: Some(0),
                 },
                 hook: None,
                 usage: crate::Usage::default(),
@@ -328,8 +330,12 @@ mod tests {
         };
         let s = fold_one(model, &failed).unwrap();
         assert_eq!(
-            (s.model_override.as_deref(), next(&s, Timestamp::new(0))),
-            (Some("backup"), composed("backup"))
+            (
+                s.model_override.as_deref(),
+                s.fallback_index,
+                next(&s, Timestamp::new(0))
+            ),
+            (Some("backup"), Some(0), composed("backup"))
         );
         let mut again = j[2].clone();
         again.seq = crate::Seq::new(s.seq.as_u64() + 1);
@@ -337,11 +343,14 @@ mod tests {
             *attempt = 1;
         }
         let s = fold_one(s, &again).unwrap();
-        assert_eq!(s.model_override.as_deref(), Some("backup"));
+        assert_eq!(
+            (s.model_override.as_deref(), s.fallback_index),
+            (Some("backup"), Some(0))
+        );
         let mut done = j[3].clone();
         done.seq = crate::Seq::new(s.seq.as_u64() + 1);
         let s = fold_one(s, &done).unwrap();
-        assert_eq!(s.model_override, None);
+        assert_eq!((s.model_override, s.fallback_index), (None, None));
     }
 
     #[test]
