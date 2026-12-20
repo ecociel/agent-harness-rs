@@ -2,8 +2,9 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
+use std::thread::{self, ThreadId};
 
 /// Stops a driven run from outside it, from any thread.
 ///
@@ -15,13 +16,30 @@ use std::task::{Context, Poll, Waker};
 /// detail. A running `Effect::Once` tool gets `ToolLost`, as after a crash,
 /// and the run parks on that unknown outcome until the host answers it.
 ///
+/// Once `cancel` returns, the call's text no longer reaches the delta sink,
+/// whether or not the runner has seen the cancel yet.
+///
 /// A token stays fired. It is not journaled: a worker that crashes before the
 /// stop is written leaves the run as a crash does.
 #[derive(Clone, Debug, Default)]
-pub struct CancelToken(Arc<Mutex<Shared>>);
+pub struct CancelToken(Arc<Inner>);
+
+#[derive(Debug, Default)]
+struct Inner {
+    shared: Mutex<Shared>,
+    /// Signalled when a delta delivery ends.
+    delivered: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Shared {
+    phase: Phase,
+    /// The threads handing a delta to the sink right now.
+    delivering: Vec<ThreadId>,
+}
 
 #[derive(Debug)]
-enum Shared {
+enum Phase {
     Live {
         wakers: Vec<(u64, Waker)>,
         next: u64,
@@ -31,9 +49,9 @@ enum Shared {
     },
 }
 
-impl Default for Shared {
+impl Default for Phase {
     fn default() -> Self {
-        Shared::Live {
+        Phase::Live {
             wakers: Vec::new(),
             next: 0,
         }
@@ -47,33 +65,62 @@ impl CancelToken {
 
     /// Fires the token. `detail` says why, such as "paused" or "lease lost",
     /// and lands on `RunStopping` and `RunEnded`. The first call wins.
+    ///
+    /// Returns once a delta another thread is handing to the sink has been
+    /// delivered. Called from inside the sink, it does not wait.
     pub fn cancel(&self, detail: Option<&str>) {
         let wakers = {
             let mut shared = self.lock();
-            let Shared::Live { wakers, .. } = &mut *shared else {
-                return;
-            };
-            let wakers = std::mem::take(wakers);
-            *shared = Shared::Fired {
-                detail: detail.map(str::to_owned),
-            };
-            wakers
+            match &mut shared.phase {
+                Phase::Live { wakers, .. } => {
+                    let wakers = std::mem::take(wakers);
+                    shared.phase = Phase::Fired {
+                        detail: detail.map(str::to_owned),
+                    };
+                    wakers
+                }
+                Phase::Fired { .. } => Vec::new(),
+            }
         };
         for (_, waker) in wakers {
             waker.wake();
         }
+        let me = thread::current().id();
+        let mut shared = self.lock();
+        while !shared.delivering.is_empty() && !shared.delivering.contains(&me) {
+            shared = self
+                .0
+                .delivered
+                .wait(shared)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        matches!(*self.lock(), Shared::Fired { .. })
+        matches!(self.lock().phase, Phase::Fired { .. })
     }
 
     /// The detail the token fired with.
     pub fn detail(&self) -> Option<String> {
-        match &*self.lock() {
-            Shared::Fired { detail } => detail.clone(),
-            Shared::Live { .. } => None,
+        match &self.lock().phase {
+            Phase::Fired { detail } => detail.clone(),
+            Phase::Live { .. } => None,
         }
+    }
+
+    /// Runs `deliver` unless the token fired. `cancel` waits for it, so
+    /// nothing `deliver` hands the sink arrives after `cancel` returns.
+    pub(crate) fn unless_fired<R>(&self, deliver: impl FnOnce() -> R) -> Option<R> {
+        let me = thread::current().id();
+        {
+            let mut shared = self.lock();
+            if let Phase::Fired { .. } = shared.phase {
+                return None;
+            }
+            shared.delivering.push(me);
+        }
+        let _done = Delivering(self, me);
+        Some(deliver())
     }
 
     /// Ready once the token fires.
@@ -85,7 +132,19 @@ impl CancelToken {
     }
 
     fn lock(&self) -> MutexGuard<'_, Shared> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct Delivering<'a>(&'a CancelToken, ThreadId);
+
+impl Drop for Delivering<'_> {
+    fn drop(&mut self) {
+        let mut shared = self.0.lock();
+        if let Some(at) = shared.delivering.iter().position(|id| *id == self.1) {
+            shared.delivering.swap_remove(at);
+        }
+        self.0.0.delivered.notify_all();
     }
 }
 
@@ -100,7 +159,7 @@ impl Future for Cancelled {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = &mut *self;
         let mut shared = this.token.lock();
-        let Shared::Live { wakers, next } = &mut *shared else {
+        let Phase::Live { wakers, next } = &mut shared.phase else {
             return Poll::Ready(());
         };
         match this
@@ -121,7 +180,7 @@ impl Future for Cancelled {
 impl Drop for Cancelled {
     fn drop(&mut self) {
         if let Some(id) = self.slot
-            && let Shared::Live { wakers, .. } = &mut *self.token.lock()
+            && let Phase::Live { wakers, .. } = &mut self.token.lock().phase
         {
             wakers.retain(|(at, _)| *at != id);
         }

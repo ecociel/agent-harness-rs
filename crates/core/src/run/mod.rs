@@ -463,7 +463,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             .append_plain_step(state, fence, key, &[started])
             .await?;
         let mut ctx = model_context(&state, turn, attempt);
-        ctx.deltas = self.deltas(&state, turn, attempt);
+        ctx.deltas = self.deltas(&state, turn, attempt, fence.token());
         let _shut = ctx.deltas.shut_on_drop();
         let Some(result) = fence
             .unless_cancelled(self.model.complete(&ctx, request))
@@ -557,14 +557,27 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         .await
     }
 
-    fn deltas(&self, state: &RunState, turn: u32, attempt: u32) -> Deltas {
+    fn deltas(
+        &self,
+        state: &RunState,
+        turn: u32,
+        attempt: u32,
+        cancel: Option<&CancelToken>,
+    ) -> Deltas {
         let Some(sink) = &self.delta_sink else {
             return Deltas::default();
         };
         let Some(stream) = self.guard.stream() else {
             return Deltas::default();
         };
-        Deltas::open(sink.clone(), stream, state.id.clone(), turn, attempt)
+        Deltas::open(
+            sink.clone(),
+            stream,
+            state.id.clone(),
+            turn,
+            attempt,
+            cancel.cloned(),
+        )
     }
 
     fn request(&self, state: &RunState, model: &str) -> Request {

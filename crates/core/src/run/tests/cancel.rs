@@ -401,6 +401,137 @@ fn a_dropped_run_streams_nothing_more_to_the_sink() {
     assert_eq!(*seen.lock().unwrap(), ["a"]);
 }
 
+/// Records each delta's text.
+fn text_sink() -> (
+    Arc<Mutex<Vec<String>>>,
+    impl Fn(Delta) + Send + Sync + 'static,
+) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let seen = seen.clone();
+        move |delta: Delta| {
+            let DeltaKind::Text(text) = delta.kind;
+            seen.lock().unwrap().push(text);
+        }
+    };
+    (seen, sink)
+}
+
+#[test]
+fn text_pushed_after_cancel_returns_skips_the_sink_before_the_runner_polls() {
+    let input = input("cancel-unpolled");
+    let held = Arc::new(Mutex::new(None::<Deltas>));
+    let provider = Stall::new(vec![], 0, {
+        let held = held.clone();
+        move |ctx| *held.lock().unwrap() = Some(ctx.deltas.clone())
+    });
+    let (seen, sink) = text_sink();
+    let mut worker = test_agent(
+        MemJournal::new(),
+        provider,
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_delta_sink(sink);
+    let token = CancelToken::new();
+    let mut run = Box::pin(worker.run(&input, &token));
+    let waker = std::task::Waker::noop();
+    assert!(
+        run.as_mut()
+            .poll(&mut Context::from_waker(waker))
+            .is_pending()
+    );
+    let deltas = held.lock().unwrap().clone().expect("the model was called");
+    deltas.text("a");
+    token.cancel(Some("paused"));
+    deltas.text("b");
+    assert_eq!(*seen.lock().unwrap(), ["a"]);
+}
+
+/// Pushes "a", fires the token as a host thread would mid-poll, pushes "b"
+/// and finishes, all in one poll, as a provider reading buffered chunks does.
+struct FireMidPoll(CancelToken);
+
+impl ModelProvider for FireMidPoll {
+    fn complete(
+        &self,
+        ctx: &ModelContext,
+        _: Request,
+    ) -> impl Future<Output = Result<Response, ModelError>> + Send {
+        let (deltas, token) = (ctx.deltas.clone(), self.0.clone());
+        async move {
+            deltas.text("a");
+            token.cancel(Some("STOP"));
+            deltas.text("b");
+            Ok(text("ab"))
+        }
+    }
+}
+
+#[test]
+fn a_call_that_finishes_in_the_poll_the_token_fires_sends_no_more_text_or_tail() {
+    let input = input("cancel-in-poll");
+    let token = CancelToken::new();
+    let (seen, sink) = text_sink();
+    let mut worker = test_agent(
+        MemJournal::new(),
+        FireMidPoll(token.clone()),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_guard(super::Shout { streams: true })
+    .with_delta_sink(sink);
+    let Outcome::Done(_) = ready(worker.run(&input, &token)).unwrap() else {
+        panic!("a cancelled run did not end");
+    };
+    assert_eq!(*seen.lock().unwrap(), ["A"]);
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    assert!(log.iter().all(|r| r.event.kind() != EventKind::ModelDone));
+    assert_eq!(events(&log[log.len() - 2..]), stop("STOP"));
+}
+
+#[test]
+fn cancel_returns_only_after_a_delta_in_delivery_reached_the_sink() {
+    let input = input("cancel-in-delivery");
+    let held = Arc::new(Mutex::new(None::<Deltas>));
+    let provider = Stall::new(vec![], 0, {
+        let held = held.clone();
+        move |ctx| *held.lock().unwrap() = Some(ctx.deltas.clone())
+    });
+    let (entered, delivered) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let sink = {
+        let (entered, delivered) = (entered.clone(), delivered.clone());
+        move |_: Delta| {
+            entered.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(100));
+            delivered.store(true, Ordering::SeqCst);
+        }
+    };
+    let mut worker = test_agent(
+        MemJournal::new(),
+        provider,
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_delta_sink(sink);
+    let token = CancelToken::new();
+    let mut run = Box::pin(worker.run(&input, &token));
+    let waker = std::task::Waker::noop();
+    assert!(
+        run.as_mut()
+            .poll(&mut Context::from_waker(waker))
+            .is_pending()
+    );
+    let deltas = held.lock().unwrap().clone().expect("the model was called");
+    let pushing = std::thread::spawn(move || deltas.text("a"));
+    while !entered.load(Ordering::SeqCst) {
+        std::thread::yield_now();
+    }
+    token.cancel(Some("paused"));
+    assert!(delivered.load(Ordering::SeqCst));
+    pushing.join().unwrap();
+}
+
 /// A [`MemJournal`] that a second worker in the test can append to.
 struct Shared(Arc<MemJournal>);
 

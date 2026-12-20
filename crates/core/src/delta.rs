@@ -11,7 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::scrub::PassThrough;
-use crate::{HarnessError, RunId, TextStream};
+use crate::{CancelToken, HarnessError, RunId, TextStream};
 
 /// Reply text from one attempt of one model call.
 ///
@@ -105,18 +105,21 @@ impl Deltas {
             let DeltaKind::Text(text) = delta.kind;
             f(&text);
         };
-        Self::open(Arc::new(sink), stream, RunId::new(""), 0, 0)
+        Self::open(Arc::new(sink), stream, RunId::new(""), 0, 0, None)
     }
 
+    /// A live handle. Once `cancel` fires, text and the held tail are dropped.
     pub(crate) fn open(
         sink: Arc<dyn DeltaSink>,
         stream: Box<dyn TextStream>,
         run: RunId,
         turn: u32,
         attempt: u32,
+        cancel: Option<CancelToken>,
     ) -> Self {
         Self(Some(Arc::new(Tap {
             sink,
+            cancel,
             run,
             turn,
             attempt,
@@ -157,6 +160,7 @@ impl Drop for ShutOnDrop {
 
 struct Tap {
     sink: Arc<dyn DeltaSink>,
+    cancel: Option<CancelToken>,
     run: RunId,
     turn: u32,
     attempt: u32,
@@ -182,9 +186,19 @@ impl Tap {
         }
     }
 
-    /// Sends what the stream released. False when the stream failed or a
-    /// panic was caught, which closes the tap.
+    /// Hands what the stream released to the sink, unless the token fired.
+    /// False when it fired, the stream failed or a panic was caught, which
+    /// closes the tap.
     fn forward(&self, release: impl FnOnce() -> Result<String, HarnessError>) -> bool {
+        match &self.cancel {
+            Some(token) => token
+                .unless_fired(|| self.deliver(release))
+                .unwrap_or(false),
+            None => self.deliver(release),
+        }
+    }
+
+    fn deliver(&self, release: impl FnOnce() -> Result<String, HarnessError>) -> bool {
         catch_unwind(AssertUnwindSafe(|| {
             let Ok(text) = release() else {
                 return false;

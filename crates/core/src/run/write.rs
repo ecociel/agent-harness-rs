@@ -196,6 +196,10 @@ impl<'a> Fence<'a> {
         }
     }
 
+    pub(super) fn token(&self) -> Option<&'a CancelToken> {
+        self.cancel
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel.is_some_and(CancelToken::is_cancelled)
     }
