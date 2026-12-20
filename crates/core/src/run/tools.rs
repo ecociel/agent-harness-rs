@@ -175,7 +175,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 key: key.clone(),
             })
             .collect();
-        let start_key = step_key(&state.id, state.seq, EventKind::ToolStarted);
+        let start_key = step_key(&state.id, epoch, state.seq, EventKind::ToolStarted);
         let state = self
             .write_batch_step(state, epoch, start_key, &started)
             .await?;
@@ -227,7 +227,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     .await,
             );
         }
-        let done_key = step_key(&state.id, state.seq, EventKind::ToolDone);
+        let done_key = step_key(&state.id, epoch, state.seq, EventKind::ToolDone);
         self.write_batch_step(state, epoch, done_key, &done).await
     }
 

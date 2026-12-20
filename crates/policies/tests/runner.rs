@@ -372,10 +372,19 @@ fn a_long_history_compacts_once_at_the_turn_boundary() {
         .find(|rec| matches!(rec.event, Event::HistoryEdited { .. }))
         .unwrap();
     let compact_idem = IdemKey::new(format!("{}:compact:0", input.run));
-    let again = ready(worker.journal().append(
+    let stale = ready(worker.journal().append(
         &input.run,
         Seq::new(99),
         Epoch::new(0),
+        &compact_idem,
+        Timestamp::new(0),
+        std::slice::from_ref(&rec.event),
+    ));
+    assert!(matches!(stale, Err(HarnessError::Fenced(e)) if e == state.epoch));
+    let again = ready(worker.journal().append(
+        &input.run,
+        Seq::new(99),
+        state.epoch,
         &compact_idem,
         Timestamp::new(0),
         std::slice::from_ref(&rec.event),

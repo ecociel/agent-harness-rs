@@ -96,7 +96,6 @@ pub struct Started {
 pub async fn start_child<J: Journal>(
     journal: &J,
     parent: &RunId,
-    epoch: Epoch,
     call: &CallId,
     task: &ChildTask,
     child_pin: &ChildPin,
@@ -133,7 +132,7 @@ pub async fn start_child<J: Journal>(
         .append(
             &child,
             expected,
-            epoch,
+            Epoch::new(0),
             &IdemKey::new(format!("{child}:start")),
             at,
             &[started],
@@ -264,7 +263,6 @@ mod tests {
         let first = ready(start_child(
             &journal,
             &parent,
-            Epoch::new(1),
             &call,
             &task,
             &ChildPin {
@@ -277,7 +275,6 @@ mod tests {
         let again = ready(start_child(
             &journal,
             &parent,
-            Epoch::new(1),
             &call,
             &task,
             &ChildPin {
@@ -316,7 +313,6 @@ mod tests {
         let first = ready(start_child(
             &journal,
             &parent,
-            Epoch::new(1),
             &call,
             &task,
             &ChildPin {
@@ -330,7 +326,6 @@ mod tests {
         let resumed = ready(start_child(
             &journal,
             &parent,
-            Epoch::new(1),
             &call,
             &task,
             &ChildPin {
@@ -376,7 +371,6 @@ mod tests {
             let started = ready(start_child(
                 &journal,
                 &parent,
-                Epoch::new(1),
                 &CallId::new(name),
                 &task,
                 &ChildPin {
@@ -493,7 +487,6 @@ mod tests {
         let first = ready(start_child(
             &journal,
             &parent,
-            Epoch::new(1),
             &call,
             &task,
             &ChildPin {
@@ -509,7 +502,6 @@ mod tests {
         let clash = ready(start_child(
             &journal,
             &parent,
-            Epoch::new(1),
             &call,
             &task,
             &ChildPin {

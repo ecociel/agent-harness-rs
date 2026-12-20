@@ -1658,7 +1658,6 @@ fn a_finished_child_records_one_completion() {
     ready(start_child(
         &worker.journal,
         &parent.run,
-        Epoch::new(1),
         &CallId::new("c1"),
         &crate::ChildTask {
             prompt: "look".into(),
@@ -1718,7 +1717,6 @@ fn a_parked_parent_resumes_when_the_child_completes() {
     ready(start_child(
         &worker.journal,
         &parent.run,
-        Epoch::new(1),
         &CallId::new("c1"),
         &crate::ChildTask {
             prompt: "look".into(),
@@ -2381,7 +2379,6 @@ fn a_spawn_journals_the_narrowed_pin() {
     let clash = ready(start_child(
         &worker.journal,
         &input.run,
-        Epoch::new(1),
         &CallId::new("c1"),
         &crate::ChildTask {
             prompt: "look".into(),
@@ -3032,7 +3029,6 @@ fn completion_delivered_injects_child_message_into_resumed_parent() {
     ready(start_child(
         &worker.journal,
         &parent.run,
-        Epoch::new(1),
         &CallId::new("c1"),
         &crate::ChildTask {
             prompt: "investigate".into(),

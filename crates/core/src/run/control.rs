@@ -83,16 +83,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             };
         }
         let (epoch, key) = (state.epoch, cancel_key(run));
-        match self.write(state, epoch, key.clone(), event.clone()).await {
+        match self.write(state, epoch, key, event).await {
             Ok(state) => Ok(state),
             Err(crate::HarnessError::Idempotency) => self.load(run).await,
-            // An unclaimed child's journal epoch is the parent's claim; fold
-            // keeps state.epoch at 0 until RunClaimed. One retry at the fenced
-            // epoch is enough: the only writer that bumps past that is a claim.
-            Err(crate::HarnessError::Fenced(epoch)) => {
-                let state = self.load(run).await?;
-                self.write(state, epoch, key, event).await
-            }
             Err(err) => Err(err),
         }
     }
