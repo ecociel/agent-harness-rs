@@ -292,6 +292,7 @@ pub(super) fn failure_batch(state: &RunState, failed: &[Event]) -> Vec<Event> {
         pin.instructions.clear();
         pin.meta = RunMeta::default();
         pin.response_format = None;
+        pin.texts = Box::default();
         batch.push(Event::RunStarted {
             input: RunInput::default(),
             pin,

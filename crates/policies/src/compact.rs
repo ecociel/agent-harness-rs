@@ -286,6 +286,8 @@ mod tests {
             compact_tokens,
             meta: Default::default(),
             response_format: None,
+            texts: Default::default(),
+            stop_on_reject: false,
         });
         s.history = (0..count)
             .map(|i| msg(Role::User, &format!("msg {i} {}", "x".repeat(20)), vec![]))

@@ -247,6 +247,8 @@ fn pin() -> Pin {
         meta: RunMeta::default(),
         response_format: None,
         tools: std::collections::BTreeMap::new(),
+        texts: Default::default(),
+        stop_on_reject: false,
     }
 }
 
@@ -3450,6 +3452,7 @@ fn async_hooks_yield_pending_and_persist_gate_tags_and_verdict() {
             decision: Decision::Allow,
             by: Some(hook),
             tags,
+            ..
         } if call.as_str() == "c1"
             && hook == "async_policy"
             && tags == &[
@@ -4895,5 +4898,6 @@ impl Journal for Shared {
 }
 
 mod cancel;
+mod gate;
 mod source;
 mod stop;

@@ -82,6 +82,8 @@ mod tests {
             compact_tokens: Some(1),
             meta: Default::default(),
             response_format: None,
+            texts: Default::default(),
+            stop_on_reject: false,
         });
         state.history = (0..10)
             .map(|i| Message {

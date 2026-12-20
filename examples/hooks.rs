@@ -164,6 +164,7 @@ fn main() {
                 decision,
                 by,
                 tags,
+                ..
             } => println!(
                 "gate {call} {decision:?} by {} tags={tags:?}",
                 by.as_deref().unwrap_or("-")
@@ -214,6 +215,7 @@ fn main() {
             decision: Decision::Deny { reason },
             by: Some(name),
             tags,
+            ..
         } if call.as_str() == "c1"
             && reason == "shell is closed"
             && name == "deny_shell"
@@ -229,6 +231,7 @@ fn main() {
             decision: Decision::Deny { reason },
             by: Some(name),
             tags,
+            ..
         } if call.as_str() == "c2"
             && reason == "invalid arguments for lookup: expected string at $.account, got integer"
             && name == "validate_tool_args"
@@ -250,6 +253,7 @@ fn main() {
             decision: Decision::Await { wait: Wait::Approval { .. } },
             by: Some(name),
             tags,
+            ..
         } if call.as_str() == "c4"
             && name == "require_approval"
             && tags == &[Tag { key: "policy".into(), value: "require_approval".into() }]
@@ -270,6 +274,7 @@ fn main() {
             decision: Decision::Deny { reason },
             by: Some(name),
             tags,
+            ..
         } if call.as_str() == "c6"
             && reason == "write blocked after taint"
             && name == "deny_tainted"

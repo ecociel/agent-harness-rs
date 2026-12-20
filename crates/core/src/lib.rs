@@ -30,8 +30,8 @@ pub use delta::{Delta, DeltaKind, DeltaSink, Deltas};
 pub use error::{HarnessError, RevealError};
 pub use event::{
     ChildTask, Completion, Decision, Event, HistoryEdit, ParentRef, Pin, Recorded, Recovery,
-    Resolution, RunInput, RunMeta, SCHEMA_VERSION, Signal, StopReason, Tag, Timestamp, Verdict,
-    Wait, WaitId,
+    Resolution, RunInput, RunMeta, SCHEMA_VERSION, Signal, StopReason, Tag, Timestamp, ToolTexts,
+    Verdict, Wait, WaitId,
 };
 pub use fold::{
     CallState, ChildState, FoldError, PendingModel, PendingRetry, RepeatStreak, ResolvedWait,

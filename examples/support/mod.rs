@@ -103,6 +103,8 @@ pub fn pin() -> Pin {
         compact_tokens: None,
         meta: Default::default(),
         response_format: None,
+        texts: Default::default(),
+        stop_on_reject: false,
     }
 }
 

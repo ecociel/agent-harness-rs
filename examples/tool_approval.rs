@@ -7,6 +7,10 @@
 //! `Signal::expired` denies the call and keeps the tool unrun.
 //! `Agent::resolve_wait` records the decision without resuming until a later `Agent::run`.
 //! A `CancelToken` fired from another thread stops a tool that never returns.
+//! `Pin::stop_on_reject` ends the run `Denied` when a person rejects, and
+//! `Pin::texts` sets what the model reads for calls that returned nothing.
+//! `Gate::propose` settles a call as proposed without running it, and
+//! `Gate::with_arguments` runs a call with the arguments the gate resolved.
 //!
 //! Run `cargo run --no-default-features --example tool_approval`.
 
@@ -17,17 +21,113 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ecociel_agent_harness::{
-    Agent, CancelToken, Effect, Event, Gate, HookFuture, Hooks, Journal, MemJournal, Outcome,
-    Resolution, RevealPaths, Risk, Role, RunState, Seq, Signal, State, Tool, ToolCall, ToolCtx,
-    ToolFuture, ToolRegistry, Wait, WaitId, hook_ready, tool::ToolSpec,
+    Agent, CancelToken, Decision, Effect, Event, Gate, HookFuture, Hooks, Journal, MemJournal,
+    Outcome, Resolution, RevealPaths, Risk, Role, RunState, Seq, Signal, State, StopReason, Tool,
+    ToolCall, ToolCtx, ToolFuture, ToolRegistry, Wait, WaitId, hook_ready, tool::ToolSpec,
 };
 
 fn main() {
     granted_approval();
     rejected_approval();
     expired_approval();
+    rejection_ends_the_run();
+    proposal_and_resolved_arguments();
     resolve_wait_then_resume();
     cancel_a_running_tool();
+}
+
+fn rejection_ends_the_run() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut agent = approval_agent(
+        &hits,
+        vec![
+            support::tool_call("c1", "balance", serde_json::json!({})),
+            support::reply("never asked"),
+        ],
+    );
+    let mut input = support::input("approve-reject-stops", "hi");
+    input.pin.stop_on_reject = true;
+    input.pin.texts.rejected = Some("user denied approval".into());
+    support::poll(agent.run(&input, &CancelToken::new())).unwrap();
+    let done = support::poll(agent.signal(
+        &input.run,
+        &WaitId::new("approve"),
+        Signal::rejected("not this month", Some("cfo".into())),
+        &CancelToken::new(),
+    ))
+    .unwrap();
+    println!(
+        "reject-stops state {} reason {:?} detail {:?} tool {:?}",
+        done.state.as_str(),
+        done.stop,
+        done.stop_detail,
+        tool_message(&done, "balance")
+    );
+    assert_eq!(done.state, State::Stopped);
+    assert_eq!(done.stop, Some(StopReason::Denied));
+    assert_eq!(done.stop_detail.as_deref(), Some("not this month"));
+    assert_eq!(tool_message(&done, "balance"), "user denied approval");
+    assert_eq!(agent.model().requests().len(), 1);
+    assert_eq!(hits.load(Ordering::Relaxed), 0);
+}
+
+fn proposal_and_resolved_arguments() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut tools = ToolRegistry::new();
+    tools.add(Box::new(Balance::new(hits.clone()))).unwrap();
+    tools.add(Box::new(Stuck(stuck_spec()))).unwrap();
+    let replies = vec![
+        support::tool_call("c1", "balance", serde_json::json!({"account": "ops"})),
+        support::tool_call("c2", "export", serde_json::json!({})),
+        support::reply("proposed the export"),
+    ];
+    let mut agent = Agent::new(
+        MemJournal::new(),
+        support::Script::new(replies.into_iter().map(Ok).collect()),
+        support::Fixed,
+    )
+    .with_tools(tools)
+    .with_hook("desk", Desk);
+    let input = support::input("propose", "hi");
+    let Outcome::Done(done) = support::poll(agent.run(&input, &CancelToken::new())).unwrap() else {
+        panic!("run did not finish");
+    };
+    let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
+    for rec in &log {
+        if let Event::ToolGated { .. } = &rec.event {
+            println!("propose {}", serde_json::to_string(&rec.event).unwrap());
+        }
+    }
+    assert!(log.iter().any(|rec| matches!(
+        &rec.event,
+        Event::ToolGated { decision: Decision::Propose { approval }, .. } if approval == "prop-c2"
+    )));
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        tool_message(&done, "export"),
+        "proposed for approval: prop-c2"
+    );
+    assert_eq!(done.state, State::Done);
+}
+
+/// Resolves the account `balance` reads, and proposes every other call
+/// for a person to accept later, so the hanging `export` never runs. A real desk creates the proposal once per
+/// run, turn and call, and returns the same id when asked again.
+struct Desk;
+
+impl Hooks for Desk {
+    fn before_tool<'a>(
+        &'a self,
+        _: &'a RunState,
+        call: &'a ToolCall,
+        _: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        hook_ready(Some(if call.name == "balance" {
+            Gate::allow().with_arguments(serde_json::json!({"account": "ops-main"}))
+        } else {
+            Gate::propose(format!("prop-{}", call.id))
+        }))
+    }
 }
 
 fn granted_approval() {
@@ -344,8 +444,12 @@ impl Tool for Balance {
         &self.spec
     }
 
-    fn call<'a>(&'a self, _: ToolCtx<'a>, _args: &'a serde_json::Value) -> ToolFuture<'a> {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, args: &'a serde_json::Value) -> ToolFuture<'a> {
         self.hits.fetch_add(1, Ordering::Relaxed);
+        if let Some(account) = args.get("account") {
+            println!("balance reads {account}");
+            assert_eq!(account, "ops-main");
+        }
         Box::pin(std::future::ready(Ok("12".into())))
     }
 }

@@ -9,7 +9,7 @@ Run these examples with `--no-default-features`.
 
 - [`bare_core`](bare_core.rs) runs bare `Agent::new`, shows fail-closed tool gating, adds a custom hook, and plugs a custom `Engine`. `cargo run --no-default-features --example bare_core`
 - [`journal_fold`](journal_fold.rs) appends a journal by hand, folds it with no IO, and prints each `next` step. `cargo run --no-default-features --example journal_fold`
-- [`tool_approval`](tool_approval.rs) parks a tool call on `Wait::Approval`, handles `Signal::approved`, `Signal::rejected`, and `Signal::expired`, separates `Agent::resolve_wait` from `Agent::run`, and stops a tool that never returns with a `CancelToken`. `cargo run --no-default-features --example tool_approval`
+- [`tool_approval`](tool_approval.rs) parks a tool call on `Wait::Approval`, handles `Signal::approved`, `Signal::rejected`, and `Signal::expired`, ends a run `Denied` on a rejection with `Pin::stop_on_reject` and host `Pin::texts`, settles a call as proposed with `Gate::propose`, runs a call with the arguments its gate resolved through `Gate::with_arguments`, separates `Agent::resolve_wait` from `Agent::run`, and stops a tool that never returns with a `CancelToken`. `cargo run --no-default-features --example tool_approval`
 - [`observe`](observe.rs) sends `RunMeta` to `ModelObserve`, sends the `ToolCtx` to `ToolObserve`, interleaves `EventSink` with wrappers, and runs two `Effect::Read` tools concurrently. `cargo run --no-default-features --example observe`
 
 ## Policies with the `policies` feature

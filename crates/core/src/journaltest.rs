@@ -32,6 +32,8 @@ pub(crate) fn sample() -> Vec<Event> {
         meta: Default::default(),
         response_format: None,
         tools: BTreeMap::new(),
+        texts: Default::default(),
+        stop_on_reject: false,
     };
     let request = Request {
         model: "m".into(),

@@ -172,7 +172,7 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Verify, E::RunClaimed, &[S::Verify]),
     (S::Verify, E::RunStopping, &[S::Closing]),
 
-    (S::Suspended, E::WaitResolved, &[S::Suspended, S::Gate, S::Tools, S::Compose]),
+    (S::Suspended, E::WaitResolved, &[S::Suspended, S::Gate, S::Tools, S::Compose, S::Closing]),
     (S::Suspended, E::ChildCompleted, &[S::Suspended, S::Gate, S::Tools, S::Compose]),
     (S::Suspended, E::ChildSteered, &[S::Suspended]),
     (S::Suspended, E::ChildCancelRequested, &[S::Suspended]),
@@ -335,6 +335,8 @@ mod tests {
                 meta: Default::default(),
                 response_format: None,
                 tools: Default::default(),
+                texts: Default::default(),
+                stop_on_reject: false,
             },
             parent: None,
             tainted: false,

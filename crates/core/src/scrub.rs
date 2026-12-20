@@ -146,6 +146,9 @@ pub(crate) async fn scrub_event<G: Engine>(
         Event::RunStarted { input, pin, .. } => {
             messages(guard, &mut input.messages).await?;
             slot(guard, &mut pin.instructions).await?;
+            for text in pin.texts.iter_mut() {
+                slot(guard, text).await?;
+            }
             scrub_meta(guard, &mut pin.meta).await?;
             if let Some(format) = &mut pin.response_format {
                 scrub_response_format(guard, format).await?;
@@ -156,12 +159,22 @@ pub(crate) async fn scrub_event<G: Engine>(
             slot_opt(guard, &mut edit.source).await?;
         }
         Event::ModelDone { reply, .. } => one_message(guard, reply).await?,
-        Event::ToolGated { decision, tags, .. } => {
-            if let Decision::Deny { reason } = decision {
-                slot(guard, reason).await?;
+        Event::ToolGated {
+            decision,
+            tags,
+            arguments,
+            ..
+        } => {
+            match decision {
+                Decision::Deny { reason } => slot(guard, reason).await?,
+                Decision::Propose { approval } => slot(guard, approval).await?,
+                Decision::Allow | Decision::Await { .. } | Decision::Halt { .. } => {}
             }
             for tag in tags {
                 slot(guard, &mut tag.value).await?;
+            }
+            if let Some(arguments) = arguments {
+                guard.value(arguments).await?;
             }
         }
         Event::ToolDone { outcome, .. } => outcome_text(guard, outcome).await?,
@@ -402,6 +415,49 @@ mod tests {
     }
 
     #[test]
+    fn a_gate_ruling_journals_its_reason_approval_and_arguments_through_the_guard() {
+        let arguments = Some(serde_json::json!({"to": ["ada@b.ch"], "n": 2}));
+        let masked = Some(serde_json::json!({"to": ["[masked]"], "n": 2}));
+        let cases = [
+            (
+                Decision::Deny {
+                    reason: "no ada@b.ch".into(),
+                },
+                Decision::Deny {
+                    reason: "no [masked]".into(),
+                },
+            ),
+            (
+                Decision::Propose {
+                    approval: "ap-ada@b.ch".into(),
+                },
+                Decision::Propose {
+                    approval: "ap-[masked]".into(),
+                },
+            ),
+            (Decision::Allow, Decision::Allow),
+        ];
+        for (decision, want) in cases {
+            let gated = Event::ToolGated {
+                call: crate::CallId::new("c1"),
+                decision,
+                by: None,
+                tags: Vec::new(),
+                arguments: arguments.clone(),
+            };
+            let Event::ToolGated {
+                decision,
+                arguments,
+                ..
+            } = ready(scrub_event(&MaskEngine, &gated)).unwrap()
+            else {
+                panic!("expected ToolGated");
+            };
+            assert_eq!((decision, arguments), (want, masked.clone()));
+        }
+    }
+
+    #[test]
     fn text_inside_a_multimodal_message_is_scrubbed() {
         let mut message = Message {
             role: Role::User,
@@ -566,6 +622,11 @@ mod tests {
                     tags: std::collections::BTreeMap::from([("contact".into(), "ada@b.ch".into())]),
                 },
                 response_format: Some(format),
+                texts: Box::new(crate::ToolTexts {
+                    rejected: Some("ask ada@b.ch".into()),
+                    ..Default::default()
+                }),
+                stop_on_reject: false,
             },
             parent: None,
             tainted: false,
@@ -581,5 +642,6 @@ mod tests {
             Some("[masked]")
         );
         assert_eq!(pin.response_format, req.response_format);
+        assert_eq!(pin.texts.rejected.as_deref(), Some("ask [masked]"));
     }
 }

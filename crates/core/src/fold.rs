@@ -7,7 +7,8 @@ use std::time::Duration;
 use crate::{
     CallId, ChildKey, Completion, Decision, EDGES, Effect, Epoch, Event, FinishReason,
     HarnessError, Message, ParentRef, Pin, Recorded, Recovery, Resolution, Role, RunId, Seq,
-    Signal, State, StopReason, Tag, Timestamp, ToolCall, ToolOutcome, Usage, Verdict, Wait, WaitId,
+    Signal, State, StopReason, Tag, Timestamp, ToolCall, ToolOutcome, ToolTexts, Usage, Verdict,
+    Wait, WaitId,
 };
 
 pub type FoldError = HarnessError;
@@ -27,10 +28,14 @@ pub struct PendingRetry {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CallState {
+    /// The call as the model made it. Gate hooks rule on this.
     pub call: ToolCall,
     pub decision: Option<Decision>,
     /// Tags of the latest gate ruling on this call.
     pub tags: Vec<Tag>,
+    /// Arguments of the latest gate ruling, which the tool runs with in
+    /// place of the model's. `None` runs the model's.
+    pub arguments: Option<serde_json::Value>,
     /// The waits that held this call, in the order they resolved.
     pub resolved: Vec<ResolvedWait>,
     pub started: Option<Effect>,
@@ -44,6 +49,17 @@ impl CallState {
             matches!(&r.wait, Wait::Approval { id, .. } if id == wait)
                 && r.signal.resolution == Resolution::Approved
         })
+    }
+
+    /// The call the tool runs: the model's, with the ruling's arguments.
+    pub fn runs(&self) -> ToolCall {
+        ToolCall {
+            arguments: self
+                .arguments
+                .clone()
+                .unwrap_or_else(|| self.call.arguments.clone()),
+            ..self.call.clone()
+        }
     }
 }
 
@@ -262,6 +278,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     call: call.clone(),
                     decision: None,
                     tags: Vec::new(),
+                    arguments: None,
                     resolved: Vec::new(),
                     started: None,
                     outcome: call
@@ -324,15 +341,21 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             call,
             decision,
             tags,
+            arguments,
             ..
         } => {
             let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
             c.decision = Some(decision.clone());
             c.tags = tags.clone();
+            c.arguments = arguments.clone();
             match decision {
                 Decision::Deny { reason } => {
                     let reason = reason.clone();
                     c.outcome = Some(ToolOutcome::Denied { reason });
+                }
+                Decision::Propose { approval } => {
+                    let approval = approval.clone();
+                    c.outcome = Some(ToolOutcome::Proposed { approval });
                 }
                 Decision::Await { wait } => {
                     let child_done = match wait {
@@ -395,6 +418,14 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     signal: signal.clone(),
                 });
             }
+            let denial = match (&wait, &signal.resolution) {
+                (Wait::Approval { .. }, Resolution::Rejected { reason })
+                    if s.pin.as_ref().is_some_and(|pin| pin.stop_on_reject) =>
+                {
+                    Some(reason.clone())
+                }
+                _ => None,
+            };
             match (wait, &signal.resolution) {
                 (Wait::Approval { call, .. }, Resolution::Approved) => {
                     if let Some(c) = call_mut(&mut s.calls, &call) {
@@ -463,7 +494,16 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 ) => {}
                 _ => return Err(HarnessError::StaleSignal),
             }
-            settle(&mut s)
+            match denial {
+                Some(reason) => {
+                    s.stop = Some(StopReason::Denied);
+                    s.stop_detail = (!reason.is_empty()).then_some(reason);
+                    s.waits.clear();
+                    close_batch(&mut s);
+                    State::Closing
+                }
+                None => settle(&mut s),
+            }
         }
         Event::OutputChecked { verdict, .. } => {
             s.stop = match verdict {
@@ -640,24 +680,10 @@ fn settle(s: &mut RunState) -> State {
 
 /// Answers every call in the history and empties the batch.
 fn close_batch(s: &mut RunState) {
+    let defaults = ToolTexts::default();
+    let texts = s.pin.as_ref().map_or(&defaults, |pin| &pin.texts);
     for c in s.calls.drain(..) {
-        let content = match c.outcome {
-            Some(ToolOutcome::Ok { content, .. }) => content,
-            Some(ToolOutcome::Denied { reason }) => {
-                if reason.is_empty() {
-                    "denied".into()
-                } else {
-                    format!("denied: {reason}")
-                }
-            }
-            Some(ToolOutcome::Failed { message }) => message,
-            Some(ToolOutcome::Cancelled) => "cancelled".into(),
-            Some(ToolOutcome::Proposed { approval }) => {
-                format!("proposed for approval: {approval}")
-            }
-            Some(ToolOutcome::Unknown) => "outcome unknown".into(),
-            None => "skipped".into(),
-        };
+        let content = reply(&c, texts);
         s.history.push(Message {
             tool_call_id: Some(c.call.id),
             name: Some(c.call.name),
@@ -666,6 +692,46 @@ fn close_batch(s: &mut RunState) {
     }
     for content in s.pending_user.drain(..) {
         s.history.push(message(Role::User, content));
+    }
+}
+
+/// What the model reads for a call: its content, or the pin's text for how
+/// it settled, or the default text.
+fn reply(c: &CallState, texts: &ToolTexts) -> String {
+    let fill = |text: &Option<String>, slot: &str, value: &str, default: String| {
+        text.as_ref()
+            .map_or(default, |text| text.replace(slot, value))
+    };
+    let plain = |text: &Option<String>, default: &str| text.clone().unwrap_or(default.into());
+    match &c.outcome {
+        Some(ToolOutcome::Ok { content, .. }) => content.clone(),
+        Some(ToolOutcome::Failed { message }) => message.clone(),
+        Some(ToolOutcome::Denied { reason }) => {
+            let rejected = c
+                .resolved
+                .last()
+                .filter(|r| matches!(r.signal.resolution, Resolution::Rejected { .. }));
+            let text = match rejected.map(|r| &r.wait) {
+                Some(Wait::Approval { .. }) => &texts.rejected,
+                Some(Wait::Connector { .. }) => &texts.dismissed,
+                _ => &texts.denied,
+            };
+            let default = if reason.is_empty() {
+                "denied".into()
+            } else {
+                format!("denied: {reason}")
+            };
+            fill(text, "{reason}", reason, default)
+        }
+        Some(ToolOutcome::Proposed { approval }) => fill(
+            &texts.proposed,
+            "{approval}",
+            approval,
+            format!("proposed for approval: {approval}"),
+        ),
+        Some(ToolOutcome::Cancelled) => plain(&texts.cancelled, "cancelled"),
+        Some(ToolOutcome::Unknown) => plain(&texts.unknown, "outcome unknown"),
+        None => plain(&texts.skipped, "skipped"),
     }
 }
 
@@ -705,7 +771,7 @@ pub(crate) mod tests {
         let reply = |calls: &[&str]| Event::ModelDone { turn: 1, finish: FinishReason::ToolCalls, usage: Usage { input: 2, output: 1, ..Usage::default() },
             reply: Message { tool_calls: calls.iter().map(|id| ToolCall { id: CallId::new(*id), name: "grep".into(),
                 arguments: json!({}), invalid: None }).collect(), ..msg(Role::Assistant, "ok") } };
-        let gate = |call, decision| Event::ToolGated { call: CallId::new(call), decision, by: None, tags: vec![] };
+        let gate = |call, decision| Event::ToolGated { call: CallId::new(call), decision, by: None, tags: vec![], arguments: None };
         let ask = |call, wait| gate(call, Decision::Await { wait });
         let start = |call, effect| Event::ToolStarted { call: CallId::new(call), effect, key: IdemKey::new(call) };
         let resolved = |wait, signal| Event::WaitResolved { wait: WaitId::new(wait), signal };
@@ -714,7 +780,8 @@ pub(crate) mod tests {
         let pin = Pin { schema: 1, instructions: String::new(), model: "m".into(), max_turns: 8,
             max_repairs: 1, max_tokens: None, budget_tokens: None, temperature: None, max_child_depth: None,
             max_children: None, max_repeat_calls: None, max_model_attempts: None, fallback_models: Vec::new(),
-            compact_tokens: None, meta: RunMeta::default(), response_format: None, tools: BTreeMap::new() };
+            compact_tokens: None, meta: RunMeta::default(), response_format: None, tools: BTreeMap::new(),
+            texts: Box::default(), stop_on_reject: false };
         let kb = HistoryEdit { from: 0, to: 0, insert: vec![msg(Role::System, "kb")], source: None, usage: Usage::default() };
         let (w, c) = (|id: &str| WaitId::new(id), |id: &str| CallId::new(id));
         let script = vec![
@@ -819,6 +886,167 @@ pub(crate) mod tests {
         assert_eq!(pin.compact_tokens, None);
         assert!(pin.meta.is_empty());
         assert_eq!(pin.response_format, None);
+        assert!(pin.texts.is_empty() && !pin.stop_on_reject);
+    }
+
+    /// One batch whose calls settle every way a call can without content,
+    /// and what the model reads for each, with the default texts or the
+    /// pin's.
+    #[test]
+    fn each_settled_call_reads_the_pins_text_or_the_default() {
+        let (j, _) = journal();
+        let Event::RunStarted { pin, .. } = &j[0].event else {
+            panic!("journal starts with RunStarted");
+        };
+        let ids = ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"];
+        let (c, w) = (|id: &str| CallId::new(id), |id: &str| WaitId::new(id));
+        let gate = |id: &str, decision| Event::ToolGated {
+            call: c(id),
+            decision,
+            by: None,
+            tags: vec![],
+            arguments: None,
+        };
+        let ask = |id: &str, wait| gate(id, Decision::Await { wait });
+        let done = |id: &str, outcome| Event::ToolDone {
+            call: c(id),
+            outcome,
+            untrusted: false,
+        };
+        let start = |id: &str, effect| Event::ToolStarted {
+            call: c(id),
+            effect,
+            key: IdemKey::new(id),
+        };
+        let resolved = |id: &str, signal| Event::WaitResolved {
+            wait: w(id),
+            signal,
+        };
+        let events = |pin: Pin| {
+            vec![
+                Event::RunStarted {
+                    input: RunInput::default(),
+                    pin,
+                    parent: None,
+                    tainted: false,
+                },
+                Event::ModelStarted {
+                    turn: 1,
+                    attempt: 0,
+                    request: RequestRecord::stub("m"),
+                },
+                Event::ModelDone {
+                    turn: 1,
+                    usage: Usage::default(),
+                    finish: FinishReason::ToolCalls,
+                    reply: Message {
+                        tool_calls: ids
+                            .iter()
+                            .map(|id| ToolCall {
+                                id: c(id),
+                                name: "grep".into(),
+                                arguments: json!({}),
+                                invalid: None,
+                            })
+                            .collect(),
+                        ..message(Role::Assistant, String::new())
+                    },
+                },
+                gate(
+                    "c1",
+                    Decision::Deny {
+                        reason: "outside scope".into(),
+                    },
+                ),
+                gate(
+                    "c2",
+                    Decision::Propose {
+                        approval: "ap-2".into(),
+                    },
+                ),
+                ask(
+                    "c3",
+                    Wait::Approval {
+                        id: w("w3"),
+                        call: c("c3"),
+                    },
+                ),
+                ask(
+                    "c4",
+                    Wait::Connector {
+                        id: w("w4"),
+                        call: c("c4"),
+                    },
+                ),
+                ask(
+                    "c5",
+                    Wait::Approval {
+                        id: w("w5"),
+                        call: c("c5"),
+                    },
+                ),
+                gate("c6", Decision::Allow),
+                gate("c7", Decision::Allow),
+                gate("c8", Decision::Allow),
+                resolved("w3", Signal::rejected("not now", None)),
+                resolved("w4", Signal::rejected("closed", None)),
+                resolved("w5", Signal::expired()),
+                start("c6", Effect::Read),
+                done("c6", ToolOutcome::Cancelled),
+                start("c7", Effect::Idempotent),
+                done("c7", ToolOutcome::Unknown),
+                Event::RunStopping {
+                    reason: StopReason::Cancelled,
+                    hook: None,
+                    detail: None,
+                },
+            ]
+        };
+        let read = |pin: Pin| {
+            let log: Vec<_> = (1..).zip(events(pin)).map(|(n, e)| rec(n, e)).collect();
+            let s = fold(&RunId::new("r1"), &log).unwrap();
+            assert_eq!(s.state, State::Closing);
+            let replies = s.history.iter().filter(|m| m.role == Role::Tool);
+            replies.map(|m| m.content.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            read(pin.clone()),
+            [
+                "denied: outside scope",
+                "proposed for approval: ap-2",
+                "denied: not now",
+                "denied: closed",
+                "denied: expired",
+                "cancelled",
+                "outcome unknown",
+                "skipped",
+            ]
+        );
+        let texts = ToolTexts {
+            denied: Some("{reason}".into()),
+            rejected: Some("user denied approval".into()),
+            dismissed: Some("the person dismissed the connector".into()),
+            proposed: Some("Proposed as {approval}. It has not run.".into()),
+            cancelled: Some("stopped while running".into()),
+            unknown: Some("outcome unknown: check first".into()),
+            skipped: Some("not run".into()),
+        };
+        assert_eq!(
+            read(Pin {
+                texts: Box::new(texts),
+                ..pin.clone()
+            }),
+            [
+                "outside scope",
+                "Proposed as ap-2. It has not run.",
+                "user denied approval",
+                "the person dismissed the connector",
+                "expired",
+                "stopped while running",
+                "outcome unknown: check first",
+                "not run",
+            ]
+        );
     }
 
     #[test]
@@ -832,6 +1060,7 @@ pub(crate) mod tests {
         let mut state = RunState::new(RunId::new("r1"));
         state.state = State::Tools;
         state.calls.push(CallState {
+            arguments: None,
             call: ToolCall {
                 id: CallId::new("c1"),
                 name: "grep".into(),
@@ -950,6 +1179,8 @@ pub(crate) mod tests {
         let call = CallId::new("c1");
         let wait = WaitId::new("approve");
         let pin = Pin {
+            texts: Default::default(),
+            stop_on_reject: false,
             schema: 1,
             instructions: String::new(),
             model: "m".into(),
@@ -1001,6 +1232,7 @@ pub(crate) mod tests {
                 },
             },
             Event::ToolGated {
+                arguments: None,
                 call: call.clone(),
                 decision: Decision::Await {
                     wait: Wait::Approval {
@@ -1034,6 +1266,8 @@ pub(crate) mod tests {
         let parent = RunId::new("parent");
         let child = RunId::new("kid");
         let pin = Pin {
+            texts: Default::default(),
+            stop_on_reject: false,
             schema: 1,
             instructions: String::new(),
             model: "m".into(),
@@ -1101,6 +1335,8 @@ pub(crate) mod tests {
         let parent = RunId::new("parent");
         let child = RunId::new("kid");
         let pin = Pin {
+            texts: Default::default(),
+            stop_on_reject: false,
             schema: 1,
             instructions: String::new(),
             model: "m".into(),
@@ -1187,6 +1423,8 @@ pub(crate) mod tests {
     fn child_usage_stops_the_parent_at_the_next_turn() {
         let parent = RunId::new("parent");
         let pin = Pin {
+            texts: Default::default(),
+            stop_on_reject: false,
             schema: 1,
             instructions: String::new(),
             model: "m".into(),
@@ -1246,6 +1484,8 @@ pub(crate) mod tests {
     fn an_old_child_completed_without_usage_folds() {
         let parent = RunId::new("parent");
         let pin = Pin {
+            texts: Default::default(),
+            stop_on_reject: false,
             schema: 1,
             instructions: String::new(),
             model: "m".into(),
@@ -1317,6 +1557,8 @@ pub(crate) mod tests {
     fn completion_delivered_moves_entry_and_formats_fallback() {
         let parent = RunId::new("parent");
         let pin = Pin {
+            texts: Default::default(),
+            stop_on_reject: false,
             schema: 1,
             instructions: String::new(),
             model: "m".into(),
@@ -1431,6 +1673,7 @@ pub(crate) mod tests {
         let call_id = CallId::new("c1");
         let wait_id = WaitId::new("w1");
         let base_call = || CallState {
+            arguments: None,
             call: ToolCall {
                 id: call_id.clone(),
                 name: "grep".into(),
@@ -1612,6 +1855,7 @@ pub(crate) mod tests {
         let mut s = RunState::new(RunId::new("r1"));
         s.state = State::Gate;
         s.calls.push(CallState {
+            arguments: None,
             call: ToolCall {
                 id: CallId::new("c1"),
                 name: "grep".into(),
@@ -1671,6 +1915,7 @@ pub(crate) mod tests {
         let mut s = RunState::new(RunId::new("r1"));
         s.state = State::Gate;
         s.calls.push(CallState {
+            arguments: None,
             call: ToolCall {
                 id: call.clone(),
                 name: "await_child".into(),
@@ -1696,6 +1941,7 @@ pub(crate) mod tests {
             &rec(
                 1,
                 Event::ToolGated {
+                    arguments: None,
                     call,
                     decision: Decision::Await {
                         wait: Wait::Child {
@@ -1730,6 +1976,7 @@ pub(crate) mod tests {
             ..message(Role::Assistant, "ask".into())
         });
         s.calls.push(CallState {
+            arguments: None,
             call: ToolCall {
                 id: call.clone(),
                 name: "grep".into(),
