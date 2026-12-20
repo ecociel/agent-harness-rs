@@ -80,6 +80,8 @@ pub struct RunState {
     pub block_through: Option<u32>,
     /// An untrusted tool has returned content. Sticky for the rest of the run.
     pub tainted: bool,
+    /// Admission hooks have already run once for this journal.
+    pub before_run_done: bool,
 }
 
 impl RunState {
@@ -109,6 +111,7 @@ impl RunState {
             compact_now: false,
             block_through: None,
             tainted: false,
+            before_run_done: false,
         }
     }
 }
@@ -167,6 +170,10 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             } else {
                 from
             }
+        }
+        Event::BeforeRunPassed => {
+            s.before_run_done = true;
+            State::Compose
         }
         Event::HistoryEdited { hook, edit } => {
             let (start, end) = (edit.from as usize, edit.to as usize);

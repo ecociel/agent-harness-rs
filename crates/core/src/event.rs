@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 
 /// The journal format version every `Recorded` carries.
-pub const SCHEMA_VERSION: u16 = 1;
+pub const SCHEMA_VERSION: u16 = 2;
 
 /// Wall-clock time in unix milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -357,6 +357,8 @@ pub enum Event {
     RunClaimed {
         epoch: Epoch,
     },
+    /// Admission hooks accepted the run.
+    BeforeRunPassed,
     HistoryEdited {
         hook: String,
         edit: HistoryEdit,
@@ -516,6 +518,7 @@ mod tests {
                     "max_repairs": 2, "max_tokens": 512, "tools": {"grep": "fp1"}},
                 "parent": {"run": "p"}})),
             (Event::RunClaimed { epoch: Epoch::new(2) }, json!({"kind": "run_claimed", "epoch": 2})),
+            (Event::BeforeRunPassed, json!({"kind": "before_run_passed"})),
             (Event::HistoryEdited { hook: "compact".into(),
                 edit: HistoryEdit { from: 0, to: 3, insert: vec![hi.clone()], source: None, usage: Usage::default() } },
              json!({"kind": "history_edited", "hook": "compact", "edit": {"from": 0, "to": 3, "with": [hi_json]}})),
@@ -574,7 +577,7 @@ mod tests {
             let rec = recorded(i as u64, event);
             assert_eq!(rec.event.kind().as_str(), want["kind"], "kind {i}");
             let fields = want.as_object_mut().unwrap();
-            fields.insert("schema".into(), json!(1));
+            fields.insert("schema".into(), json!(SCHEMA_VERSION));
             fields.insert("seq".into(), json!(i));
             fields.insert("at".into(), json!(1_700_000_000_000u64));
             assert_eq!(serde_json::to_value(&rec).unwrap(), want, "encode {i}");
@@ -608,8 +611,8 @@ mod tests {
 
     #[test]
     fn extra_fields_are_ignored() {
-        let raw = json!({"schema": 1, "seq": 3, "at": 1_700_000_000_000u64, "kind": "tool_lost",
-            "call": "c1", "trace": "abc", "extra": {"nested": true}});
+        let raw = json!({"schema": SCHEMA_VERSION, "seq": 3, "at": 1_700_000_000_000u64,
+            "kind": "tool_lost", "call": "c1", "trace": "abc", "extra": {"nested": true}});
         let want = recorded(
             3,
             Event::ToolLost {
