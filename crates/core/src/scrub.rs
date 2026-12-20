@@ -4,9 +4,10 @@ use std::future::Future;
 
 use serde_json::Value;
 
+use crate::request::{self, RequestRecord};
 use crate::{
     Decision, Event, HarnessError, Message, Request, Resolution, ResponseFormat, RevealError,
-    RevealPaths, RunMeta, Signal, ToolOutcome, Verdict,
+    RevealPaths, RunMeta, RunState, Signal, ToolOutcome, ToolSpec, Verdict,
 };
 
 pub trait Engine: Send + Sync {
@@ -154,7 +155,6 @@ pub(crate) async fn scrub_event<G: Engine>(
             messages(guard, &mut edit.insert).await?;
             slot_opt(guard, &mut edit.source).await?;
         }
-        Event::ModelStarted { request, .. } => scrub_request(guard, request).await?,
         Event::ModelDone { reply, .. } => one_message(guard, reply).await?,
         Event::ToolGated { decision, tags, .. } => {
             if let Decision::Deny { reason } = decision {
@@ -179,7 +179,9 @@ pub(crate) async fn scrub_event<G: Engine>(
         Event::ChildCompleted { completion, .. } => {
             slot_opt(guard, &mut completion.output).await?;
         }
-        Event::RunClaimed { .. }
+        // `record` scrubs a request record before it hashes the request.
+        Event::ModelStarted { .. }
+        | Event::RunClaimed { .. }
         | Event::BeforeRunPassed
         | Event::ModelFailed { .. }
         | Event::ModelLost { .. }
@@ -233,14 +235,38 @@ pub(crate) async fn scrub_request<G: Engine>(
     request: &mut Request,
 ) -> Result<(), HarnessError> {
     messages(guard, &mut request.messages).await?;
-    for tool in &mut request.tools {
+    tools(guard, &mut request.tools).await?;
+    if let Some(format) = &mut request.response_format {
+        scrub_response_format(guard, format).await?;
+    }
+    Ok(())
+}
+
+/// Scrubs `request`, sent from `state`, and returns its record. The base
+/// messages came from the journal and passed the guard already, so only
+/// the messages that differ from them pass it again.
+pub(crate) async fn record<G: Engine>(
+    guard: &G,
+    state: &RunState,
+    request: &mut Request,
+) -> Result<RequestRecord, HarnessError> {
+    let changes = request::diff(state, &request.messages);
+    for (_, sent) in &changes {
+        messages(guard, &mut request.messages[sent.clone()]).await?;
+    }
+    tools(guard, &mut request.tools).await?;
+    if let Some(format) = &mut request.response_format {
+        scrub_response_format(guard, format).await?;
+    }
+    Ok(RequestRecord::of(state, request, &changes))
+}
+
+async fn tools<G: Engine>(guard: &G, tools: &mut [ToolSpec]) -> Result<(), HarnessError> {
+    for tool in tools {
         slot(guard, &mut tool.description).await?;
         if let Some(parameters) = &mut tool.parameters {
             guard.value(parameters).await?;
         }
-    }
-    if let Some(format) = &mut request.response_format {
-        scrub_response_format(guard, format).await?;
     }
     Ok(())
 }

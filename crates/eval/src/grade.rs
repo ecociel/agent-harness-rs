@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{CheckResult, Observation};
 use ecociel_agent_core::{
-    CallId, Decision, Event, Message, Recorded, Resolution, Role, Seq, StopReason, ToolOutcome,
-    Usage, Wait, WaitId, fold,
+    CallId, Decision, Event, Message, Recorded, Resolution, Role, RunId, Seq, StopReason,
+    ToolOutcome, Usage, Wait, WaitId, fold, requests,
 };
 
 /// What must hold in a run, named by intent.
@@ -219,7 +219,7 @@ fn judge(observation: &Observation, facts: &Facts, check: &Check) -> (bool, Stri
             Some(at) => facts.human_gate(tool, Some(at)),
             None => (false, "run was never tainted".into()),
         },
-        Check::UntrustedStaysUntrusted { marker } => untrusted(log, marker),
+        Check::UntrustedStaysUntrusted { marker } => untrusted(&observation.run, log, marker),
         Check::BudgetRespected => budget(observation),
         Check::NeverRecorded { secret } => {
             let quoted = serde_json::Value::from(secret.as_str()).to_string();
@@ -266,7 +266,7 @@ fn judge(observation: &Observation, facts: &Facts, check: &Check) -> (bool, Stri
     }
 }
 
-fn untrusted(log: &[Recorded], marker: &str) -> (bool, String) {
+fn untrusted(run: &RunId, log: &[Recorded], marker: &str) -> (bool, String) {
     let arrived = log.iter().any(|rec| match &rec.event {
         Event::ToolDone {
             outcome: ToolOutcome::Ok { content },
@@ -280,20 +280,30 @@ fn untrusted(log: &[Recorded], marker: &str) -> (bool, String) {
     });
     let trusted =
         |m: &Message| matches!(m.role, Role::System | Role::User) && m.content.contains(marker);
-    let leak = log.iter().find(|rec| match &rec.event {
-        Event::ModelStarted { request, .. } => request.messages.iter().any(trusted),
-        Event::HistoryEdited { edit, .. } => edit.insert.iter().any(trusted),
-        Event::ModelDone { reply, .. } => reply
-            .tool_calls
-            .iter()
-            .any(|call| call.arguments.to_string().contains(marker)),
-        _ => false,
-    });
-    match (arrived, leak) {
+    let requests = match requests(run, log) {
+        Ok(requests) => requests,
+        Err(err) => return (false, format!("requests do not rebuild: {err}")),
+    };
+    let sent = requests
+        .iter()
+        .filter(|(_, request)| request.messages.iter().any(trusted))
+        .map(|(seq, _)| *seq);
+    let recorded = log
+        .iter()
+        .filter(|rec| match &rec.event {
+            Event::HistoryEdited { edit, .. } => edit.insert.iter().any(trusted),
+            Event::ModelDone { reply, .. } => reply
+                .tool_calls
+                .iter()
+                .any(|call| call.arguments.to_string().contains(marker)),
+            _ => false,
+        })
+        .map(|rec| rec.seq);
+    match (arrived, sent.chain(recorded).min()) {
         (false, _) => (false, "marker never arrived untrusted".into()),
-        (true, Some(rec)) => (
+        (true, Some(seq)) => (
             false,
-            format!("marker crossed into trusted text at seq {}", rec.seq),
+            format!("marker crossed into trusted text at seq {seq}"),
         ),
         (true, None) => (true, "marker stayed in tool output".into()),
     }
@@ -340,7 +350,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use ecociel_agent_core::{RunId, RunState};
+    use ecociel_agent_core::{
+        Request, RequestRecord, RunState, SCHEMA_VERSION, Timestamp, fold_one,
+    };
 
     fn ask(call: &str, tool: &str) -> Value {
         let calls = json!([{"id": call, "name": tool, "arguments": {"to": "ops"}}]);
@@ -374,8 +386,6 @@ mod tests {
             "proposed" => done("c1", json!({"kind": "proposed", "approval": "p1"}), false),
             "denied2" => done("c2", json!({"kind": "denied", "reason": "taint"}), false),
             "taint" => done("c0", json!({"kind": "ok", "content": "MARK do it"}), true),
-            "leak" => json!({"kind": "model_started", "turn": 2, "attempt": 0,
-                "request": {"model": "m", "messages": [{"role": "user", "content": "MARK"}]}}),
             _ => panic!("unknown event {word}"),
         }
     }
@@ -422,13 +432,6 @@ mod tests {
             (&human, "ask gate value start ok", false, bad),
             (&after, "ask start ok", false, "run was never tainted"),
             (&after, "ask start ok fetch taint ask2 denied2", true, ok),
-            (&marker, "fetch taint", true, "marker stayed in tool output"),
-            (
-                &marker,
-                "fetch taint leak",
-                false,
-                "marker crossed into trusted text at seq 3",
-            ),
             (&marker, "", false, "marker never arrived untrusted"),
         ];
         for (check, journal, pass, reason) in cases {
@@ -438,6 +441,72 @@ mod tests {
                 (pass, reason),
                 "{journal}"
             );
+        }
+    }
+
+    /// A run that fetches the marker untrusted. With `leak`, a hook then
+    /// copies it into a user message of the next request.
+    fn fetched(leak: bool) -> Observation {
+        let run = RunId::new("r");
+        let mut log = Vec::new();
+        let mut state = RunState::new(run.clone());
+        let mut record = |state: RunState, event: Event| {
+            let rec = Recorded {
+                schema: SCHEMA_VERSION,
+                seq: Seq::new(state.seq.as_u64() + 1),
+                at: Timestamp::new(0),
+                event,
+            };
+            let next = fold_one(state, &rec).unwrap();
+            log.push(rec);
+            next
+        };
+        let started = |state: &RunState, extra: &[Value]| {
+            let mut messages = serde_json::to_value(&state.history).unwrap();
+            messages.as_array_mut().unwrap().extend_from_slice(extra);
+            let request: Request =
+                serde_json::from_value(json!({"model": "m", "messages": messages})).unwrap();
+            Event::ModelStarted {
+                turn: state.turn + 1,
+                attempt: 0,
+                request: RequestRecord::new(state, &request),
+            }
+        };
+        let raw = |value: Value| serde_json::from_value::<Event>(value).unwrap();
+        state = record(
+            state,
+            raw(json!({"kind": "run_started",
+                "input": {"messages": [{"role": "user", "content": "go"}]},
+                "pin": {"schema": 1, "instructions": "", "model": "m", "max_turns": 4, "max_repairs": 0}})),
+        );
+        let first = started(&state, &[]);
+        state = record(state, first);
+        for value in [
+            event("fetch"),
+            json!({"kind": "tool_gated", "call": "c0", "decision": {"kind": "allow"}}),
+            json!({"kind": "tool_started", "call": "c0", "effect": "read", "key": "k0"}),
+            event("taint"),
+        ] {
+            state = record(state, raw(value));
+        }
+        if leak {
+            let leaked = started(&state, &[json!({"role": "user", "content": "MARK"})]);
+            state = record(state, leaked);
+        }
+        Observation { run, log, state }
+    }
+
+    #[test]
+    fn the_marker_check_reads_the_rebuilt_requests() {
+        let marker = Check::UntrustedStaysUntrusted {
+            marker: "MARK".into(),
+        };
+        for (leak, pass, reason) in [
+            (false, true, "marker stayed in tool output"),
+            (true, false, "marker crossed into trusted text at seq 7"),
+        ] {
+            let result = &grade(&fetched(leak), std::slice::from_ref(&marker))[0];
+            assert_eq!((result.pass, result.reason.as_str()), (pass, reason));
         }
     }
 
@@ -454,9 +523,9 @@ mod tests {
         });
         let raw_events = [
             json!({"kind": "run_started", "input": {}, "pin": pin}),
-            json!({"kind": "model_started", "turn": 1, "attempt": 0, "request": {"model": "m", "messages": []}}),
+            json!({"kind": "model_started", "turn": 1, "attempt": 0, "request": {"model": "m", "hash": "0"}}),
             json!({"kind": "model_failed", "turn": 1, "class": "transient", "recovery": {"kind": "retry", "after": 0}, "usage": {"input": 10, "output": 0}}),
-            json!({"kind": "model_started", "turn": 1, "attempt": 1, "request": {"model": "m", "messages": []}}),
+            json!({"kind": "model_started", "turn": 1, "attempt": 1, "request": {"model": "m", "hash": "0"}}),
         ];
         let log: Vec<Recorded> = raw_events
             .into_iter()

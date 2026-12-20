@@ -9,10 +9,11 @@ use std::collections::BTreeMap;
 
 use crate::{
     ChildKey, ChildTask, Epoch, Event, HarnessError, IdemKey, Journal, LineageReader, Pin,
-    Recorded, Request, RunId, RunInput, SCHEMA_VERSION, Seq, Timestamp, fold,
+    Recorded, Request, RequestRecord, RunId, RunInput, RunState, SCHEMA_VERSION, Seq, Timestamp,
+    fold,
 };
 
-fn sample() -> Vec<Event> {
+pub(crate) fn sample() -> Vec<Event> {
     let pin = Pin {
         schema: 1,
         instructions: String::new(),
@@ -40,6 +41,9 @@ fn sample() -> Vec<Event> {
         temperature: None,
         response_format: None,
     };
+    let mut started = RunState::new(RunId::new("sample"));
+    started.pin = Some(pin.clone());
+    let request = RequestRecord::new(&started, &request);
     vec![
         Event::RunStarted {
             input: RunInput::default(),
