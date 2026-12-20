@@ -540,13 +540,16 @@ fn resolve_needs_only_the_journal_and_says_why_a_signal_resolves_nothing() {
                 signal,
             ))
         };
-        let missing = [
-            answer(&case.run, "ap-9", ada.clone()),
-            answer(&RunId::new("no-run"), "ap-1", ada.clone()),
-        ];
-        for got in missing {
-            assert!(matches!(got, Err(ResolveError::NoSuchWait)), "{got:?}");
-        }
+        let missing = answer(&case.run, "ap-9", ada.clone());
+        assert!(
+            matches!(missing, Err(ResolveError::NoSuchWait)),
+            "{missing:?}"
+        );
+        let no_run = answer(&RunId::new("no-run"), "ap-1", ada.clone());
+        assert!(
+            matches!(no_run, Err(ResolveError::Harness(HarnessError::NoSuchRun))),
+            "{no_run:?}"
+        );
         let unfit = answer(&case.run, "ap-1", Signal::value("yes", None));
         assert!(
             matches!(

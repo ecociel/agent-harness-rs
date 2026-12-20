@@ -19,8 +19,9 @@ use crate::ResolveError;
 ///   resolution of it. A wait a stop closed is one.
 /// - [`ResolveError::AlreadyResolved`]: `wait` resolved with another signal,
 ///   which the error holds.
-/// - [`ResolveError::Harness`]: the journal failed, the guard failed, or the
-///   signal does not fit the wait, such as an approval for a timer.
+/// - [`ResolveError::Harness`]: the run has no journal (`NoSuchRun`), the
+///   journal or the guard failed, or the signal does not fit the wait, such
+///   as an approval for a timer.
 pub async fn resolve<J: Journal, G: Engine, C: Clock>(
     journal: &J,
     guard: &G,
@@ -50,6 +51,9 @@ async fn resolve_recorded<J: Journal, G: Engine, C: Clock>(
     let events = std::slice::from_ref(&event);
     for _ in 0..32 {
         let log = journal.read(run, Seq::new(0)).await?;
+        if log.is_empty() {
+            return Err(crate::HarnessError::NoSuchRun.into());
+        }
         let state = fold(run, &log)?;
         if !state.waits.iter().any(|w| w.id() == wait) {
             resolved_before(&log, wait, &signal)?;
