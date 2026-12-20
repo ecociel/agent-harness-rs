@@ -27,8 +27,8 @@ pub trait ModelObserve: Send + Sync {
 
 /// Observes a tool call. Defaults do nothing.
 ///
-/// `before` sees the call as journaled, with its redacted arguments in
-/// `ctx.call.arguments`. `after` receives the leaf's raw result, before the
+/// `before` sees the call it runs, with the redacted arguments of its gate
+/// ruling in `ctx.call.arguments`. `after` receives the leaf's raw result, before the
 /// runner redacts it for the journal. The observer is trusted host code,
 /// with the same trust as the tool. It must not log or export that content.
 /// Metrics use the outcome's kind and length.

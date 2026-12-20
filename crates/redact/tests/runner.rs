@@ -166,6 +166,8 @@ fn pin() -> Pin {
         meta: Default::default(),
         response_format: None,
         tools: std::collections::BTreeMap::new(),
+        texts: Default::default(),
+        stop_on_reject: false,
     }
 }
 
@@ -231,6 +233,7 @@ mod redact_proof {
     ) {
         let mut input = input(run);
         input.input.messages[0].content = SECRET.into();
+        input.pin.texts.rejected = Some(format!("ask {SECRET}"));
         (
             input,
             Agent::new(

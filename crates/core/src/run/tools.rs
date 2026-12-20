@@ -42,14 +42,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         let hook = self.hooks.before_tool(&state, &call, found.spec()).await;
         let event = match found.spec() {
             None => unresolved(&id, &call, hook),
-            Some(_) => hook.unwrap_or_else(|| Event::ToolGated {
-                call: id.clone(),
-                decision: Decision::Deny {
-                    reason: format!("tool not allowed: {}", call.name),
-                },
-                by: None,
-                tags: Vec::new(),
-            }),
+            Some(_) => {
+                hook.unwrap_or_else(|| denied(&id, format!("tool not allowed: {}", call.name)))
+            }
         };
         let event = allow_if_granted(&state, event);
         self.record_step(state, fence, event).await
@@ -78,7 +73,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         }
         match gate_now(&state, &id, fresh.as_ref()) {
             GateNow::Run => {}
-            GateNow::Refuse | GateNow::Ask | GateNow::Halt => {
+            GateNow::Refuse | GateNow::Rule => {
                 let event = fresh.unwrap_or_else(|| Event::ToolGated {
                     call: id.clone(),
                     decision: Decision::Deny {
@@ -86,6 +81,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     },
                     by: None,
                     tags: Vec::new(),
+                    arguments: None,
                 });
                 return self.record_step(state, fence, event).await;
             }
@@ -94,7 +90,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             Lookup::Tool(tool) => tool,
             _ => {
                 return self
-                    .execute_background(state, fence, &id, &first.call)
+                    .execute_background(state, fence, &id, &first.runs())
                     .await;
             }
         };
@@ -222,16 +218,23 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             .write_batch_step(state, fence, start_key, &started)
             .await?;
 
+        let runs: Vec<ToolCall> = batch.iter().map(|(c, _)| c.runs()).collect();
         let mut revealed = Vec::with_capacity(batch.len());
-        for (c, tool) in &batch {
-            revealed.push(self.reveal_call(&c.call, tool.spec()).await);
+        for ((_, tool), call) in batch.iter().zip(&runs) {
+            revealed.push(self.reveal_call(call, tool.spec()).await);
         }
 
         let mut futures = Vec::new();
         let mut indices = Vec::new();
-        for (i, (((c, tool), key), args)) in batch.iter().zip(&keys).zip(&revealed).enumerate() {
+        for (i, ((((c, tool), call), key), args)) in batch
+            .iter()
+            .zip(&runs)
+            .zip(&keys)
+            .zip(&revealed)
+            .enumerate()
+        {
             if let Some(args) = args {
-                futures.push(tool.call(ctx(&state.id, c, key), args));
+                futures.push(tool.call(ctx(&state.id, c, call, key), args));
                 indices.push(i);
             }
         }
@@ -270,9 +273,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             key: key.clone(),
         };
         let state = self.record_step(state, fence, started).await?;
-        let result = match self.reveal_call(&c.call, tool.spec()).await {
+        let runs = c.runs();
+        let result = match self.reveal_call(&runs, tool.spec()).await {
             Some(args) => {
-                let call = tool.call(ctx(&state.id, &c, &key), &args);
+                let call = tool.call(ctx(&state.id, &c, &runs, &key), &args);
                 let Some(result) = fence.unless_cancelled(call).await else {
                     return Ok(state);
                 };
@@ -313,10 +317,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     }
 }
 
-fn ctx<'a>(run: &'a RunId, c: &'a CallState, key: &'a IdemKey) -> ToolCtx<'a> {
+fn ctx<'a>(run: &'a RunId, c: &'a CallState, call: &'a ToolCall, key: &'a IdemKey) -> ToolCtx<'a> {
     ToolCtx {
         run,
-        call: &c.call,
+        call,
         key,
         tags: &c.tags,
         resolved: &c.resolved,
@@ -348,14 +352,17 @@ fn unresolved(id: &CallId, call: &ToolCall, hook: Option<Event>) -> Event {
                 ..
             },
         ) => event,
-        _ => Event::ToolGated {
-            call: id.clone(),
-            decision: Decision::Deny {
-                reason: format!("unknown tool: {}", call.name),
-            },
-            by: None,
-            tags: Vec::new(),
-        },
+        _ => denied(id, format!("unknown tool: {}", call.name)),
+    }
+}
+
+fn denied(id: &CallId, reason: String) -> Event {
+    Event::ToolGated {
+        call: id.clone(),
+        decision: Decision::Deny { reason },
+        by: None,
+        tags: Vec::new(),
+        arguments: None,
     }
 }
 
@@ -395,18 +402,21 @@ pub(super) async fn join_all<T: Send>(
     .await
 }
 
+/// The journaled `Allow` runs, with the journaled ruling's arguments, when
+/// the hook allows or repeats a wait fold already granted. A hook that
+/// abstains refuses. Anything else is a new ruling.
 pub(super) fn gate_now(state: &RunState, call: &CallId, event: Option<&Event>) -> GateNow {
     let Some(Event::ToolGated { decision, .. }) = event else {
         return GateNow::Refuse;
     };
     match decision {
-        Decision::Halt { .. } => GateNow::Halt,
+        Decision::Halt { .. } | Decision::Propose { .. } => GateNow::Rule,
         Decision::Deny { .. } => GateNow::Refuse,
         Decision::Await { wait } => {
             if granted(state, call, wait.id()) {
                 GateNow::Run
             } else {
-                GateNow::Ask
+                GateNow::Rule
             }
         }
         Decision::Allow => GateNow::Run,
@@ -427,11 +437,13 @@ fn allow_if_granted(state: &RunState, event: Event) -> Event {
             decision: Decision::Await { wait },
             by,
             tags,
+            arguments,
         } if granted(state, &call, wait.id()) => Event::ToolGated {
             call,
             decision: Decision::Allow,
             by,
             tags,
+            arguments,
         },
         other => other,
     }
@@ -460,6 +472,6 @@ pub(super) fn tool_key(run: &RunId, seq: Seq, call: &CallId) -> IdemKey {
 pub(super) enum GateNow {
     Run,
     Refuse,
-    Ask,
-    Halt,
+    /// A new ruling to journal: ask, halt, or propose.
+    Rule,
 }

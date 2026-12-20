@@ -180,7 +180,8 @@ impl From<ToolOutput> for ToolOutcome {
 #[derive(Clone, Copy, Debug)]
 pub struct ToolCtx<'a> {
     pub run: &'a RunId,
-    /// The call as journaled. Its arguments are the redacted ones.
+    /// The call it runs: the model's, with the arguments of the gate ruling
+    /// it runs under, redacted as journaled.
     pub call: &'a ToolCall,
     /// The idempotency key on `ToolStarted`.
     pub key: &'a IdemKey,

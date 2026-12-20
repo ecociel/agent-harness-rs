@@ -208,6 +208,8 @@ fn default_agent_redacts_retries_and_allows_registered_behind_user_hooks() {
             compact_tokens: None,
             meta: Default::default(),
             response_format: None,
+            texts: Default::default(),
+            stop_on_reject: false,
         },
     };
 

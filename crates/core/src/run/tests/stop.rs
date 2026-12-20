@@ -429,14 +429,14 @@ fn refuse_stops_a_run_that_already_started() {
 
 /// Fails the append `left` appends from now, and every one after it, as a
 /// worker that dies there would. When `lands`, that append is written first.
-struct Crash {
+pub(super) struct Crash {
     inner: MemJournal,
     plan: Mutex<Option<(usize, bool)>>,
-    appends: AtomicUsize,
+    pub(super) appends: AtomicUsize,
 }
 
 impl Crash {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             inner: MemJournal::new(),
             plan: Mutex::new(None),
@@ -444,11 +444,11 @@ impl Crash {
         }
     }
 
-    fn arm(&self, left: usize, lands: bool) {
+    pub(super) fn arm(&self, left: usize, lands: bool) {
         *self.plan.lock().unwrap() = Some((left, lands));
     }
 
-    fn disarm(&self) {
+    pub(super) fn disarm(&self) {
         *self.plan.lock().unwrap() = None;
     }
 }

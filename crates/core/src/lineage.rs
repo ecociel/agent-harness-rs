@@ -213,6 +213,8 @@ mod tests {
             meta: Default::default(),
             response_format: None,
             tools: std::collections::BTreeMap::new(),
+            texts: Default::default(),
+            stop_on_reject: false,
         }
     }
 

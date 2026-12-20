@@ -175,6 +175,8 @@ fn pin() -> Pin {
         meta: Default::default(),
         response_format: None,
         tools: std::collections::BTreeMap::new(),
+        texts: Default::default(),
+        stop_on_reject: false,
     }
 }
 
@@ -934,6 +936,7 @@ fn validate_tool_args_in_default_hooks_denies_invalid_and_allows_retry() {
             decision: Decision::Deny { reason },
             by: Some(hook),
             tags,
+            ..
         } if call.as_str() == "c1"
             && reason == "invalid arguments for transfer: expected integer at $.amount, got string"
             && hook == "validate_tool_args"
@@ -1112,6 +1115,7 @@ fn require_approval_by_risk_allows_reads_parks_writes_and_handles_rejection_and_
             },
             by: Some(hook),
             tags,
+            ..
         } if call.as_str() == "c2"
             && id.as_str() == "approve-c2"
             && hook == "require_approval"

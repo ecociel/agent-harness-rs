@@ -31,6 +31,10 @@ pub fn hook_ready<'a, T: Send + 'a>(value: T) -> HookFuture<'a, T> {
 pub struct Gate {
     pub decision: Decision,
     pub tags: Vec<Tag>,
+    /// Arguments the tool runs with in place of the model's. `ToolGated`
+    /// journals them through the guard, and the model's history keeps what
+    /// it asked for. Only the winning ruling's arguments apply.
+    pub arguments: Option<serde_json::Value>,
 }
 
 impl Gate {
@@ -38,7 +42,21 @@ impl Gate {
         Self {
             decision,
             tags: Vec::new(),
+            arguments: None,
         }
+    }
+
+    /// The call never runs and settles as proposed under `approval`.
+    pub fn propose(approval: impl Into<String>) -> Self {
+        Self::new(Decision::Propose {
+            approval: approval.into(),
+        })
+    }
+
+    /// Runs the call with `arguments` instead of the model's.
+    pub fn with_arguments(mut self, arguments: serde_json::Value) -> Self {
+        self.arguments = Some(arguments);
+        self
     }
 
     pub fn allow() -> Self {
@@ -120,6 +138,17 @@ pub trait Hooks: Send + Sync {
         hook_ready(None)
     }
 
+    /// Rules on `call` as the model made it. The runner asks when it gates
+    /// the call, again before an allowed call runs, and for each sibling a
+    /// read batch considers. A call the gate settled, such as one it denied
+    /// or proposed, is never ruled on again, and replay asks nothing.
+    ///
+    /// A worker that dies, or loses a write race, after the hook answers and
+    /// before the ruling is journaled asks again on the next drive. A hook
+    /// that creates something outside the run, such as an approval or a
+    /// proposal, creates it once per `(state.id, state.turn, call.id)` and
+    /// returns the same id when asked again. That key is the same for one
+    /// tool call on every drive and every worker.
     fn before_tool<'a>(
         &'a self,
         _state: &'a RunState,
@@ -258,6 +287,7 @@ impl HookList {
             decision: gate.decision,
             by: Some(by),
             tags: gate.tags,
+            arguments: gate.arguments,
         })
     }
 
@@ -291,6 +321,7 @@ fn gate_rank(state: &RunState, call: &ToolCall, gate: &Gate) -> u8 {
     match &gate.decision {
         Decision::Halt { .. } => 0,
         Decision::Deny { .. } => 1,
+        Decision::Propose { .. } => 2,
         Decision::Await { wait } => {
             let granted = state
                 .calls
@@ -566,6 +597,58 @@ mod tests {
     }
 
     #[test]
+    fn a_proposal_ranks_with_an_open_approval_and_the_winner_brings_its_arguments() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let state = RunState::new(crate::RunId::new("r"));
+        let call = ToolCall {
+            id: CallId::new("c1"),
+            name: "mail".into(),
+            arguments: serde_json::json!({"to": "crm"}),
+            invalid: None,
+        };
+        let hook = |name, gate: &Gate| Named {
+            gate: Some(gate.clone()),
+            ..named(name, &seen, false, false)
+        };
+        let ask = Gate::await_wait(Wait::Approval {
+            id: crate::WaitId::new("ap"),
+            call: call.id.clone(),
+        });
+        let propose = Gate::propose("prop-1").with_arguments(serde_json::json!({"to": "crm@2"}));
+        let allow = Gate::allow().with_arguments(serde_json::json!({"to": "crm@1"}));
+        let deny = Gate::deny("closed");
+        let halt = Gate::halt(StopReason::Policy);
+        let cases = [
+            (&allow, &propose, "second"),
+            (&propose, &allow, "first"),
+            (&propose, &deny, "second"),
+            (&propose, &halt, "second"),
+            (&ask, &propose, "first"),
+            (&propose, &ask, "first"),
+        ];
+        for (first, second, want) in cases {
+            let mut list = HookList::new();
+            list.push("first", hook("first", first));
+            list.push("second", hook("second", second));
+            let Some(Event::ToolGated {
+                by,
+                decision,
+                arguments,
+                ..
+            }) = block(list.before_tool(&state, &call, None))
+            else {
+                panic!("no ruling");
+            };
+            let won = if want == "first" { first } else { second };
+            assert_eq!(
+                (by.as_deref(), decision, arguments),
+                (Some(want), won.decision.clone(), won.arguments.clone()),
+                "{first:?} then {second:?}"
+            );
+        }
+    }
+
+    #[test]
     fn model_hooks_run_in_order_and_replay_does_not_call_them() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let list = pair(&seen, false);
@@ -631,6 +714,7 @@ mod tests {
             .state
         };
         let open = vec![CallState {
+            arguments: None,
             call: call.clone(),
             decision: None,
             tags: Vec::new(),
@@ -755,6 +839,7 @@ mod tests {
         };
         let mut granted_state = state.clone();
         granted_state.calls = vec![CallState {
+            arguments: None,
             call: call.clone(),
             decision: Some(Decision::Allow),
             tags: Vec::new(),

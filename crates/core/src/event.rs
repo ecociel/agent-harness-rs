@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 
 /// The journal format version every `Recorded` carries.
-pub const SCHEMA_VERSION: u16 = 7;
+pub const SCHEMA_VERSION: u16 = 8;
 
 /// Wall-clock time in unix milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -120,6 +120,68 @@ pub struct Pin {
     pub meta: RunMeta,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<crate::model::ResponseFormat>,
+    /// What the model reads for a call that returned no content. Boxed to
+    /// keep [`Event`] small.
+    #[serde(default, skip_serializing_if = "ToolTexts::is_empty")]
+    pub texts: Box<ToolTexts>,
+    /// A person's rejection of an approval ends the run `Denied`, with the
+    /// rejection's reason as the detail and no further model call. Calls of
+    /// the batch that have not run are skipped. `false` hands the rejection
+    /// to the model and goes on.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stop_on_reject: bool,
+}
+
+/// The text the model reads for a call that returned no content, in place
+/// of the default. `{reason}` stands for the reason and `{approval}` for
+/// the approval id. The pin carries them, so a fold of the journal gives
+/// the same history on every replay.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolTexts {
+    /// A gate denied the call, or the wait that held it expired, with
+    /// `{reason}` then `expired`. Default `denied: {reason}`, or `denied`
+    /// when the reason is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denied: Option<String>,
+    /// A person rejected the call's approval. Default as `denied`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected: Option<String>,
+    /// A person dismissed the sign-in the call waited on. Default as `denied`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed: Option<String>,
+    /// A gate proposed the call. Default `proposed for approval: {approval}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed: Option<String>,
+    /// The run was cancelled while the call ran. Default `cancelled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<String>,
+    /// The call started and no result was recorded. Default `outcome unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
+    /// The run stopped before the call ran. Default `skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+}
+
+impl ToolTexts {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Every text, for a guard to pass over.
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        [
+            &mut self.denied,
+            &mut self.rejected,
+            &mut self.dismissed,
+            &mut self.proposed,
+            &mut self.cancelled,
+            &mut self.unknown,
+            &mut self.skipped,
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,9 +277,21 @@ impl Wait {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Decision {
     Allow,
-    Deny { reason: String },
-    Await { wait: Wait },
-    Halt { reason: StopReason },
+    Deny {
+        reason: String,
+    },
+    Await {
+        wait: Wait,
+    },
+    Halt {
+        reason: StopReason,
+    },
+    /// The call never runs. It settles as [`crate::ToolOutcome::Proposed`]
+    /// with the host's `approval` id, and the run goes on. The gate does not
+    /// rule on the call again.
+    Propose {
+        approval: String,
+    },
 }
 
 /// An output check's ruling on the final answer.
@@ -274,7 +348,8 @@ pub enum StopReason {
     Cancelled,
     Failed,
     Refused,
-    /// A person denied a gated call and the host stopped the run.
+    /// A person rejected an approval in a run pinned with
+    /// [`Pin::stop_on_reject`], or the host stopped the run for a denial.
     Denied,
     Truncated,
     Suspended,
@@ -455,6 +530,11 @@ pub enum Event {
         by: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tags: Vec<Tag>,
+        /// Arguments the tool runs with in place of the model's, redacted.
+        /// The model's history keeps the arguments it asked for. Absent
+        /// before schema 8.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arguments: Option<serde_json::Value>,
     },
     ToolStarted {
         call: CallId,
@@ -590,11 +670,16 @@ mod tests {
                     compact_tokens: None,
                     meta: RunMeta::default(),
                     response_format: None,
-                    tools: BTreeMap::from([("grep".into(), "fp1".into())]) },
+                    tools: BTreeMap::from([("grep".into(), "fp1".into())]),
+                    texts: Box::new(ToolTexts { rejected: Some("user denied approval".into()),
+                        denied: Some("{reason}".into()), ..ToolTexts::default() }),
+                    stop_on_reject: true },
                 parent: Some(ParentRef { run: RunId::new("p") }), tainted: false },
              json!({"kind": "run_started", "input": {"messages": [hi_json]},
                 "pin": {"schema": 1, "instructions": "be brief", "model": "m1", "max_turns": 8,
-                    "max_repairs": 2, "max_tokens": 512, "tools": {"grep": "fp1"}},
+                    "max_repairs": 2, "max_tokens": 512, "tools": {"grep": "fp1"},
+                    "texts": {"denied": "{reason}", "rejected": "user denied approval"},
+                    "stop_on_reject": true},
                 "parent": {"run": "p"}})),
             (Event::RunClaimed { epoch: Epoch::new(2) }, json!({"kind": "run_claimed", "epoch": 2})),
             (Event::BeforeRunPassed, json!({"kind": "before_run_passed"})),
@@ -624,10 +709,15 @@ mod tests {
             (Event::ModelLost { turn: 2 }, json!({"kind": "model_lost", "turn": 2})),
             (Event::ToolGated { call: c1.clone(),
                 decision: Decision::Await { wait: Wait::Approval { id: WaitId::new("w1"), call: c1.clone() } },
-                by: Some("policy".into()), tags: vec![Tag { key: "risk".into(), value: "write".into() }] },
+                by: Some("policy".into()), tags: vec![Tag { key: "risk".into(), value: "write".into() }],
+                arguments: None },
              json!({"kind": "tool_gated", "call": "c1",
                 "decision": {"kind": "await", "wait": {"kind": "approval", "id": "w1", "call": "c1"}},
                 "by": "policy", "tags": [{"key": "risk", "value": "write"}]})),
+            (Event::ToolGated { call: c1.clone(), decision: Decision::Propose { approval: "ap-1".into() },
+                by: Some("desk".into()), tags: vec![], arguments: Some(json!({"plugin": "crm@2"})) },
+             json!({"kind": "tool_gated", "call": "c1", "decision": {"kind": "propose", "approval": "ap-1"},
+                "by": "desk", "arguments": {"plugin": "crm@2"}})),
             (Event::ToolStarted { call: c1.clone(), effect: Effect::Once, key: IdemKey::new("k1") },
              json!({"kind": "tool_started", "call": "c1", "effect": "once", "key": "k1"})),
             (Event::ToolDone { call: c1.clone(), outcome: ToolOutcome::Ok { content: "42".into(), meta: None }, untrusted: false },
