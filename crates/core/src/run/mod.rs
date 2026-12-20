@@ -21,8 +21,6 @@
 //! conflict reloads. A child that ends, or parks on an approval or unknown
 //! outcome, appends `ChildCompleted` to its parent at the parent's epoch,
 //! with no claim.
-//!
-//! [`crate::Engine`] redacts payloads before append and before the model call.
 
 use std::borrow::Cow;
 use std::future::Future;
@@ -36,11 +34,11 @@ use crate::scrub::{self, Engine, NoopEngine};
 use crate::tool::{Effect, Risk, ToolSpec};
 use crate::wake::{NoopWaker, Waker};
 use crate::{
-    CallId, ChildTask, CompactionPlan, Completion, Decision, Epoch, Event, EventKind, EventSink,
-    HookList, Hooks, IdemKey, Journal, Message, ModelContext, ModelProvider, NoCompact, Pin,
-    Recorded, Request, Role, RunId, RunInput, RunMeta, RunState, Seq, Signal, Started, Step,
-    StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Verdict, Wait, WaitId, fold,
-    fold_one, legal, next, observe, start_child,
+    CallId, ChildKey, ChildTask, CompactionPlan, Completion, Decision, Epoch, ErrorClass, Event,
+    EventKind, EventSink, HookList, Hooks, IdemKey, Journal, Message, ModelContext, ModelProvider,
+    NoCompact, Pin, Recorded, Recovery, Request, Role, RunId, RunInput, RunMeta, RunState, Seq,
+    Signal, Started, Step, StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Usage,
+    Verdict, Wait, WaitId, child_id, fold, fold_one, legal, next, observe, start_child,
 };
 
 /// Builtin that starts a durable child. Enabled when `Pin.tools` has this key.
@@ -203,8 +201,13 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             if state.epoch > epoch {
                 epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
             }
+            let now = self.clock.now();
+            let step = next(&state, now);
             let claim = Event::RunClaimed { epoch };
-            if state.epoch < epoch && legal(state.state, &claim) {
+            let needs_claim = state.epoch < epoch
+                && legal(state.state, &claim)
+                && !matches!(&step, Step::Park | Step::Sleep { .. });
+            if needs_claim {
                 match self.record_step(state, epoch, claim).await {
                     Ok(next_state) => {
                         state = next_state;
@@ -218,13 +221,13 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     Err(err) => return Err(err.into_harness()),
                 }
             }
-            match next(&state, self.clock.now()) {
+            match step {
                 Step::End => {
                     self.complete_parent(&state, false).await?;
                     return Ok(Outcome::Done(state));
                 }
                 Step::Park => {
-                    if let Some(wait) = due_timer(&state, self.clock.now()) {
+                    if let Some(wait) = due_timer(&state, now) {
                         let key = wait_key(&state.id, state.turn, &wait);
                         let event = Event::WaitResolved {
                             wait,
@@ -240,7 +243,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                                 continue;
                             }
                             Err(WriteError::Idempotency(s)) => {
-                                state = self.sync(*s).await?;
+                                let recovered = *s;
+                                let after = recovered.seq;
+                                state = self.catch_up(recovered, after).await?;
                                 continue;
                             }
                             Err(WriteError::Other(err)) => return Err(err),
@@ -250,15 +255,14 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     return Ok(Outcome::Parked(state));
                 }
                 Step::Sleep { until } => {
-                    if state
-                        .retry
-                        .as_ref()
-                        .is_some_and(|retry| retry.after > self.max_inline_sleep)
-                    {
+                    let remaining =
+                        Duration::from_millis(until.as_millis().saturating_sub(now.as_millis()));
+                    if remaining > self.max_inline_sleep {
                         return Ok(Outcome::Parked(state));
                     }
                     self.clock.sleep_until(until).await;
-                    state = self.sync(state).await?;
+                    let after = state.seq;
+                    state = self.catch_up(state, after).await?;
                 }
                 step => match self.act(state, step, epoch, input).await {
                     Ok(next_state) => state = next_state,
@@ -272,14 +276,6 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
 
     async fn load(&self, run: &RunId) -> Result<RunState, crate::HarnessError> {
         fold(run, &self.journal.read(run, Seq::new(0)).await?)
-    }
-
-    async fn sync(&self, mut state: RunState) -> Result<RunState, crate::HarnessError> {
-        let fresh = self.journal.read(&state.id, state.seq).await?;
-        for rec in fresh {
-            state = fold_one(state, &rec)?;
-        }
-        Ok(state)
     }
 
     async fn continue_run(
@@ -409,7 +405,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 None => {}
             }
         }
-        if let Some(event) = self.hooks.context(&state, &state.history).await {
+        if state.context_edits < crate::hooks::MAX_CONTEXT_EDITS_PER_TURN
+            && let Some(event) = self.hooks.context(&state, &state.history).await
+        {
             return self.record_step(state, epoch, event).await;
         }
         let mut request = self.request(&state, model);
@@ -426,7 +424,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             attempt,
             request: request.clone(),
         };
-        let state = self.record_step(state, epoch, started).await?;
+        let key = step_key(&state.id, epoch, state.seq, EventKind::ModelStarted);
+        let state = self
+            .append_plain_step(state, epoch, key, &[started])
+            .await?;
         let ctx = model_context(&state, turn, attempt);
         let event = match self.model.complete(&ctx, request).await {
             Ok(response) => {
@@ -467,20 +468,54 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         {
             return Err(WriteError::Other(self.fail_redaction(state, epoch).await));
         }
-        let ctx = model_context(&state, target_turn, 0);
-        let response = match self.compactor.summarize(&ctx, plan.request).await {
-            Ok(response) => response,
-            Err(_) => {
-                return self
-                    .record_step(
-                        state,
-                        epoch,
-                        Event::RunStopping {
-                            reason: StopReason::Failed,
-                            hook: None,
-                        },
+        let max_attempts = state
+            .pin
+            .as_ref()
+            .and_then(|pin| pin.max_model_attempts)
+            .unwrap_or(3);
+        let mut billed = Usage::default();
+        let mut attempts = 0u32;
+        let mut model_override = state.model_override.clone();
+        let mut fallback_index = state.fallback_index;
+        let response = loop {
+            let ctx = model_context(&state, target_turn, attempts);
+            match self.compactor.summarize(&ctx, plan.request.clone()).await {
+                Ok(mut response) => {
+                    response.usage = billed.add(&response.usage);
+                    break response;
+                }
+                Err(err) => {
+                    billed = billed.add(&err.usage);
+                    attempts = attempts.saturating_add(1);
+                    let recovery = compact_recovery(
+                        &self.hooks,
+                        &state,
+                        &err,
+                        attempts,
+                        max_attempts,
+                        model_override.clone(),
+                        fallback_index,
                     )
                     .await;
+                    match recovery {
+                        Recovery::Retry { after } if attempts < max_attempts => {
+                            if !after.is_zero() {
+                                let now = self.clock.now();
+                                let ms = u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
+                                let until = Timestamp::new(now.as_millis().saturating_add(ms));
+                                self.clock.sleep_until(until).await;
+                            }
+                        }
+                        Recovery::Fallback { model, at } => {
+                            plan.request.model = model.clone();
+                            model_override = Some(model);
+                            fallback_index = at;
+                        }
+                        Recovery::Retry { .. } | Recovery::GiveUp => {
+                            return self.fail_compact(state, epoch, billed).await;
+                        }
+                    }
+                }
             }
         };
         let insert = self.compactor.finish(&response);
@@ -502,6 +537,34 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             },
         )
         .await
+    }
+
+    async fn fail_compact(
+        &mut self,
+        state: RunState,
+        epoch: Epoch,
+        usage: Usage,
+    ) -> Result<RunState, WriteError> {
+        let stopping = Event::RunStopping {
+            reason: StopReason::Failed,
+            hook: None,
+        };
+        let key = step_key(&state.id, epoch, state.seq, EventKind::RunStopping);
+        if usage == Usage::default() {
+            return self.write_step(state, epoch, key, stopping).await;
+        }
+        let credit = Event::HistoryEdited {
+            hook: "compact_usage".into(),
+            edit: crate::HistoryEdit {
+                from: 0,
+                to: 0,
+                insert: Vec::new(),
+                source: Some("compact".into()),
+                usage,
+            },
+        };
+        self.write_batch_step(state, epoch, key, &[credit, stopping])
+            .await
     }
 
     fn request(&self, state: &RunState, model: &str) -> Request {
@@ -545,9 +608,40 @@ fn model_context(state: &RunState, turn: u32, attempt: u32) -> ModelContext {
     }
 }
 
+async fn compact_recovery(
+    hooks: &HookList,
+    state: &RunState,
+    err: &crate::ModelError,
+    attempts: u32,
+    max_attempts: u32,
+    model_override: Option<String>,
+    fallback_index: Option<u32>,
+) -> Recovery {
+    let mut probe = state.clone();
+    probe.model_attempts = attempts;
+    probe.model_override = model_override;
+    probe.fallback_index = fallback_index;
+    probe.compact_now = false;
+    probe.block_through = Some(u32::MAX);
+    match hooks.recover(&probe, err).await {
+        Some(Event::ModelFailed { recovery, .. }) => recovery,
+        _ if compact_retryable(err.class) && attempts < max_attempts => Recovery::Retry {
+            after: err.retry_after.unwrap_or(Duration::ZERO),
+        },
+        _ => Recovery::GiveUp,
+    }
+}
+
+fn compact_retryable(class: ErrorClass) -> bool {
+    matches!(
+        class,
+        ErrorClass::Transient | ErrorClass::RateLimit | ErrorClass::Unknown
+    )
+}
+
 fn due_timer(state: &RunState, now: Timestamp) -> Option<WaitId> {
     state.waits.iter().find_map(|wait| match wait {
-        Wait::Timer { id, until } if *until <= now => Some(id.clone()),
+        Wait::Timer { id, until, .. } if *until <= now => Some(id.clone()),
         _ => None,
     })
 }
@@ -594,7 +688,7 @@ mod write;
 
 use children::{background_enabled, background_spec};
 use tools::{required, tool_key};
-use write::{WriteError, cancel_key, compact_key, step_key, still_legal, wait_key};
+use write::{WriteError, cancel_key, compact_key, emit, step_key, still_legal, wait_key};
 
 #[cfg(test)]
 mod tests;
