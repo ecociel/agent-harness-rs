@@ -337,7 +337,6 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         let Started { child, spawned } = start_child(
             &self.journal,
             &state.id,
-            Epoch::new(0),
             id,
             &task,
             &child_pin,

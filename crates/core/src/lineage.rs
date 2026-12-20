@@ -90,15 +90,12 @@ pub struct Started {
 
 /// Writes only the child's `RunStarted { parent }`.
 ///
-/// New child journals start at [`Epoch::new(0)`] so the first claim can take
-/// `Epoch(1)`. The parent claim epoch must not be written onto the child.
 /// Returns the child id after that start is durable, plus the `ChildSpawned`
 /// event the caller must append on the parent. The same call again is a
 /// no-op on the child journal and returns the same values.
 pub async fn start_child<J: Journal>(
     journal: &J,
     parent: &RunId,
-    epoch: Epoch,
     call: &CallId,
     task: &ChildTask,
     child_pin: &ChildPin,
@@ -135,7 +132,7 @@ pub async fn start_child<J: Journal>(
         .append(
             &child,
             expected,
-            epoch,
+            Epoch::new(0),
             &IdemKey::new(format!("{child}:start")),
             at,
             &[started],
@@ -266,7 +263,6 @@ mod tests {
         let first = ready(start_child(
             &journal,
             &parent,
-            Epoch::new(1),
             &call,
             &task,
             &ChildPin {
@@ -279,7 +275,6 @@ mod tests {
         let again = ready(start_child(
             &journal,
             &parent,
-            Epoch::new(1),
             &call,
             &task,
             &ChildPin {
@@ -318,7 +313,6 @@ mod tests {
         let first = ready(start_child(
             &journal,
             &parent,
-            Epoch::new(1),
             &call,
             &task,
             &ChildPin {
@@ -332,7 +326,6 @@ mod tests {
         let resumed = ready(start_child(
             &journal,
             &parent,
-            Epoch::new(1),
             &call,
             &task,
             &ChildPin {
@@ -378,7 +371,6 @@ mod tests {
             let started = ready(start_child(
                 &journal,
                 &parent,
-                Epoch::new(1),
                 &CallId::new(name),
                 &task,
                 &ChildPin {
@@ -495,7 +487,6 @@ mod tests {
         let first = ready(start_child(
             &journal,
             &parent,
-            Epoch::new(1),
             &call,
             &task,
             &ChildPin {
@@ -511,7 +502,6 @@ mod tests {
         let clash = ready(start_child(
             &journal,
             &parent,
-            Epoch::new(1),
             &call,
             &task,
             &ChildPin {
