@@ -1,8 +1,9 @@
 # Changelog
 
-## 0.3.0
+## 0.4.0
 
 Workspace version bump for the state-machine and callback audit in [#69](https://github.com/ecociel/agent-harness-rs/issues/69).
+`0.3.0` on crates.io already shipped without these fixes, so this release carries the audit work.
 
 ### Breaking
 
