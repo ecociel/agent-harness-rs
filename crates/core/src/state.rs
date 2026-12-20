@@ -142,8 +142,8 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Compose, E::RunStopping, &[S::Closing]),
     (S::Compose, E::RunEnded, &[S::Done, S::Stopped, S::Failed]),
 
-    (S::Model, E::ModelDone, &[S::Gate, S::Verify, S::Compose, S::Closing]),
-    (S::Model, E::ModelFailed, &[S::Compose, S::Suspended, S::Closing]),
+    (S::Model, E::ModelDone, &[S::Gate, S::Verify, S::Closing]),
+    (S::Model, E::ModelFailed, &[S::Compose, S::Closing]),
     (S::Model, E::ModelLost, &[S::Compose]),
     (S::Model, E::ChildCompleted, &[S::Model]),
     (S::Model, E::ChildSteered, &[S::Model]),
@@ -161,7 +161,7 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
 
     (S::Tools, E::ToolGated, &[S::Tools, S::Gate, S::Suspended, S::Compose, S::Closing]),
     (S::Tools, E::ToolStarted, &[S::Tools]),
-    (S::Tools, E::ToolDone, &[S::Tools, S::Gate, S::Compose, S::Suspended, S::Closing]),
+    (S::Tools, E::ToolDone, &[S::Tools, S::Gate, S::Compose, S::Suspended]),
     (S::Tools, E::ToolLost, &[S::Tools, S::Gate, S::Compose, S::Suspended]),
     (S::Tools, E::ToolAwaited, &[S::Tools, S::Suspended]),
     (S::Tools, E::ChildSpawned, &[S::Tools]),

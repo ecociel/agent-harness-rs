@@ -216,4 +216,69 @@ mod tests {
             ["before:r1:m", "complete:turn=2", "after:attempt=1"]
         );
     }
+
+    struct Leaf<'a> {
+        spec: crate::tool::ToolSpec,
+        log: &'a Log,
+    }
+
+    impl Tool for Leaf<'_> {
+        fn spec(&self) -> &crate::tool::ToolSpec {
+            &self.spec
+        }
+
+        fn call<'a>(&'a self, _: ToolCtx<'a>, _: &'a Value) -> ToolFuture<'a> {
+            self.log.push("leaf");
+            Box::pin(std::future::ready(Ok("ok".into())))
+        }
+    }
+
+    struct ToolLog<'a>(&'a Log);
+
+    impl ToolObserve for ToolLog<'_> {
+        async fn before(&self, ctx: ToolCtx<'_>) {
+            self.0.push(format!("before:{}", ctx.call.name));
+        }
+
+        async fn after(&self, _: ToolCtx<'_>, result: &Result<ToolOutput, ToolError>) {
+            self.0
+                .push(format!("after:{}", result.as_ref().unwrap().content));
+        }
+    }
+
+    #[test]
+    fn wrap_tool_call_runs_the_observer() {
+        let log = Log(Mutex::new(Vec::new()));
+        let leaf = Leaf {
+            spec: crate::tool::ToolSpec {
+                name: "ping".into(),
+                description: "p".into(),
+                parameters: None,
+                risk: crate::Risk::Read,
+                effect: crate::Effect::Read,
+                reveal: crate::RevealPaths::default(),
+                untrusted: false,
+            },
+            log: &log,
+        };
+        let wrapped = WrapTool::new(leaf, ToolLog(&log));
+        let run = RunId::new("r1");
+        let call = crate::ToolCall {
+            id: crate::CallId::new("c1"),
+            name: "ping".into(),
+            arguments: serde_json::json!({}),
+            invalid: None,
+        };
+        let key = crate::IdemKey::new("k1");
+        let ctx = ToolCtx {
+            run: &run,
+            call: &call,
+            key: &key,
+            tags: &[],
+            resolved: &[],
+        };
+        let args = serde_json::json!({});
+        assert_eq!(block(wrapped.call(ctx, &args)).unwrap(), "ok".into());
+        assert_eq!(*log.0.lock().unwrap(), ["before:ping", "leaf", "after:ok"]);
+    }
 }

@@ -328,8 +328,7 @@ fn a_worker_that_dies_after_the_wait_resumes_into_the_same_wait() {
     for _ in 0..2 {
         assert_eq!(parked(&mut worker, &case).waits, first.waits);
     }
-    let log = log_of(&worker, &case.run);
-    assert_eq!(kinds(&log[before..]), [EventKind::RunClaimed; 2]);
+    assert_eq!(log_of(&worker, &case.run).len(), before);
     assert_eq!(connect.hits(), 1);
     let done = ready(worker.signal(
         &case.run,

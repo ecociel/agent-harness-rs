@@ -120,7 +120,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     ) -> Result<RunState, ResolveError> {
         let (state, rec) =
             resolve_recorded(&self.journal, &self.guard, &self.clock, run, wait, signal).await?;
-        emit(&mut self.sinks, rec.as_slice()).await;
+        emit(&self.sinks, run, rec.as_slice()).await;
         Ok(state)
     }
 
@@ -143,7 +143,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     /// an ended run comes back unchanged with nothing written. A driven run
     /// stops through its [`CancelToken`]. A worker still driving a run this
     /// stopped ends with this stop at its next write. A run with an empty
-    /// journal has nothing to stop: [`Self::refuse`] it.
+    /// journal has nothing to stop (`NoSuchRun`): [`Self::refuse`] it.
     pub async fn stop(
         &mut self,
         run: &RunId,
@@ -231,7 +231,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             state = match self.write_batch_step(state, fence, key, &batch).await {
                 Ok(state) => state,
                 Err(WriteError::Conflict(s, _) | WriteError::Cancelled(s)) => *s,
-                Err(WriteError::Idempotency(s)) => self.sync(*s).await?,
+                Err(WriteError::Idempotency(s)) => {
+                    let after = s.seq;
+                    self.catch_up(*s, after).await?
+                }
                 Err(WriteError::Other(err)) => return Err(err),
             };
         }
@@ -259,12 +262,7 @@ fn stop_batch(
         S::Closing => vec![ended(state)],
         S::Start => match start {
             Some(input) => vec![started(input, None), stopping],
-            None => {
-                return Err(crate::HarnessError::IllegalTransition {
-                    from: S::Start,
-                    event: stopping.kind().as_str(),
-                });
-            }
+            None => return Err(crate::HarnessError::NoSuchRun),
         },
         S::Compose | S::Model | S::Gate | S::Tools | S::Verify | S::Suspended => {
             let mut batch: Vec<Event> = state
