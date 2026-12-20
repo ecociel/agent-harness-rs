@@ -12,10 +12,9 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use ecociel_agent_harness::{
-    Agent, CallId, CancelToken, Effect, Event, Gate, HookFuture, Hooks, IdemKey, Journal,
-    MemJournal, MemVault, Outcome, Pseudonymizer, Recorded, RevealPaths, Risk, RunState, Seq,
-    TenantKey, Token, Tool, ToolCall, ToolError, ToolRegistry, Vault, hook_ready, reveal_text,
-    tool::ToolSpec,
+    Agent, CancelToken, Effect, Event, Gate, HookFuture, Hooks, Journal, MemJournal, MemVault,
+    Outcome, Pseudonymizer, Recorded, RevealPaths, Risk, RunState, Seq, TenantKey, Token, Tool,
+    ToolCall, ToolCtx, ToolFuture, ToolRegistry, Vault, hook_ready, reveal_text, tool::ToolSpec,
 };
 use serde_json::Value;
 
@@ -141,15 +140,11 @@ impl Tool for SendMail {
         &self.spec
     }
 
-    fn call<'a>(
-        &'a self,
-        _call: &'a CallId,
-        _key: &'a IdemKey,
-        args: &'a Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send + 'a>>
-    {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, args: &'a Value) -> ToolFuture<'a> {
         *self.seen.lock().unwrap() = args.clone();
         let recipient = args["email"].as_str().unwrap_or("").to_owned();
-        Box::pin(std::future::ready(Ok(format!("sent to {recipient}"))))
+        Box::pin(std::future::ready(
+            Ok(format!("sent to {recipient}").into()),
+        ))
     }
 }

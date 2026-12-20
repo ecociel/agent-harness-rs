@@ -11,7 +11,7 @@ use ecociel_agent_core::{
     MemJournal, Message, ModelContext, ModelError, ModelProvider, NoopWaker, Outcome, Pin,
     Recorded, Recovery, Request, Response, ResponseFormat, RevealError, RevealPaths, Risk, Role,
     RunId, RunInput, RunState, Seq, Signal, State, StopReason, Tag, Timestamp, Tool, ToolCall,
-    ToolError, ToolRegistry, Usage, Verdict, Wait, WaitId, fold, hook_ready,
+    ToolCtx, ToolFuture, ToolRegistry, Usage, Verdict, Wait, WaitId, fold, hook_ready,
 };
 use ecociel_agent_policies::{
     AllowRegistered, DefaultRecover, DenyTainted, RequireApproval, SlidingCompactor, default_hooks,
@@ -72,12 +72,8 @@ impl Tool for Once {
         &SPEC
     }
 
-    fn call<'a>(
-        &'a self,
-        call: &'a CallId,
-        _key: &'a IdemKey,
-        _: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, ctx: ToolCtx<'a>, _: &'a serde_json::Value) -> ToolFuture<'a> {
+        let call = &ctx.call.id;
         assert_eq!(call.as_str(), "c1");
         self.0.fetch_add(1, Ordering::Relaxed);
         Box::pin(std::future::ready(Ok("42".into())))
@@ -104,15 +100,10 @@ impl Tool for NamedTool {
         &self.spec
     }
 
-    fn call<'a>(
-        &'a self,
-        _: &'a CallId,
-        _: &'a IdemKey,
-        _: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, _: &'a serde_json::Value) -> ToolFuture<'a> {
         self.hits.fetch_add(1, Ordering::Relaxed);
         let name = self.spec.name.clone();
-        Box::pin(std::future::ready(Ok(name)))
+        Box::pin(std::future::ready(Ok(name.into())))
     }
 }
 

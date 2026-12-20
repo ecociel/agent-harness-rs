@@ -295,7 +295,7 @@ fn gate_rank(state: &RunState, call: &ToolCall, gate: &Gate) -> u8 {
             let granted = state
                 .calls
                 .iter()
-                .any(|c| c.call.id == call.id && c.granted.as_ref() == Some(wait.id()));
+                .any(|c| c.call.id == call.id && c.granted(wait.id()));
             if granted { 3 } else { 2 }
         }
         Decision::Allow => 3,
@@ -378,7 +378,7 @@ mod tests {
             _: &'a ToolCall,
             outcome: &'a mut ToolOutcome,
         ) -> HookFuture<'a, ()> {
-            if let ToolOutcome::Ok { content } = outcome {
+            if let ToolOutcome::Ok { content, .. } = outcome {
                 content.push_str(self.name);
             }
             hook_ready(())
@@ -633,7 +633,8 @@ mod tests {
         let open = vec![CallState {
             call: call.clone(),
             decision: None,
-            granted: None,
+            tags: Vec::new(),
+            resolved: Vec::new(),
             started: None,
             outcome: None,
         }];
@@ -732,12 +733,14 @@ mod tests {
 
         let mut outcome = ToolOutcome::Ok {
             content: String::new(),
+            meta: None,
         };
         block(list.after_tool(&state, &call, &mut outcome));
         assert_eq!(
             outcome,
             ToolOutcome::Ok {
-                content: "primaryfb".into()
+                content: "primaryfb".into(),
+                meta: None,
             }
         );
 
@@ -754,7 +757,11 @@ mod tests {
         granted_state.calls = vec![CallState {
             call: call.clone(),
             decision: Some(Decision::Allow),
-            granted: Some(crate::WaitId::new("approve-c1")),
+            tags: Vec::new(),
+            resolved: vec![crate::ResolvedWait {
+                wait: wait.clone(),
+                signal: crate::Signal::approved(None),
+            }],
             started: None,
             outcome: None,
         }];

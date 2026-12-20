@@ -1,6 +1,29 @@
-//! Tool calls: gate, execute, and finish.
+//! Tool calls: resolve, gate, execute, and finish.
 
 use super::*;
+use crate::{CallState, Tool, ToolCtx, ToolError, ToolOutput};
+
+/// What a call's name resolves to on this step.
+enum Lookup {
+    Builtin(ToolSpec),
+    Tool(Arc<dyn Tool>),
+    Missing,
+    Failed(ToolError),
+    Cancelled,
+}
+
+impl Lookup {
+    fn spec(&self) -> Option<&ToolSpec> {
+        match self {
+            Lookup::Builtin(spec) => Some(spec),
+            Lookup::Tool(tool) => Some(tool.spec()),
+            Lookup::Missing | Lookup::Failed(_) | Lookup::Cancelled => None,
+        }
+    }
+}
+
+/// A call that is cleared to run, with its tool.
+type Ready = (CallState, Arc<dyn Tool>);
 
 impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
     pub(super) async fn gate(
@@ -10,35 +33,23 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         calls: &[CallId],
     ) -> Result<RunState, WriteError> {
         let id = required(calls).map_err(WriteError::Other)?;
-        let call = find_call(&state, &id).map_err(WriteError::Other)?;
-        let spec = self.tool_spec(&state, &call.name);
-        let hook = self.hooks.before_tool(&state, &call, spec.as_deref()).await;
-        let event = if spec.is_none() {
-            match hook {
-                Some(
-                    event @ Event::ToolGated {
-                        decision: Decision::Deny { .. } | Decision::Halt { .. },
-                        ..
-                    },
-                ) => event,
-                _ => Event::ToolGated {
-                    call: id.clone(),
-                    decision: Decision::Deny {
-                        reason: format!("unknown tool: {}", call.name),
-                    },
-                    by: None,
-                    tags: Vec::new(),
-                },
-            }
-        } else {
-            hook.unwrap_or_else(|| Event::ToolGated {
+        let call = find_call(&state, &id).map_err(WriteError::Other)?.call;
+        let found = match self.lookup(&state, fence, &call.name).await {
+            Lookup::Failed(err) => return self.source_failed(state, fence, &err).await,
+            Lookup::Cancelled => return Ok(state),
+            found => found,
+        };
+        let hook = self.hooks.before_tool(&state, &call, found.spec()).await;
+        let event = match found.spec() {
+            None => unresolved(&id, &call, hook),
+            Some(_) => hook.unwrap_or_else(|| Event::ToolGated {
                 call: id.clone(),
                 decision: Decision::Deny {
                     reason: format!("tool not allowed: {}", call.name),
                 },
                 by: None,
                 tags: Vec::new(),
-            })
+            }),
         };
         let event = allow_if_granted(&state, event);
         self.record_step(state, fence, event).await
@@ -51,16 +62,27 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         calls: &[CallId],
     ) -> Result<RunState, WriteError> {
         let id = required(calls).map_err(WriteError::Other)?;
-        let call = find_call(&state, &id).map_err(WriteError::Other)?;
-        let spec = self.tool_spec(&state, &call.name);
-        let fresh = self.hooks.before_tool(&state, &call, spec.as_deref()).await;
+        let first = find_call(&state, &id).map_err(WriteError::Other)?;
+        let found = match self.lookup(&state, fence, &first.call.name).await {
+            Lookup::Failed(err) => return self.source_failed(state, fence, &err).await,
+            Lookup::Cancelled => return Ok(state),
+            found => found,
+        };
+        let fresh = self
+            .hooks
+            .before_tool(&state, &first.call, found.spec())
+            .await;
+        if found.spec().is_none() {
+            let event = unresolved(&id, &first.call, fresh);
+            return self.record_step(state, fence, event).await;
+        }
         match gate_now(&state, &id, fresh.as_ref()) {
             GateNow::Run => {}
             GateNow::Refuse | GateNow::Ask | GateNow::Halt => {
                 let event = fresh.unwrap_or_else(|| Event::ToolGated {
                     call: id.clone(),
                     decision: Decision::Deny {
-                        reason: format!("tool not allowed: {}", call.name),
+                        reason: format!("tool not allowed: {}", first.call.name),
                     },
                     by: None,
                     tags: Vec::new(),
@@ -68,58 +90,84 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 return self.record_step(state, fence, event).await;
             }
         }
-        if call.name == START_BACKGROUND {
-            return self.execute_background(state, fence, &id, &call).await;
+        let tool = match found {
+            Lookup::Tool(tool) => tool,
+            _ => {
+                return self
+                    .execute_background(state, fence, &id, &first.call)
+                    .await;
+            }
+        };
+        if tool.spec().effect == Effect::Read {
+            return self
+                .execute_reads(state, fence, (first, tool), &calls[1..])
+                .await;
         }
-        let effect = self
-            .tools
-            .get(&call.name)
-            .map(|tool| tool.spec().effect)
-            .ok_or_else(|| {
-                WriteError::Other(crate::HarnessError::Unavailable(format!(
-                    "unknown tool: {}",
-                    call.name
-                )))
-            })?;
-        if effect == Effect::Read {
-            return self.execute_reads(state, fence, call, &calls[1..]).await;
-        }
-        self.execute_one(state, fence, id, call, effect).await
+        self.execute_one(state, fence, (first, tool)).await
     }
 
-    pub(super) async fn collect_read_batch(
+    /// The tool `name` resolves to. The builtin answers its own name, and
+    /// the source answers every other name.
+    async fn lookup(&self, state: &RunState, fence: Fence<'_>, name: &str) -> Lookup {
+        if name == START_BACKGROUND {
+            return if background_enabled(state) {
+                Lookup::Builtin(background_spec())
+            } else {
+                Lookup::Missing
+            };
+        }
+        match fence
+            .unless_cancelled(self.tools.resolve(state, name))
+            .await
+        {
+            None => Lookup::Cancelled,
+            Some(Ok(Some(tool))) => Lookup::Tool(tool),
+            Some(Ok(None)) => Lookup::Missing,
+            Some(Err(err)) => Lookup::Failed(err),
+        }
+    }
+
+    pub(super) async fn source_failed(
+        &mut self,
+        state: RunState,
+        fence: Fence<'_>,
+        err: &ToolError,
+    ) -> Result<RunState, WriteError> {
+        let event = Event::RunStopping {
+            reason: StopReason::Failed,
+            hook: None,
+            detail: Some(format!("tool source failed: {err}")),
+        };
+        self.record_step(state, fence, event).await
+    }
+
+    async fn collect_read_batch(
         &self,
         state: &RunState,
-        first: ToolCall,
+        fence: Fence<'_>,
+        first: Ready,
         rest: &[CallId],
-    ) -> Result<Vec<ToolCall>, WriteError> {
+    ) -> Result<Vec<Ready>, WriteError> {
+        let untrusted = first.1.spec().untrusted;
         let mut batch = vec![first];
-        if !state.tainted
-            && self
-                .tools
-                .get(&batch[0].name)
-                .is_some_and(|tool| tool.spec().untrusted)
-        {
+        if !state.tainted && untrusted {
             return Ok(batch);
         }
         for next_id in rest {
-            let next_call = find_call(state, next_id).map_err(WriteError::Other)?;
-            if next_call.name == START_BACKGROUND {
-                break;
-            }
-            let Some(tool) = self.tools.get(&next_call.name) else {
+            let next = find_call(state, next_id).map_err(WriteError::Other)?;
+            let Lookup::Tool(tool) = self.lookup(state, fence, &next.call.name).await else {
                 break;
             };
             let spec = tool.spec();
             if spec.effect != Effect::Read {
                 break;
             }
-            let fresh = self.hooks.before_tool(state, &next_call, Some(spec)).await;
+            let fresh = self.hooks.before_tool(state, &next.call, Some(spec)).await;
             if !matches!(gate_now(state, next_id, fresh.as_ref()), GateNow::Run) {
                 break;
             }
             let untrusted = spec.untrusted;
-            batch.push(next_call);
+            batch.push((next, tool));
             if !state.tainted && untrusted {
                 break;
             }
@@ -127,29 +175,20 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         Ok(batch)
     }
 
-    pub(super) async fn reveal_call(&self, call: &ToolCall) -> Option<serde_json::Value> {
-        let paths = self
-            .tools
-            .get(&call.name)
-            .map(|tool| tool.spec().reveal.clone())
-            .unwrap_or_default();
-        self.guard.reveal(&paths, &call.arguments).await.ok()
+    async fn reveal_call(&self, call: &ToolCall, spec: &ToolSpec) -> Option<serde_json::Value> {
+        self.guard.reveal(&spec.reveal, &call.arguments).await.ok()
     }
 
-    pub(super) async fn finish_tool_call(
+    /// `untrusted` is set when an untrusted tool returned content.
+    async fn finish_tool_call(
         &self,
         state: &RunState,
         call: ToolCall,
         mut outcome: ToolOutcome,
-        allow_untrusted: bool,
+        untrusted: bool,
     ) -> Event {
         self.hooks.after_tool(state, &call, &mut outcome).await;
-        let untrusted = allow_untrusted
-            && matches!(outcome, ToolOutcome::Ok { .. })
-            && self
-                .tools
-                .get(&call.name)
-                .is_some_and(|tool| tool.spec().untrusted);
+        let untrusted = untrusted && matches!(outcome, ToolOutcome::Ok { .. });
         Event::ToolDone {
             call: call.id,
             outcome,
@@ -157,23 +196,23 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         }
     }
 
-    pub(super) async fn execute_reads(
+    async fn execute_reads(
         &mut self,
         state: RunState,
         fence: Fence<'_>,
-        first: ToolCall,
+        first: Ready,
         rest: &[CallId],
     ) -> Result<RunState, WriteError> {
-        let batch = self.collect_read_batch(&state, first, rest).await?;
+        let batch = self.collect_read_batch(&state, fence, first, rest).await?;
         let keys: Vec<IdemKey> = batch
             .iter()
-            .map(|call| tool_key(&state.id, state.seq, &call.id))
+            .map(|(c, _)| tool_key(&state.id, state.seq, &c.call.id))
             .collect();
         let started: Vec<Event> = batch
             .iter()
             .zip(&keys)
-            .map(|(call, key)| Event::ToolStarted {
-                call: call.id.clone(),
+            .map(|((c, _), key)| Event::ToolStarted {
+                call: c.call.id.clone(),
                 effect: Effect::Read,
                 key: key.clone(),
             })
@@ -184,52 +223,33 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             .await?;
 
         let mut revealed = Vec::with_capacity(batch.len());
-        for call in &batch {
-            revealed.push(self.reveal_call(call).await);
+        for (c, tool) in &batch {
+            revealed.push(self.reveal_call(&c.call, tool.spec()).await);
         }
 
         let mut futures = Vec::new();
         let mut indices = Vec::new();
-        for (i, ((call, key), args)) in batch.iter().zip(&keys).zip(&revealed).enumerate() {
+        for (i, (((c, tool), key), args)) in batch.iter().zip(&keys).zip(&revealed).enumerate() {
             if let Some(args) = args {
-                let tool = self.tools.get(&call.name).ok_or_else(|| {
-                    WriteError::Other(crate::HarnessError::Unavailable(format!(
-                        "unknown tool: {}",
-                        call.name
-                    )))
-                })?;
-                futures.push(tool.execute(&call.id, key, &call.arguments, args));
+                futures.push(tool.call(ctx(&state.id, c, key), args));
                 indices.push(i);
             }
         }
         let Some(joined) = fence.unless_cancelled(join_all(futures)).await else {
             return Ok(state);
         };
-        let mut results: Vec<Option<Result<String, crate::ToolError>>> =
+        let mut results: Vec<Option<Result<ToolOutput, ToolError>>> =
             (0..batch.len()).map(|_| None).collect();
         for (idx, result) in indices.into_iter().zip(joined) {
             results[idx] = Some(result);
         }
 
         let mut done = Vec::with_capacity(batch.len());
-        for (call, result) in batch.into_iter().zip(results) {
-            let (outcome, allow_untrusted) = match result {
-                Some(Ok(content)) => (ToolOutcome::Ok { content }, true),
-                Some(Err(err)) => (
-                    ToolOutcome::Failed {
-                        message: err.to_string(),
-                    },
-                    false,
-                ),
-                None => (
-                    ToolOutcome::Failed {
-                        message: "reveal failed".into(),
-                    },
-                    false,
-                ),
-            };
+        for ((c, tool), result) in batch.into_iter().zip(results) {
+            let untrusted = tool.spec().untrusted && matches!(result, Some(Ok(_)));
+            let outcome = result.map_or_else(reveal_failed, settled);
             done.push(
-                self.finish_tool_call(&state, call, outcome, allow_untrusted)
+                self.finish_tool_call(&state, c.call, outcome, untrusted)
                     .await,
             );
         }
@@ -237,48 +257,33 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         self.write_batch_step(state, fence, done_key, &done).await
     }
 
-    pub(super) async fn execute_one(
+    async fn execute_one(
         &mut self,
         state: RunState,
         fence: Fence<'_>,
-        id: CallId,
-        call: ToolCall,
-        effect: Effect,
+        (c, tool): Ready,
     ) -> Result<RunState, WriteError> {
-        let key = tool_key(&state.id, state.seq, &id);
+        let key = tool_key(&state.id, state.seq, &c.call.id);
         let started = Event::ToolStarted {
-            call: id.clone(),
-            effect,
+            call: c.call.id.clone(),
+            effect: tool.spec().effect,
             key: key.clone(),
         };
         let state = self.record_step(state, fence, started).await?;
-        let (outcome, allow_untrusted) = match self.reveal_call(&call).await {
+        let result = match self.reveal_call(&c.call, tool.spec()).await {
             Some(args) => {
-                let call = self
-                    .tools
-                    .execute(&call.name, &id, &key, &call.arguments, &args);
+                let call = tool.call(ctx(&state.id, &c, &key), &args);
                 let Some(result) = fence.unless_cancelled(call).await else {
                     return Ok(state);
                 };
-                match result {
-                    Ok(content) => (ToolOutcome::Ok { content }, true),
-                    Err(err) => (
-                        ToolOutcome::Failed {
-                            message: err.to_string(),
-                        },
-                        false,
-                    ),
-                }
+                Some(result)
             }
-            None => (
-                ToolOutcome::Failed {
-                    message: "reveal failed".into(),
-                },
-                false,
-            ),
+            None => None,
         };
+        let untrusted = tool.spec().untrusted && matches!(result, Some(Ok(_)));
+        let outcome = result.map_or_else(reveal_failed, settled);
         let done = self
-            .finish_tool_call(&state, call, outcome, allow_untrusted)
+            .finish_tool_call(&state, c.call, outcome, untrusted)
             .await;
         self.record_step(state, fence, done).await
     }
@@ -306,16 +311,51 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         )
         .await
     }
+}
 
-    pub(super) fn tool_spec<'a>(
-        &'a self,
-        state: &RunState,
-        name: &str,
-    ) -> Option<Cow<'a, ToolSpec>> {
-        if name == START_BACKGROUND {
-            return background_enabled(state).then(|| Cow::Owned(background_spec()));
-        }
-        self.tools.get(name).map(|tool| Cow::Borrowed(tool.spec()))
+fn ctx<'a>(run: &'a RunId, c: &'a CallState, key: &'a IdemKey) -> ToolCtx<'a> {
+    ToolCtx {
+        run,
+        call: &c.call,
+        key,
+        tags: &c.tags,
+        resolved: &c.resolved,
+    }
+}
+
+fn settled(result: Result<ToolOutput, ToolError>) -> ToolOutcome {
+    match result {
+        Ok(output) => output.into(),
+        Err(err) => ToolOutcome::Failed {
+            message: err.to_string(),
+        },
+    }
+}
+
+fn reveal_failed() -> ToolOutcome {
+    ToolOutcome::Failed {
+        message: "reveal failed".into(),
+    }
+}
+
+/// The ruling on a call whose name resolves to no tool. A hook's deny or
+/// halt keeps its reason. Anything else denies the call as unknown.
+fn unresolved(id: &CallId, call: &ToolCall, hook: Option<Event>) -> Event {
+    match hook {
+        Some(
+            event @ Event::ToolGated {
+                decision: Decision::Deny { .. } | Decision::Halt { .. },
+                ..
+            },
+        ) => event,
+        _ => Event::ToolGated {
+            call: id.clone(),
+            decision: Decision::Deny {
+                reason: format!("unknown tool: {}", call.name),
+            },
+            by: None,
+            tags: Vec::new(),
+        },
     }
 }
 
@@ -377,7 +417,7 @@ fn granted(state: &RunState, call: &CallId, wait: &WaitId) -> bool {
     state
         .calls
         .iter()
-        .any(|c| &c.call.id == call && c.granted.as_ref() == Some(wait))
+        .any(|c| &c.call.id == call && c.granted(wait))
 }
 
 fn allow_if_granted(state: &RunState, event: Event) -> Event {
@@ -397,12 +437,12 @@ fn allow_if_granted(state: &RunState, event: Event) -> Event {
     }
 }
 
-pub(super) fn find_call(state: &RunState, id: &CallId) -> Result<ToolCall, crate::HarnessError> {
+fn find_call(state: &RunState, id: &CallId) -> Result<CallState, crate::HarnessError> {
     state
         .calls
         .iter()
         .find(|call| &call.call.id == id)
-        .map(|call| call.call.clone())
+        .cloned()
         .ok_or_else(|| crate::HarnessError::Unavailable(format!("missing call {id}")))
 }
 

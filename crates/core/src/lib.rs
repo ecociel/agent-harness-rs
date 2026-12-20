@@ -34,8 +34,8 @@ pub use event::{
     Wait, WaitId,
 };
 pub use fold::{
-    CallState, ChildState, FoldError, PendingModel, PendingRetry, RepeatStreak, RunState, fold,
-    fold_one,
+    CallState, ChildState, FoldError, PendingModel, PendingRetry, RepeatStreak, ResolvedWait,
+    RunState, fold, fold_one,
 };
 pub use hooks::{Gate, HookFuture, HookList, Hooks, MAX_CONTEXT_EDITS_PER_TURN, hook_ready};
 pub use ids::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
@@ -54,6 +54,9 @@ pub use sink::{EventSink, SinkFuture, observe};
 pub use state::{EDGES, EventKind, State, legal};
 #[cfg(any(test, feature = "testing"))]
 pub use testing::ScriptedProvider;
-pub use tool::{Effect, RevealPaths, Risk, Tool, ToolError, ToolOutcome, ToolRegistry};
+pub use tool::{
+    Effect, RevealPaths, Risk, Tool, ToolCtx, ToolError, ToolFuture, ToolOutcome, ToolOutput,
+    ToolRegistry, ToolSource,
+};
 pub use wake::{NoopWaker, Waker, undelivered_parents};
-pub use wrap::{ModelObserve, ToolCallMeta, ToolObserve, WrapModel, WrapTool};
+pub use wrap::{ModelObserve, ToolObserve, WrapModel, WrapTool};

@@ -15,9 +15,9 @@ mod support;
 use std::collections::BTreeMap;
 
 use ecociel_agent_harness::{
-    Agent, CallId, CancelToken, Effect, Event, Gate, HookFuture, Hooks, IdemKey, Journal,
-    MemJournal, Outcome, RevealPaths, Risk, Role, RunId, RunMeta, RunState, START_BACKGROUND, Seq,
-    State, Tool, ToolCall, ToolError, ToolRegistry, Wait, WaitId, child_id, default_hooks, fold,
+    Agent, CallId, CancelToken, Effect, Event, Gate, HookFuture, Hooks, Journal, MemJournal,
+    Outcome, RevealPaths, Risk, Role, RunId, RunMeta, RunState, START_BACKGROUND, Seq, State, Tool,
+    ToolCall, ToolCtx, ToolFuture, ToolRegistry, Wait, WaitId, child_id, default_hooks, fold,
     hook_ready, tool::ToolSpec, undelivered_parents, unfinished_children,
 };
 use serde_json::json;
@@ -322,13 +322,7 @@ impl Tool for StaticTool {
         &self.spec
     }
 
-    fn call<'a>(
-        &'a self,
-        _call: &'a CallId,
-        _key: &'a IdemKey,
-        _args: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send + 'a>>
-    {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, _args: &'a serde_json::Value) -> ToolFuture<'a> {
         Box::pin(std::future::ready(Ok(self.reply.into())))
     }
 }

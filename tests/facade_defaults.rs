@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use ecociel_agent_harness::tool::ToolSpec;
 use ecociel_agent_harness::{
     CallId, CancelToken, Clock, Effect, ErrorClass, Event, FinishReason, Gate, HookFuture, Hooks,
-    IdemKey, Input, Journal, MemJournal, Message, ModelContext, ModelError, ModelProvider, Outcome,
-    Pin, Request, Response, RevealPaths, Risk, Role, RunId, RunInput, RunState, Seq, State, Step,
-    StopReason, Timestamp, Tool, ToolCall, ToolError, ToolRegistry, Usage, default_agent, fold,
-    hook_ready, next,
+    Input, Journal, MemJournal, Message, ModelContext, ModelError, ModelProvider, Outcome, Pin,
+    Request, Response, RevealPaths, Risk, Role, RunId, RunInput, RunState, Seq, State, Step,
+    StopReason, Timestamp, Tool, ToolCall, ToolCtx, ToolFuture, ToolRegistry, Usage, default_agent,
+    fold, hook_ready, next,
 };
 
 struct Manual(Mutex<Timestamp>);
@@ -87,12 +87,7 @@ impl Tool for Echo {
         &self.spec
     }
 
-    fn call<'a>(
-        &'a self,
-        _: &'a CallId,
-        _: &'a IdemKey,
-        _: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, _: &'a serde_json::Value) -> ToolFuture<'a> {
         self.hits.fetch_add(1, Ordering::Relaxed);
         Box::pin(std::future::ready(Ok("ok".into())))
     }

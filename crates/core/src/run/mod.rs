@@ -5,6 +5,12 @@
 //! runner records `WaitResolved`. `signal` appends with a stable key.
 //! `ToolStarted` is journaled before the tool runs.
 //!
+//! The runner asks its [`ToolSource`] for the tools to advertise before each
+//! model call, and resolves a call's tool by name when it gates the call and
+//! again when it runs it. A name the source does not resolve is denied and
+//! never runs. A source error stops the run `Failed`, with the error as the
+//! detail.
+//!
 //! The host ends a run no one drives with `stop`, and journals a run it
 //! will not start with `refuse`. Both write what `stop_batch` derives from
 //! the folded state, so a rerun after a crash writes the same and a rerun
@@ -53,8 +59,8 @@ use crate::{
     Deltas, Epoch, ErrorClass, Event, EventKind, EventSink, HookList, Hooks, IdemKey, Journal,
     ModelContext, ModelProvider, NoCompact, Pin, Recorded, Recovery, Request, Role, RunId,
     RunInput, RunMeta, RunState, Seq, Signal, Started, Step, StopReason, Timestamp, ToolCall,
-    ToolOutcome, ToolRegistry, Usage, Verdict, Wait, WaitId, child_id, fold, fold_one, legal, next,
-    observe, start_child,
+    ToolOutcome, ToolRegistry, ToolSource, Usage, Verdict, Wait, WaitId, child_id, fold, fold_one,
+    legal, next, observe, start_child,
 };
 
 /// Builtin that starts a durable child. Enabled when `Pin.tools` has this key.
@@ -86,7 +92,7 @@ pub enum Outcome {
 pub struct Agent<J, M, C, W = NoopWaker, G = NoopEngine> {
     journal: J,
     model: M,
-    tools: ToolRegistry,
+    tools: Box<dyn ToolSource>,
     hooks: HookList,
     clock: C,
     waker: W,
@@ -102,7 +108,7 @@ impl<J, M, C> Agent<J, M, C, NoopWaker, NoopEngine> {
         Self {
             journal,
             model,
-            tools: ToolRegistry::new(),
+            tools: Box::new(ToolRegistry::new()),
             hooks: HookList::new(),
             clock,
             waker: NoopWaker,
@@ -132,8 +138,10 @@ impl<J, M, C, W, G> Agent<J, M, C, W, G> {
         &self.guard
     }
 
-    pub fn with_tools(mut self, tools: ToolRegistry) -> Self {
-        self.tools = tools;
+    /// The source the run asks for tools on each step. A [`ToolRegistry`]
+    /// is a fixed one.
+    pub fn with_tools(mut self, tools: impl ToolSource + 'static) -> Self {
+        self.tools = Box::new(tools);
         self
     }
 
@@ -450,7 +458,14 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         {
             return self.record_step(state, fence, event).await;
         }
-        let mut request = self.request(&state, model);
+        let Some(specs) = fence.unless_cancelled(self.tools.specs(&state)).await else {
+            return Ok(state);
+        };
+        let specs = match specs {
+            Ok(specs) => specs,
+            Err(err) => return self.source_failed(state, fence, &err).await,
+        };
+        let mut request = self.request(&state, model, &specs);
         self.hooks.before_model(&state, &mut request).await;
         let Ok(record) = scrub::record(&self.guard, &state, &mut request).await else {
             return Err(WriteError::Other(
@@ -654,9 +669,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             .await
     }
 
-    fn request(&self, state: &RunState, model: &str) -> Request {
+    fn request(&self, state: &RunState, model: &str, specs: &[ToolSpec]) -> Request {
         let messages = crate::request::base(state).map(Cow::into_owned).collect();
-        let mut tools: Vec<_> = self.tools.specs().map(|spec| spec.model_spec()).collect();
+        let mut tools: Vec<_> = specs.iter().map(ToolSpec::model_spec).collect();
         if background_enabled(state) {
             tools.push(background_spec().model_spec());
         }

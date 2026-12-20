@@ -2,13 +2,11 @@
 //! [`ToolObserve::after`] sees the leaf's raw result. Wrappers never append.
 
 use std::future::Future;
-use std::pin::Pin;
 
 use serde_json::Value;
 
 use crate::model::{ModelContext, ModelError, ModelProvider, Request, Response};
-use crate::tool::{Tool, ToolError, ToolSpec};
-use crate::{CallId, IdemKey};
+use crate::tool::{Tool, ToolCtx, ToolError, ToolFuture, ToolOutput, ToolSpec};
 
 /// Observes a model call. Defaults do nothing.
 ///
@@ -27,34 +25,23 @@ pub trait ModelObserve: Send + Sync {
     }
 }
 
-/// Identifying metadata for one observed tool invocation.
-#[derive(Clone, Copy, Debug)]
-pub struct ToolCallMeta<'a> {
-    pub name: &'a str,
-    pub call: &'a CallId,
-    pub key: &'a IdemKey,
-}
-
 /// Observes a tool call. Defaults do nothing.
 ///
-/// `before` receives the journaled, redacted arguments. `after` receives the
-/// leaf's raw result, before the runner redacts it for the journal. The
-/// observer is trusted host code, with the same trust as the tool. It must
-/// not log or export that content. Metrics use the outcome's kind and length.
+/// `before` sees the call as journaled, with its redacted arguments in
+/// `ctx.call.arguments`. `after` receives the leaf's raw result, before the
+/// runner redacts it for the journal. The observer is trusted host code,
+/// with the same trust as the tool. It must not log or export that content.
+/// Metrics use the outcome's kind and length.
 ///
 /// Both methods are async, like [`ModelObserve`].
 pub trait ToolObserve: Send + Sync {
-    fn before(
-        &self,
-        _meta: ToolCallMeta<'_>,
-        _redacted: &Value,
-    ) -> impl Future<Output = ()> + Send {
+    fn before(&self, _ctx: ToolCtx<'_>) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
     fn after(
         &self,
-        _meta: ToolCallMeta<'_>,
-        _result: &Result<String, ToolError>,
+        _ctx: ToolCtx<'_>,
+        _result: &Result<ToolOutput, ToolError>,
     ) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
@@ -110,41 +97,11 @@ where
         self.inner.spec()
     }
 
-    fn call<'a>(
-        &'a self,
-        call: &'a CallId,
-        key: &'a IdemKey,
-        args: &'a Value,
-    ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, ctx: ToolCtx<'a>, args: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
-            let meta = ToolCallMeta {
-                name: &self.inner.spec().name,
-                call,
-                key,
-            };
-            self.observe.before(meta, args).await;
-            let result = self.inner.call(call, key, args).await;
-            self.observe.after(meta, &result).await;
-            result
-        })
-    }
-
-    fn execute<'a>(
-        &'a self,
-        call: &'a CallId,
-        key: &'a IdemKey,
-        redacted: &'a Value,
-        revealed: &'a Value,
-    ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
-        Box::pin(async move {
-            let meta = ToolCallMeta {
-                name: &self.inner.spec().name,
-                call,
-                key,
-            };
-            self.observe.before(meta, redacted).await;
-            let result = self.inner.execute(call, key, redacted, revealed).await;
-            self.observe.after(meta, &result).await;
+            self.observe.before(ctx).await;
+            let result = self.inner.call(ctx, args).await;
+            self.observe.after(ctx, &result).await;
             result
         })
     }
@@ -270,12 +227,7 @@ mod tests {
             &self.spec
         }
 
-        fn call<'a>(
-            &'a self,
-            _: &'a CallId,
-            _: &'a IdemKey,
-            _: &'a Value,
-        ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+        fn call<'a>(&'a self, _: ToolCtx<'a>, _: &'a Value) -> ToolFuture<'a> {
             self.log.push("leaf");
             Box::pin(std::future::ready(Ok("ok".into())))
         }
@@ -284,12 +236,13 @@ mod tests {
     struct ToolLog<'a>(&'a Log);
 
     impl ToolObserve for ToolLog<'_> {
-        async fn before(&self, meta: ToolCallMeta<'_>, _: &Value) {
-            self.0.push(format!("before:{}", meta.name));
+        async fn before(&self, ctx: ToolCtx<'_>) {
+            self.0.push(format!("before:{}", ctx.call.name));
         }
 
-        async fn after(&self, _: ToolCallMeta<'_>, result: &Result<String, ToolError>) {
-            self.0.push(format!("after:{}", result.as_ref().unwrap()));
+        async fn after(&self, _: ToolCtx<'_>, result: &Result<ToolOutput, ToolError>) {
+            self.0
+                .push(format!("after:{}", result.as_ref().unwrap().content));
         }
     }
 
@@ -309,10 +262,23 @@ mod tests {
             log: &log,
         };
         let wrapped = WrapTool::new(leaf, ToolLog(&log));
-        let call = CallId::new("c1");
-        let key = IdemKey::new("k1");
+        let run = RunId::new("r1");
+        let call = crate::ToolCall {
+            id: crate::CallId::new("c1"),
+            name: "ping".into(),
+            arguments: serde_json::json!({}),
+            invalid: None,
+        };
+        let key = crate::IdemKey::new("k1");
+        let ctx = ToolCtx {
+            run: &run,
+            call: &call,
+            key: &key,
+            tags: &[],
+            resolved: &[],
+        };
         let args = serde_json::json!({});
-        assert_eq!(block(wrapped.call(&call, &key, &args)).unwrap(), "ok");
+        assert_eq!(block(wrapped.call(ctx, &args)).unwrap(), "ok".into());
         assert_eq!(*log.0.lock().unwrap(), ["before:ping", "leaf", "after:ok"]);
     }
 }

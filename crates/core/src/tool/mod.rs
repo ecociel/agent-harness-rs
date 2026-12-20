@@ -1,14 +1,16 @@
 //! Tools the harness can run: their execution spec, the trait a tool
-//! implements, a registry keyed by name, and the recorded outcome of a call.
+//! implements, the source a run asks for tools on each step, a fixed
+//! registry that is one such source, and the recorded outcome of a call.
 
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{CallId, IdemKey};
+use crate::{IdemKey, ResolvedWait, RunId, RunState, Tag, ToolCall};
 
 /// How much harm a call can do. Ordered so a policy can compare against a
 /// threshold.
@@ -47,8 +49,12 @@ impl fmt::Display for Effect {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ToolOutcome {
+    /// `meta` is host data, such as where a large result was stored. It is
+    /// journaled and never reaches the model.
     Ok {
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<Value>,
     },
     Denied {
         reason: String,
@@ -129,43 +135,97 @@ pub enum ToolError {
     EmptyName,
     #[error("duplicate tool name: {0}")]
     Duplicate(String),
-    #[error("unknown tool: {0}")]
-    Unknown(String),
     #[error("{0}")]
     Failed(String),
 }
 
-/// A runnable tool. The future is boxed so the registry can hold tools of
-/// different types.
-pub trait Tool: Send + Sync {
-    fn spec(&self) -> &ToolSpec;
-    /// `call` is the model's id. `key` is the idempotency key on `ToolStarted`.
-    /// `args` are the revealed arguments.
-    fn call<'a>(
-        &'a self,
-        call: &'a CallId,
-        key: &'a IdemKey,
-        args: &'a Value,
-    ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>;
+/// Boxed future a [`Tool`] or a [`ToolSource`] returns.
+pub type ToolFuture<'a, T = Result<ToolOutput, ToolError>> =
+    Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-    /// `redacted` is the journaled arguments. `revealed` is what [`Tool::call`] runs.
-    /// A wrapper reads `redacted` and forwards both. The leaf ignores `redacted`.
-    fn execute<'a>(
-        &'a self,
-        call: &'a CallId,
-        key: &'a IdemKey,
-        redacted: &'a Value,
-        revealed: &'a Value,
-    ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
-        let _ = redacted;
-        self.call(call, key, revealed)
+/// What a tool returns. The model reads `content`. `meta` is journaled on
+/// [`ToolOutcome::Ok`] and never reaches the model.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolOutput {
+    pub content: String,
+    pub meta: Option<Value>,
+}
+
+impl From<String> for ToolOutput {
+    fn from(content: String) -> Self {
+        Self {
+            content,
+            meta: None,
+        }
     }
 }
 
-/// Tools by name, in registration order.
+impl From<&str> for ToolOutput {
+    fn from(content: &str) -> Self {
+        content.to_owned().into()
+    }
+}
+
+impl From<ToolOutput> for ToolOutcome {
+    fn from(output: ToolOutput) -> Self {
+        ToolOutcome::Ok {
+            content: output.content,
+            meta: output.meta,
+        }
+    }
+}
+
+/// What a tool sees of the call it runs. Every field comes from the journal,
+/// so a rerun after a crash sees the same.
+#[derive(Clone, Copy, Debug)]
+pub struct ToolCtx<'a> {
+    pub run: &'a RunId,
+    /// The call as journaled. Its arguments are the redacted ones.
+    pub call: &'a ToolCall,
+    /// The idempotency key on `ToolStarted`.
+    pub key: &'a IdemKey,
+    /// The tags of the gate ruling the call runs under.
+    pub tags: &'a [Tag],
+    /// The waits that held this call, in the order they resolved, each with
+    /// its signal, such as the approval that let it run. Empty when no wait
+    /// held it.
+    pub resolved: &'a [ResolvedWait],
+}
+
+/// A runnable tool. The future is boxed so a source can hand out tools of
+/// different types.
+pub trait Tool: Send + Sync {
+    fn spec(&self) -> &ToolSpec;
+    /// `args` are the revealed arguments. `ctx.call.arguments` are the
+    /// journaled ones, which a wrapper may log.
+    fn call<'a>(&'a self, ctx: ToolCtx<'a>, args: &'a Value) -> ToolFuture<'a>;
+}
+
+/// Where a run gets its tools. The runner asks for the specs to advertise
+/// before every model call and resolves each call by name before it gates
+/// and before it runs, so the tools may change while the run goes on.
+/// Replay and the request rebuild read the journal and ask the source
+/// nothing.
+pub trait ToolSource: Send + Sync {
+    /// The tools the next model call advertises. An error stops the run
+    /// `Failed`, with the error as its detail.
+    fn specs<'a>(&'a self, state: &'a RunState)
+    -> ToolFuture<'a, Result<Vec<ToolSpec>, ToolError>>;
+
+    /// The tool that runs a call named `name`, whether or not this step
+    /// advertised it. `None` denies the call. An error stops the run
+    /// `Failed`, with the error as its detail.
+    fn resolve<'a>(
+        &'a self,
+        state: &'a RunState,
+        name: &'a str,
+    ) -> ToolFuture<'a, Result<Option<Arc<dyn Tool>>, ToolError>>;
+}
+
+/// A fixed set of tools by name, advertised in registration order.
 #[derive(Default)]
 pub struct ToolRegistry {
-    tools: Vec<Box<dyn Tool>>,
+    tools: Vec<Arc<dyn Tool>>,
 }
 
 impl ToolRegistry {
@@ -181,44 +241,30 @@ impl ToolRegistry {
         if self.get(name).is_some() {
             return Err(ToolError::Duplicate(name.clone()));
         }
-        self.tools.push(tool);
+        self.tools.push(tool.into());
         Ok(())
     }
 
-    pub fn get(&self, name: &str) -> Option<&dyn Tool> {
-        self.tools
+    pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
+        self.tools.iter().find(|t| t.spec().name == name)
+    }
+}
+
+impl ToolSource for ToolRegistry {
+    fn specs<'a>(&'a self, _: &'a RunState) -> ToolFuture<'a, Result<Vec<ToolSpec>, ToolError>> {
+        Box::pin(std::future::ready(Ok(self
+            .tools
             .iter()
-            .find(|t| t.spec().name == name)
-            .map(|t| t.as_ref())
+            .map(|t| t.spec().clone())
+            .collect())))
     }
 
-    pub fn specs(&self) -> impl Iterator<Item = &ToolSpec> {
-        self.tools.iter().map(|t| t.spec())
-    }
-
-    pub async fn call(
-        &self,
-        name: &str,
-        call: &CallId,
-        key: &IdemKey,
-        args: &Value,
-    ) -> Result<String, ToolError> {
-        self.execute(name, call, key, args, args).await
-    }
-
-    /// `redacted` stays as journaled. `revealed` is passed through to the leaf.
-    pub async fn execute(
-        &self,
-        name: &str,
-        call: &CallId,
-        key: &IdemKey,
-        redacted: &Value,
-        revealed: &Value,
-    ) -> Result<String, ToolError> {
-        let tool = self
-            .get(name)
-            .ok_or_else(|| ToolError::Unknown(name.into()))?;
-        tool.execute(call, key, redacted, revealed).await
+    fn resolve<'a>(
+        &'a self,
+        _: &'a RunState,
+        name: &'a str,
+    ) -> ToolFuture<'a, Result<Option<Arc<dyn Tool>>, ToolError>> {
+        Box::pin(std::future::ready(Ok(self.get(name).cloned())))
     }
 }
 
@@ -227,7 +273,7 @@ mod tests {
     use super::*;
     use std::task::{Context, Poll, Waker};
 
-    use crate::{CallId, IdemKey};
+    use crate::CallId;
 
     struct Echo(ToolSpec);
 
@@ -236,16 +282,11 @@ mod tests {
             &self.0
         }
 
-        fn call<'a>(
-            &'a self,
-            _call: &'a CallId,
-            _key: &'a IdemKey,
-            args: &'a Value,
-        ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+        fn call<'a>(&'a self, ctx: ToolCtx<'a>, args: &'a Value) -> ToolFuture<'a> {
             Box::pin(async move {
                 match args["fail"].as_str() {
                     Some(msg) => Err(ToolError::Failed(msg.into())),
-                    None => Ok(format!("{}: {args}", self.0.name)),
+                    None => Ok(format!("{} {}: {args}", self.0.name, ctx.call.id).into()),
                 }
             })
         }
@@ -275,6 +316,12 @@ mod tests {
         v
     }
 
+    fn names(reg: &ToolRegistry) -> Vec<String> {
+        let state = RunState::new(RunId::new("r"));
+        let specs = ready(ToolSource::specs(reg, &state)).unwrap();
+        specs.into_iter().map(|s| s.name).collect()
+    }
+
     #[test]
     fn registry_rejects_empty_and_duplicate_names() {
         let mut reg = ToolRegistry::new();
@@ -288,45 +335,43 @@ mod tests {
         assert_eq!(dup, ToolError::Duplicate("search".into()));
         assert_eq!(dup.to_string(), "duplicate tool name: search");
 
-        let names: Vec<_> = reg.specs().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["search"]);
+        assert_eq!(names(&reg), ["search"]);
     }
 
     #[test]
-    fn registry_dispatches_by_name_in_registration_order() {
+    fn registry_resolves_by_name_and_advertises_in_registration_order() {
         let mut reg = ToolRegistry::new();
         for name in ["write", "read", "list"] {
             reg.add(echo(name)).unwrap();
         }
+        assert_eq!(names(&reg), ["write", "read", "list"]);
 
-        let names: Vec<_> = reg.specs().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["write", "read", "list"]);
-        assert_eq!(reg.get("read").unwrap().spec().description, "read tool");
-        assert!(reg.get("delete").is_none());
+        let state = RunState::new(RunId::new("r"));
+        assert!(ready(reg.resolve(&state, "delete")).unwrap().is_none());
+        let read = ready(reg.resolve(&state, "read")).unwrap().unwrap();
+        assert_eq!(read.spec().description, "read tool");
 
-        let args = json!({"path": "a.txt"});
-        let (call, key) = (CallId::new("c"), IdemKey::new("k"));
+        let call = ToolCall {
+            id: CallId::new("c"),
+            name: "read".into(),
+            arguments: json!({}),
+            invalid: None,
+        };
+        let key = IdemKey::new("k");
+        let ctx = ToolCtx {
+            run: &state.id,
+            call: &call,
+            key: &key,
+            tags: &[],
+            resolved: &[],
+        };
         assert_eq!(
-            ready(reg.call("read", &call, &key, &args)).unwrap(),
-            r#"read: {"path":"a.txt"}"#
+            ready(read.call(ctx, &json!({"path": "a.txt"}))).unwrap(),
+            ToolOutput::from(r#"read c: {"path":"a.txt"}"#)
         );
-        let err =
-            ready(reg.call("read", &call, &key, &json!({"fail": "no such file"}))).unwrap_err();
+        let err = ready(read.call(ctx, &json!({"fail": "no such file"}))).unwrap_err();
         assert_eq!(err, ToolError::Failed("no such file".into()));
         assert_eq!(err.to_string(), "no such file");
-    }
-
-    #[test]
-    fn unknown_tool_is_an_error() {
-        let err = ready(ToolRegistry::new().call(
-            "delete",
-            &CallId::new("c"),
-            &IdemKey::new("k"),
-            &json!({}),
-        ))
-        .unwrap_err();
-        assert_eq!(err, ToolError::Unknown("delete".into()));
-        assert_eq!(err.to_string(), "unknown tool: delete");
     }
 
     #[test]
@@ -367,8 +412,16 @@ mod tests {
             (
                 ToolOutcome::Ok {
                     content: "done".into(),
+                    meta: None,
                 },
                 json!({"kind": "ok", "content": "done"}),
+            ),
+            (
+                ToolOutcome::Ok {
+                    content: "big".into(),
+                    meta: Some(json!({"path": "/spill/1", "size": 90000})),
+                },
+                json!({"kind": "ok", "content": "big", "meta": {"path": "/spill/1", "size": 90000}}),
             ),
             (
                 ToolOutcome::Denied {

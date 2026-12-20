@@ -39,12 +39,7 @@ impl Tool for Stuck {
         &self.0
     }
 
-    fn call<'a>(
-        &'a self,
-        _: &'a CallId,
-        _: &'a IdemKey,
-        _: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, _: &'a serde_json::Value) -> ToolFuture<'a> {
         Box::pin(std::future::poll_fn(|_| {
             if self.1.load(Ordering::SeqCst) {
                 Poll::Ready(Ok("done".into()))

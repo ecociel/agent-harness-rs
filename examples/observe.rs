@@ -1,8 +1,8 @@
 //! Async event sink, model observer, tool observer, and concurrent read tools.
 //!
 //! `RunMeta` pinned on `Pin` arrives in `ModelObserve::before` and `ModelObserve::after` through `ModelContext`.
-//! `WrapTool` passes `ToolCallMeta` (`name`, `call`, `key`) to `ToolObserve`.
-//! `ToolObserve::before` receives redacted arguments, while `ToolObserve::after` receives the raw tool result before the runner scrubs `ToolDone`.
+//! `WrapTool` passes the `ToolCtx` (run, call, idempotency key, gate tags, resolved waits) to `ToolObserve`.
+//! `ToolObserve::before` reads the redacted arguments in `ctx.call`, while `ToolObserve::after` receives the raw tool result before the runner scrubs `ToolDone`.
 //! `EventSink` emits each event after it is journaled and interleaves with `WrapModel` and `WrapTool`.
 //! Two consecutive `Effect::Read` tool calls execute concurrently while recording `ToolStarted` and `ToolDone` in deterministic batch order.
 //!
@@ -22,8 +22,9 @@ use ecociel_agent_harness::{
     Agent, CallId, CancelToken, Effect, Engine, Event, EventKind, EventSink, FinishReason, Gate,
     HarnessError, HookFuture, Hooks, IdemKey, Journal, MemJournal, ModelContext, ModelError,
     ModelObserve, Outcome, Recorded, Request, Response, RevealError, RevealPaths, Risk, Role,
-    RunId, RunMeta, RunState, Seq, SinkFuture, Tool, ToolCall, ToolCallMeta, ToolError,
-    ToolObserve, ToolOutcome, ToolRegistry, Usage, WrapModel, WrapTool, hook_ready, tool::ToolSpec,
+    RunId, RunMeta, RunState, Seq, SinkFuture, Tool, ToolCall, ToolCtx, ToolError, ToolFuture,
+    ToolObserve, ToolOutcome, ToolOutput, ToolRegistry, Usage, WrapModel, WrapTool, hook_ready,
+    tool::ToolSpec,
 };
 use serde_json::{Value, json};
 
@@ -241,7 +242,7 @@ fn main() {
         .find_map(|rec| match &rec.event {
             Event::ToolDone {
                 call,
-                outcome: ToolOutcome::Ok { content },
+                outcome: ToolOutcome::Ok { content, .. },
                 ..
             } if call.as_str() == "c3" => Some(content.as_str()),
             _ => None,
@@ -341,7 +342,8 @@ struct ToolTimer {
 }
 
 impl ToolObserve for ToolTimer {
-    async fn before(&self, meta: ToolCallMeta<'_>, redacted: &Value) {
+    async fn before(&self, ctx: ToolCtx<'_>) {
+        let (meta, redacted) = (Meta::of(ctx), &ctx.call.arguments);
         self.started
             .lock()
             .unwrap()
@@ -363,7 +365,8 @@ impl ToolObserve for ToolTimer {
             .await;
     }
 
-    async fn after(&self, meta: ToolCallMeta<'_>, result: &Result<String, ToolError>) {
+    async fn after(&self, ctx: ToolCtx<'_>, result: &Result<ToolOutput, ToolError>) {
+        let meta = Meta::of(ctx);
         let took = self
             .started
             .lock()
@@ -377,7 +380,7 @@ impl ToolObserve for ToolTimer {
             meta.key.to_string(),
         ));
         let line = match result {
-            Ok(raw) => {
+            Ok(ToolOutput { content: raw, .. }) => {
                 if let Some(slot) = &self.after_raw {
                     *slot.lock().unwrap() = raw.clone();
                 }
@@ -395,6 +398,24 @@ impl ToolObserve for ToolTimer {
             ),
         };
         self.export.send(line).await;
+    }
+}
+
+/// The fields of a `ToolCtx` this observer logs.
+#[derive(Clone, Copy)]
+struct Meta<'a> {
+    name: &'a str,
+    call: &'a CallId,
+    key: &'a IdemKey,
+}
+
+impl<'a> Meta<'a> {
+    fn of(ctx: ToolCtx<'a>) -> Self {
+        Self {
+            name: &ctx.call.name,
+            call: &ctx.call.id,
+            key: ctx.key,
+        }
     }
 }
 
@@ -441,12 +462,7 @@ impl Tool for BarrierRead {
         &self.spec
     }
 
-    fn call<'a>(
-        &'a self,
-        _call: &'a CallId,
-        _key: &'a IdemKey,
-        _args: &'a Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, _args: &'a Value) -> ToolFuture<'a> {
         let name = self.name;
         let is_first = self.is_first;
         let barrier = self.barrier.clone();
@@ -463,7 +479,7 @@ impl Tool for BarrierRead {
                 if barrier.second_done.load(Ordering::SeqCst) {
                     barrier.finish_order.lock().unwrap().push(name);
                     barrier.in_flight.fetch_sub(1, Ordering::SeqCst);
-                    Poll::Ready(Ok(format!("result-{name}")))
+                    Poll::Ready(Ok(format!("result-{name}").into()))
                 } else {
                     Poll::Pending
                 }
@@ -476,7 +492,7 @@ impl Tool for BarrierRead {
                 barrier.in_flight.fetch_sub(1, Ordering::SeqCst);
                 barrier.second_done.store(true, Ordering::SeqCst);
                 cx.waker().wake_by_ref();
-                Poll::Ready(Ok(format!("result-{name}")))
+                Poll::Ready(Ok(format!("result-{name}").into()))
             } else {
                 Poll::Pending
             }
@@ -575,12 +591,7 @@ impl Tool for Notify {
         &self.spec
     }
 
-    fn call<'a>(
-        &'a self,
-        _call: &'a CallId,
-        _key: &'a IdemKey,
-        _args: &'a Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, _args: &'a Value) -> ToolFuture<'a> {
         Box::pin(std::future::ready(Ok("sent to ada@b.ch".into())))
     }
 }

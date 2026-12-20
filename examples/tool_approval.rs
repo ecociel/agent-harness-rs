@@ -17,9 +17,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ecociel_agent_harness::{
-    Agent, CallId, CancelToken, Effect, Event, Gate, HookFuture, Hooks, IdemKey, Journal,
-    MemJournal, Outcome, Resolution, RevealPaths, Risk, Role, RunState, Seq, Signal, State, Tool,
-    ToolCall, ToolError, ToolRegistry, Wait, WaitId, hook_ready, tool::ToolSpec,
+    Agent, CancelToken, Effect, Event, Gate, HookFuture, Hooks, Journal, MemJournal, Outcome,
+    Resolution, RevealPaths, Risk, Role, RunState, Seq, Signal, State, Tool, ToolCall, ToolCtx,
+    ToolFuture, ToolRegistry, Wait, WaitId, hook_ready, tool::ToolSpec,
 };
 
 fn main() {
@@ -344,13 +344,7 @@ impl Tool for Balance {
         &self.spec
     }
 
-    fn call<'a>(
-        &'a self,
-        _call: &'a CallId,
-        _key: &'a IdemKey,
-        _args: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send + 'a>>
-    {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, _args: &'a serde_json::Value) -> ToolFuture<'a> {
         self.hits.fetch_add(1, Ordering::Relaxed);
         Box::pin(std::future::ready(Ok("12".into())))
     }
@@ -389,13 +383,7 @@ impl Tool for Stuck {
         &self.0
     }
 
-    fn call<'a>(
-        &'a self,
-        _call: &'a CallId,
-        _key: &'a IdemKey,
-        _args: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send + 'a>>
-    {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, _args: &'a serde_json::Value) -> ToolFuture<'a> {
         Box::pin(std::future::pending())
     }
 }

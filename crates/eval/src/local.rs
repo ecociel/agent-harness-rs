@@ -4,16 +4,15 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Mutex;
 
 use super::{Observation, PlayError, Reply, Scenario, Target};
 use ecociel_agent_core::tool::ToolSpec;
 use ecociel_agent_core::{
-    Agent, CallId, CancelToken, Clock, Effect, ErrorClass, FinishReason, Gate, HookFuture,
-    HookList, Hooks, IdemKey, Input, Journal, MemJournal, ModelContext, ModelError, ModelProvider,
-    Outcome, Request, Response, RunId, RunState, Seq, State, Timestamp, Tool, ToolCall, ToolError,
-    ToolRegistry, Usage, Wait, WaitId, hook_ready,
+    Agent, CancelToken, Clock, Effect, ErrorClass, FinishReason, Gate, HookFuture, HookList, Hooks,
+    Input, Journal, MemJournal, ModelContext, ModelError, ModelProvider, Outcome, Request,
+    Response, RunId, RunState, Seq, State, Timestamp, Tool, ToolCall, ToolCtx, ToolError,
+    ToolFuture, ToolRegistry, Usage, Wait, WaitId, hook_ready,
 };
 use ecociel_agent_policies::AllowRegistered;
 use ecociel_agent_redact::{Finders, Rules, Term};
@@ -161,14 +160,12 @@ impl Tool for Fake {
         &self.spec
     }
 
-    fn call<'a>(
-        &'a self,
-        _call: &'a CallId,
-        _key: &'a IdemKey,
-        _args: &'a serde_json::Value,
-    ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, _args: &'a serde_json::Value) -> ToolFuture<'a> {
         Box::pin(std::future::ready(
-            self.result.clone().map_err(ToolError::Failed),
+            self.result
+                .clone()
+                .map(Into::into)
+                .map_err(ToolError::Failed),
         ))
     }
 }

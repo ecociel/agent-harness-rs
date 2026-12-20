@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use crate::{
     CallId, ChildKey, Completion, Decision, EDGES, Effect, Epoch, Event, FinishReason,
-    HarnessError, Message, ParentRef, Pin, Recorded, Recovery, Resolution, Role, RunId, Seq, State,
-    StopReason, Timestamp, ToolCall, ToolOutcome, Usage, Verdict, Wait, WaitId,
+    HarnessError, Message, ParentRef, Pin, Recorded, Recovery, Resolution, Role, RunId, Seq,
+    Signal, State, StopReason, Tag, Timestamp, ToolCall, ToolOutcome, Usage, Verdict, Wait, WaitId,
 };
 
 pub type FoldError = HarnessError;
@@ -29,10 +29,34 @@ pub struct PendingRetry {
 pub struct CallState {
     pub call: ToolCall,
     pub decision: Option<Decision>,
-    /// The approval wait that set `decision` to `Allow`, when one did.
-    pub granted: Option<WaitId>,
+    /// Tags of the latest gate ruling on this call.
+    pub tags: Vec<Tag>,
+    /// The waits that held this call, in the order they resolved.
+    pub resolved: Vec<ResolvedWait>,
     pub started: Option<Effect>,
     pub outcome: Option<ToolOutcome>,
+}
+
+impl CallState {
+    /// True when `wait` let this call run: a person approved it, or its
+    /// timer expired.
+    pub fn granted(&self, wait: &WaitId) -> bool {
+        self.resolved.iter().any(|r| {
+            r.wait.id() == wait
+                && matches!(
+                    (&r.wait, &r.signal.resolution),
+                    (Wait::Approval { .. }, Resolution::Approved)
+                        | (Wait::Timer { .. }, Resolution::Expired)
+                )
+        })
+    }
+}
+
+/// A wait that held a tool call, and the signal that resolved it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedWait {
+    pub wait: Wait,
+    pub signal: Signal,
 }
 
 /// Consecutive identical tool calls seen in model replies.
@@ -254,7 +278,8 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 .map(|call| CallState {
                     call: call.clone(),
                     decision: None,
-                    granted: None,
+                    tags: Vec::new(),
+                    resolved: Vec::new(),
                     started: None,
                     outcome: call
                         .invalid
@@ -319,9 +344,15 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             }
         }
         Event::ModelLost { .. } => State::Compose,
-        Event::ToolGated { call, decision, .. } => {
+        Event::ToolGated {
+            call,
+            decision,
+            tags,
+            ..
+        } => {
             let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
             c.decision = Some(decision.clone());
+            c.tags = tags.clone();
             match decision {
                 Decision::Deny { reason } => {
                     let reason = reason.clone();
@@ -382,11 +413,16 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 return Err(HarnessError::StaleSignal);
             };
             let wait = s.waits.remove(at);
+            if let Some(c) = wait.call().and_then(|call| call_mut(&mut s.calls, call)) {
+                c.resolved.push(ResolvedWait {
+                    wait: wait.clone(),
+                    signal: signal.clone(),
+                });
+            }
             match (wait, &signal.resolution) {
-                (Wait::Approval { id, call }, Resolution::Approved) => {
+                (Wait::Approval { call, .. }, Resolution::Approved) => {
                     if let Some(c) = call_mut(&mut s.calls, &call) {
                         c.decision = Some(Decision::Allow);
-                        c.granted = Some(id);
                     }
                 }
                 (
@@ -419,6 +455,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     if let Some(c) = call_mut(&mut s.calls, &call) {
                         c.outcome = Some(ToolOutcome::Ok {
                             content: content.clone(),
+                            meta: None,
                         });
                         c.started = None;
                     }
@@ -442,10 +479,9 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 (Wait::User { .. }, Resolution::Value { content }) => {
                     s.pending_user.push(content.clone());
                 }
-                (Wait::Timer { id, call, .. }, Resolution::Expired) => {
+                (Wait::Timer { call, .. }, Resolution::Expired) => {
                     if let Some(c) = call_mut(&mut s.calls, &call) {
                         c.decision = Some(Decision::Allow);
-                        c.granted = Some(id);
                     }
                 }
                 (Wait::User { .. }, Resolution::Expired | Resolution::Rejected { .. })
@@ -627,7 +663,7 @@ fn settle(s: &mut RunState) -> State {
 fn close_batch(s: &mut RunState) {
     for c in s.calls.drain(..) {
         let content = match c.outcome {
-            Some(ToolOutcome::Ok { content }) => content,
+            Some(ToolOutcome::Ok { content, .. }) => content,
             Some(ToolOutcome::Denied { reason }) => {
                 if reason.is_empty() {
                     "denied".into()
@@ -710,7 +746,7 @@ pub(crate) mod tests {
             (reply(&["c1"]), S::Gate),
             (gate("c1", Decision::Allow), S::Tools),
             (start("c1", Effect::Read), S::Tools),
-            (Event::ToolDone { call: c("c1"), outcome: ToolOutcome::Ok { content: "42".into() }, untrusted: false }, S::Compose),
+            (Event::ToolDone { call: c("c1"), outcome: ToolOutcome::Ok { content: "42".into(), meta: None }, untrusted: false }, S::Compose),
             (model(0), S::Model),
             (Event::ModelLost { turn: 2 }, S::Compose),
             (model(1), S::Model),
@@ -825,7 +861,8 @@ pub(crate) mod tests {
                 invalid: None,
             },
             decision: Some(Decision::Allow),
-            granted: None,
+            tags: Vec::new(),
+            resolved: Vec::new(),
             started: Some(Effect::Read),
             outcome: None,
         });
@@ -1474,7 +1511,8 @@ pub(crate) mod tests {
                     call: call_id.clone(),
                 },
             }),
-            granted: None,
+            tags: Vec::new(),
+            resolved: Vec::new(),
             started: None,
             outcome: None,
         };
@@ -1647,7 +1685,7 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(timer_expired.state, State::Tools);
         assert_eq!(timer_expired.calls[0].decision, Some(Decision::Allow));
-        assert_eq!(timer_expired.calls[0].granted.as_ref(), Some(&wait_id));
+        assert!(timer_expired.calls[0].granted(&wait_id));
     }
 
     #[test]
@@ -1722,7 +1760,8 @@ pub(crate) mod tests {
                 invalid: None,
             },
             decision: Some(Decision::Await { wait: wait.clone() }),
-            granted: None,
+            tags: Vec::new(),
+            resolved: Vec::new(),
             started: None,
             outcome: None,
         });
@@ -1780,7 +1819,8 @@ pub(crate) mod tests {
                 invalid: None,
             },
             decision: None,
-            granted: None,
+            tags: Vec::new(),
+            resolved: Vec::new(),
             started: None,
             outcome: None,
         });
@@ -1840,10 +1880,12 @@ pub(crate) mod tests {
             decision: Some(Decision::Await {
                 wait: Wait::User { id: wait.clone() },
             }),
-            granted: None,
+            tags: Vec::new(),
+            resolved: Vec::new(),
             started: None,
             outcome: Some(ToolOutcome::Ok {
                 content: "42".into(),
+                meta: None,
             }),
         });
         s.waits.push(Wait::User { id: wait.clone() });

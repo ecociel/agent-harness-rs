@@ -21,10 +21,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ecociel_agent_harness::{
-    Agent, CallId, CancelToken, Decision, DenyTainted, Effect, Event, Gate, HookFuture, Hooks,
-    IdemKey, Journal, MemJournal, Outcome, Request, RequireApproval, ResponseFormat, RevealPaths,
-    Risk, Role, RunState, Seq, Signal, State, Tag, Tool, ToolCall, ToolError, ToolRegistry,
-    Verdict, Wait, default_hooks, hook_ready, tool::ToolSpec,
+    Agent, CancelToken, Decision, DenyTainted, Effect, Event, Gate, HookFuture, Hooks, Journal,
+    MemJournal, Outcome, Request, RequireApproval, ResponseFormat, RevealPaths, Risk, Role,
+    RunState, Seq, Signal, State, Tag, Tool, ToolCall, ToolCtx, ToolFuture, ToolRegistry, Verdict,
+    Wait, default_hooks, hook_ready, tool::ToolSpec,
 };
 use serde_json::{Value, json};
 
@@ -401,15 +401,9 @@ impl Tool for StubTool {
         &self.spec
     }
 
-    fn call<'a>(
-        &'a self,
-        _call: &'a CallId,
-        _key: &'a IdemKey,
-        _args: &'a Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send + 'a>>
-    {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, _args: &'a Value) -> ToolFuture<'a> {
         self.hits.fetch_add(1, Ordering::Relaxed);
         let name = self.spec.name.clone();
-        Box::pin(std::future::ready(Ok(format!("{name} ok"))))
+        Box::pin(std::future::ready(Ok(format!("{name} ok").into())))
     }
 }

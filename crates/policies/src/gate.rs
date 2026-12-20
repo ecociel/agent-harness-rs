@@ -36,7 +36,8 @@ impl ToolMatcher {
 
 /// Allows every tool call that the runner knows about.
 ///
-/// The runner still rejects unregistered tool names before applying `Allow`.
+/// The runner still denies a name its tool source does not resolve, before
+/// applying `Allow`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AllowRegistered;
 
