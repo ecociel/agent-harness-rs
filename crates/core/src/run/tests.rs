@@ -812,6 +812,85 @@ fn a_text_run_claims_and_finishes() {
 }
 
 #[test]
+fn a_cut_off_or_refused_reply_stops_the_run_and_replays_the_same() {
+    let finished = |mut reply: Response, finish| {
+        reply.finish = finish;
+        reply
+    };
+    let hits = Arc::new(AtomicUsize::new(0));
+    for (run, reply, reason) in [
+        (
+            "length",
+            finished(text("half an"), FinishReason::Length),
+            StopReason::Truncated,
+        ),
+        (
+            "length-call",
+            finished(call("c1", "grep"), FinishReason::Length),
+            StopReason::Truncated,
+        ),
+        (
+            "refusal",
+            finished(text("no"), FinishReason::Refusal),
+            StopReason::Refused,
+        ),
+        (
+            "filter",
+            finished(text(""), FinishReason::ContentFilter),
+            StopReason::Refused,
+        ),
+    ] {
+        let input = input(run);
+        let finish = reply.finish;
+        let mut worker = agent(
+            vec![Ok(reply), Ok(text("unused"))],
+            grep(&hits),
+            HookList::new(),
+        );
+        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+            panic!("{run} did not finish");
+        };
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let kinds: Vec<_> = log.iter().map(|rec| rec.event.kind()).collect();
+        assert_eq!(
+            kinds[kinds.len() - 2..],
+            [EventKind::ModelDone, EventKind::RunEnded],
+            "{run}"
+        );
+        assert!(matches!(
+            &log[log.len() - 2].event,
+            Event::ModelDone { finish: f, .. } if *f == finish
+        ));
+        assert_eq!(
+            log.last().unwrap().event,
+            Event::RunEnded {
+                reason,
+                output: None
+            },
+            "{run}"
+        );
+        assert_eq!(
+            (state.state, state.stop),
+            (State::Stopped, Some(reason)),
+            "{run}"
+        );
+        assert_eq!(worker.model.remaining(), 1, "{run}");
+        assert!(
+            state
+                .history
+                .iter()
+                .all(|m| m.tool_calls.iter().all(|c| state
+                    .history
+                    .iter()
+                    .any(|r| r.tool_call_id.as_ref() == Some(&c.id)))),
+            "{run}: every call is answered in the history"
+        );
+        assert_eq!(fold(&input.run, &log).unwrap(), state, "{run}");
+    }
+    assert_eq!(hits.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn sleep_uses_the_clock_and_a_long_retry_parks() {
     let input = input("run-2");
     let mut hooks = HookList::new();

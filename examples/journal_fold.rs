@@ -10,8 +10,8 @@
 mod support;
 
 use ecociel_agent_harness::{
-    Epoch, Event, IdemKey, Journal, MemJournal, Request, Role, RunId, RunInput, Seq, Step,
-    StopReason, Timestamp, Verdict, fold, fold_one, legal, next,
+    Epoch, Event, FinishReason, IdemKey, Journal, MemJournal, Request, Role, RunId, RunInput, Seq,
+    Step, StopReason, Timestamp, Verdict, fold, fold_one, legal, next,
 };
 
 fn main() {
@@ -83,6 +83,7 @@ fn log_events() -> Vec<Event> {
             turn: 1,
             reply: support::message(Role::Assistant, "done"),
             usage: support::tokens(2, 1),
+            finish: FinishReason::Stop,
         },
         Event::OutputChecked {
             verdict: Verdict::Accept,

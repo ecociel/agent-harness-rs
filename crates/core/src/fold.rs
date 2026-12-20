@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use crate::{
-    CallId, ChildKey, Completion, Decision, EDGES, Effect, Epoch, Event, HarnessError, Message,
-    ParentRef, Pin, Recorded, Recovery, Resolution, Role, RunId, Seq, State, StopReason, Timestamp,
-    ToolCall, ToolOutcome, Usage, Verdict, Wait, WaitId,
+    CallId, ChildKey, Completion, Decision, EDGES, Effect, Epoch, Event, FinishReason,
+    HarnessError, Message, ParentRef, Pin, Recorded, Recovery, Resolution, Role, RunId, Seq, State,
+    StopReason, Timestamp, ToolCall, ToolOutcome, Usage, Verdict, Wait, WaitId,
 };
 
 pub type FoldError = HarnessError;
@@ -204,7 +204,12 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             s.retry = None;
             State::Model
         }
-        Event::ModelDone { reply, usage, .. } => {
+        Event::ModelDone {
+            reply,
+            usage,
+            finish,
+            ..
+        } => {
             let mut seen = BTreeSet::new();
             for call in &reply.tool_calls {
                 if call.id.as_str().is_empty() || !seen.insert(call.id.as_str()) {
@@ -217,21 +222,26 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             s.fallback_index = None;
             s.history.push(reply.clone());
             track_repeat(&mut s, &reply.tool_calls);
-            if reply.tool_calls.is_empty() {
-                State::Verify
-            } else {
-                s.calls = reply
-                    .tool_calls
-                    .iter()
-                    .map(|call| CallState {
-                        call: call.clone(),
-                        decision: None,
-                        granted: None,
-                        started: None,
-                        outcome: None,
-                    })
-                    .collect();
-                settle(&mut s)
+            s.calls = reply
+                .tool_calls
+                .iter()
+                .map(|call| CallState {
+                    call: call.clone(),
+                    decision: None,
+                    granted: None,
+                    started: None,
+                    outcome: None,
+                })
+                .collect();
+            match finish_stop(*finish) {
+                Some(reason) => {
+                    s.stop = Some(reason);
+                    s.waits.clear();
+                    close_batch(&mut s);
+                    State::Closing
+                }
+                None if s.calls.is_empty() => State::Verify,
+                None => settle(&mut s),
             }
         }
         Event::ModelFailed {
@@ -538,6 +548,16 @@ fn track_repeat(s: &mut RunState, calls: &[ToolCall]) {
     }
 }
 
+/// A reply cut off at the token limit or refused ends the run. A cut-off
+/// reply's tool calls may carry partial arguments, so none of them runs.
+fn finish_stop(finish: FinishReason) -> Option<StopReason> {
+    match finish {
+        FinishReason::Length => Some(StopReason::Truncated),
+        FinishReason::Refusal | FinishReason::ContentFilter => Some(StopReason::Refused),
+        FinishReason::Stop | FinishReason::ToolCalls => None,
+    }
+}
+
 /// The only place a tool batch picks its next state.
 fn settle(s: &mut RunState) -> State {
     let open = || s.calls.iter().filter(|c| c.outcome.is_none());
@@ -619,7 +639,7 @@ pub(crate) mod tests {
         let msg = |role, text: &str| message(role, text.into());
         let model = |attempt| Event::ModelStarted { turn: 1, attempt, request: Request { model: "m".into(),
             messages: vec![], tools: vec![], max_tokens: None, temperature: None, response_format: None } };
-        let reply = |calls: &[&str]| Event::ModelDone { turn: 1, usage: Usage { input: 2, output: 1, ..Usage::default() },
+        let reply = |calls: &[&str]| Event::ModelDone { turn: 1, finish: FinishReason::ToolCalls, usage: Usage { input: 2, output: 1, ..Usage::default() },
             reply: Message { tool_calls: calls.iter().map(|id| ToolCall { id: CallId::new(*id), name: "grep".into(),
                 arguments: json!({}) }).collect(), ..msg(Role::Assistant, "ok") } };
         let gate = |call, decision| Event::ToolGated { call: CallId::new(call), decision, by: None, tags: vec![] };
@@ -800,6 +820,7 @@ pub(crate) mod tests {
                 Event::ModelDone {
                     turn: 2,
                     usage: Usage::default(),
+                    finish: FinishReason::ToolCalls,
                     reply: Message {
                         tool_calls: vec![ToolCall {
                             id: CallId::new("c9"),
@@ -837,6 +858,7 @@ pub(crate) mod tests {
             Event::ModelDone {
                 turn: 2,
                 usage: Usage::default(),
+                finish: FinishReason::Stop,
                 reply: message(Role::Assistant, "done".into()),
             },
         );
@@ -915,6 +937,7 @@ pub(crate) mod tests {
                     output: 1,
                     ..Usage::default()
                 },
+                finish: FinishReason::ToolCalls,
                 reply: Message {
                     tool_calls: vec![ToolCall {
                         id: call.clone(),
@@ -1697,6 +1720,7 @@ pub(crate) mod tests {
         let done = |ids: &[&str]| Event::ModelDone {
             turn: 1,
             usage: Usage::default(),
+            finish: FinishReason::ToolCalls,
             reply: Message {
                 tool_calls: ids
                     .iter()

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 
 /// The journal format version every `Recorded` carries.
-pub const SCHEMA_VERSION: u16 = 2;
+pub const SCHEMA_VERSION: u16 = 3;
 
 /// Wall-clock time in unix milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -316,6 +316,10 @@ impl Signal {
     }
 }
 
+fn finished_normally() -> crate::model::FinishReason {
+    crate::model::FinishReason::Stop
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -369,10 +373,15 @@ pub enum Event {
         attempt: u32,
         request: crate::model::Request,
     },
+    /// `finish` decides how the run goes on. `Length` ends it `Truncated`
+    /// and `Refusal` or `ContentFilter` end it `Refused`, without running
+    /// the reply's tool calls. Absent before schema 3, read as `Stop`.
     ModelDone {
         turn: u32,
         reply: crate::model::Message,
         usage: crate::model::Usage,
+        #[serde(default = "finished_normally")]
+        finish: crate::model::FinishReason,
     },
     ModelFailed {
         turn: u32,
@@ -469,7 +478,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::model::{ErrorClass, Message, Request, Role, Usage};
+    use crate::model::{ErrorClass, FinishReason, Message, Request, Role, Usage};
     use crate::tool::{Effect, ToolOutcome};
 
     fn msg(role: Role, text: &str) -> Message {
@@ -528,9 +537,9 @@ mod tests {
              json!({"kind": "model_started", "turn": 1, "attempt": 0,
                 "request": {"model": "m1", "messages": [hi_json]}})),
             (Event::ModelDone { turn: 1, reply: msg(Role::Assistant, "yo"),
-                usage: Usage { input: 3, output: 1, cached: 0, reasoning: 0 } },
+                usage: Usage { input: 3, output: 1, cached: 0, reasoning: 0 }, finish: FinishReason::Length },
              json!({"kind": "model_done", "turn": 1, "reply": {"role": "assistant", "content": "yo"},
-                "usage": {"input": 3, "output": 1}})),
+                "usage": {"input": 3, "output": 1}, "finish": "length"})),
             (Event::ModelFailed { turn: 1, class: ErrorClass::RateLimit,
                 recovery: Recovery::Retry { after: Duration::from_millis(1500) }, hook: None,
                 usage: Usage::default() },
@@ -621,6 +630,20 @@ mod tests {
             },
         );
         assert_eq!(serde_json::from_value::<Recorded>(raw).unwrap(), want);
+    }
+
+    #[test]
+    fn a_model_done_before_schema_3_reads_as_stop() {
+        let raw = json!({"schema": 2, "seq": 1, "at": 0, "kind": "model_done", "turn": 1,
+            "reply": {"role": "assistant", "content": "yo"}, "usage": {}});
+        let rec = serde_json::from_value::<Recorded>(raw).unwrap();
+        assert!(matches!(
+            rec.event,
+            Event::ModelDone {
+                finish: FinishReason::Stop,
+                ..
+            }
+        ));
     }
 
     #[test]
