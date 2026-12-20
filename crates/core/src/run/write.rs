@@ -343,6 +343,12 @@ pub(super) fn step_key(run: &RunId, epoch: Epoch, seq: Seq, kind: EventKind) -> 
     ))
 }
 
+/// A host stop's key, apart from the driver's keys so a worker still driving
+/// the run gets a conflict and folds the stop.
+pub(super) fn stop_key(run: &RunId, seq: Seq) -> IdemKey {
+    IdemKey::new(format!("{run}:stop:{}", seq.as_u64()))
+}
+
 pub(super) fn wait_key(run: &RunId, turn: u32, wait: &WaitId) -> IdemKey {
     IdemKey::new(format!("{run}:wait:{turn}:{}", wait.as_str()))
 }

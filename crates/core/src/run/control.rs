@@ -66,8 +66,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     /// call that started and has no result gets `ToolDone` `Unknown`, and
     /// open waits close. A run already closing ends with its own reason, and
     /// an ended run comes back unchanged with nothing written. A driven run
-    /// stops through its [`CancelToken`]. A run with an empty journal has
-    /// nothing to stop: [`Self::refuse`] it.
+    /// stops through its [`CancelToken`]. A worker still driving a run this
+    /// stopped ends with this stop at its next write. A run with an empty
+    /// journal has nothing to stop: [`Self::refuse`] it.
     pub async fn stop(
         &mut self,
         run: &RunId,
@@ -148,7 +149,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 return Ok(state);
             }
             let fence = Fence::new(epoch.map_or(state.epoch, |epoch| epoch.min(state.epoch)));
-            let key = step_key(&state.id, fence.epoch, state.seq, batch[0].kind());
+            let key = match epoch {
+                Some(_) => step_key(&state.id, fence.epoch, state.seq, batch[0].kind()),
+                None => stop_key(&state.id, state.seq),
+            };
             state = match self.write_batch_step(state, fence, key, &batch).await {
                 Ok(state) => state,
                 Err(WriteError::Conflict(s, _) | WriteError::Cancelled(s)) => *s,

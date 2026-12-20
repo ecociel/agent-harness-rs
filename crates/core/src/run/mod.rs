@@ -688,7 +688,7 @@ mod write;
 
 use children::{background_enabled, background_spec};
 use tools::{required, tool_key};
-use write::{Fence, WriteError, compact_key, step_key, still_legal, wait_key};
+use write::{Fence, WriteError, compact_key, step_key, still_legal, stop_key, wait_key};
 
 #[cfg(test)]
 mod tests;
