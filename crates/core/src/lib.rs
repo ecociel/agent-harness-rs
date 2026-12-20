@@ -34,7 +34,7 @@ pub use fold::{
     CallState, ChildState, FoldError, PendingModel, PendingRetry, RepeatStreak, RunState, fold,
     fold_one,
 };
-pub use hooks::{Gate, HookFuture, HookList, Hooks, hook_ready};
+pub use hooks::{Gate, HookFuture, HookList, Hooks, MAX_CONTEXT_EDITS_PER_TURN, hook_ready};
 pub use ids::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 pub use journal::{Journal, MemJournal};
 pub use journaltest::conformance;
