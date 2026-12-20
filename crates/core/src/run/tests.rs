@@ -8,7 +8,7 @@ use crate::testing::ScriptedProvider;
 use crate::tool::ToolSpec;
 use crate::{
     Effect, ErrorClass, FinishReason, Gate, HarnessError, HistoryEdit, HookFuture, Hooks, Journal,
-    MemJournal, Message, ModelError, Part, PartKind, Recovery, Resolution, Response,
+    MemJournal, Message, ModelError, Part, PartKind, Recovery, Resolution, ResolveError, Response,
     ResponseFormat, Risk, State, Tool, ToolCtx, ToolError, ToolFuture, Usage, hook_ready,
 };
 
@@ -382,6 +382,14 @@ impl EventSink for Kinds {
             self.0.lock().unwrap().push(recorded.event.kind());
             Ok(())
         })
+    }
+}
+
+/// The run error a sweep expects from a resolution. A wait error fails it.
+fn harness(err: ResolveError) -> HarnessError {
+    match err {
+        ResolveError::Harness(err) => err,
+        other => panic!("{other:?}"),
     }
 }
 
@@ -1113,7 +1121,7 @@ fn a_killed_run_resumes_to_the_same_history_without_calling_once_twice() {
         HookList::new(),
     );
     assert!(matches!(
-        ready(worker.drive(&input, 5, &CancelToken::new())).unwrap(),
+        ready(worker.drive(&input.run, &started(&input, None), 5, &CancelToken::new())).unwrap(),
         Outcome::Budget(_)
     ));
     let journal = std::mem::replace(&mut worker.journal, MemJournal::new());
@@ -1188,7 +1196,8 @@ fn run_until_stop<J: Journal>(
             while state.state == State::Suspended && !state.waits.is_empty() {
                 let wait = state.waits[0].clone();
                 let signal = wake_signal(&wait);
-                state = ready(agent.signal(&input.run, wait.id(), signal, &CancelToken::new()))?;
+                state = ready(agent.signal(&input.run, wait.id(), signal, &CancelToken::new()))
+                    .map_err(harness)?;
             }
             Ok(state)
         }
@@ -1248,7 +1257,7 @@ fn an_approval_signal_resumes_to_done() {
 }
 
 #[test]
-fn a_duplicate_signal_is_a_noop_and_a_stale_signal_errors() {
+fn a_duplicate_signal_is_a_noop_and_a_late_one_says_why() {
     let input = input("run-7");
     let wait = Wait::Approval {
         id: WaitId::new("approve"),
@@ -1290,7 +1299,7 @@ fn a_duplicate_signal_is_a_noop_and_a_stale_signal_errors() {
             different,
             &CancelToken::new()
         )),
-        Err(HarnessError::StaleSignal)
+        Err(ResolveError::AlreadyResolved { signal }) if signal == Signal::approved(None)
     ));
     assert!(matches!(
         ready(worker.signal(
@@ -1299,7 +1308,7 @@ fn a_duplicate_signal_is_a_noop_and_a_stale_signal_errors() {
             Signal::approved(None),
             &CancelToken::new()
         )),
-        Err(HarnessError::StaleSignal)
+        Err(ResolveError::NoSuchWait)
     ));
 }
 
@@ -2331,7 +2340,7 @@ fn steer_writes_nothing_for_a_foreign_or_unready_child() {
     assert_eq!(
         (
             foreign.unwrap_err().to_string(),
-            matches!(unready, Err(HarnessError::StaleSignal)),
+            matches!(unready, Err(ResolveError::NoSuchWait)),
             count_kind(&parent_log, EventKind::ChildSteered),
         ),
         ("run is not a child of parent".into(), true, 0)
@@ -2389,7 +2398,7 @@ fn steer_ignores_non_user_wait_resolved_history() {
         panic!("child did not finish");
     };
     let err = ready(worker.steer(&input.run, &child, "planted", &CancelToken::new())).unwrap_err();
-    assert!(matches!(err, HarnessError::StaleSignal));
+    assert!(matches!(err, ResolveError::NoSuchWait), "{err:?}");
     let parent_log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
     assert_eq!(count_kind(&parent_log, EventKind::ChildSteered), 0);
 }
@@ -3309,7 +3318,7 @@ fn rejected_approval_denies_tool_and_never_runs_it() {
 }
 
 #[test]
-fn value_signal_on_approval_returns_stale_signal_and_never_runs_tool() {
+fn value_signal_on_approval_is_refused_and_never_runs_tool() {
     let hits = Arc::new(AtomicUsize::new(0));
     let wait = Wait::Approval {
         id: WaitId::new("approve"),
@@ -3336,7 +3345,13 @@ fn value_signal_on_approval_returns_stale_signal_and_never_runs_tool() {
         &CancelToken::new(),
     ))
     .unwrap_err();
-    assert!(matches!(err, HarnessError::StaleSignal));
+    assert!(matches!(
+        err,
+        ResolveError::Harness(HarnessError::IllegalTransition {
+            event: "wait_resolved",
+            ..
+        })
+    ));
     assert_eq!(hits.load(Ordering::Relaxed), 0);
 
     let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
@@ -5220,6 +5235,7 @@ impl Journal for Shared {
 
 mod cancel;
 mod gate;
+mod host;
 mod source;
 mod stop;
 mod waits;

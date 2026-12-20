@@ -2,57 +2,130 @@
 //! fired [`CancelToken`] journals.
 
 use super::*;
+use crate::ResolveError;
+
+/// Resolves the open wait `wait` of `run` with `signal`, from the journal
+/// alone, without resuming the run. A host that has no model or tools at
+/// hand, such as a request handler, calls this; [`Agent::resolve_wait`] is
+/// the same with the agent's parts and sinks.
+///
+/// The resolution passes `guard` and is appended at the journal's epoch, so
+/// it needs no claim. A wait may resolve in any state the run is in while
+/// it is open. Repeating a signal that already resolved `wait` returns the
+/// run and writes nothing, as does losing a race to a writer that resolved
+/// it with the same signal.
+///
+/// - [`ResolveError::NoSuchWait`]: the run has no open wait `wait`, and no
+///   resolution of it. A wait a stop closed is one.
+/// - [`ResolveError::AlreadyResolved`]: `wait` resolved with another signal,
+///   which the error holds.
+/// - [`ResolveError::Harness`]: the run has no journal (`NoSuchRun`), the
+///   journal or the guard failed, or the signal does not fit the wait, such
+///   as an approval for a timer.
+pub async fn resolve<J: Journal, G: Engine, C: Clock>(
+    journal: &J,
+    guard: &G,
+    clock: &C,
+    run: &RunId,
+    wait: &WaitId,
+    signal: Signal,
+) -> Result<RunState, ResolveError> {
+    let (state, _) = resolve_recorded(journal, guard, clock, run, wait, signal).await?;
+    Ok(state)
+}
+
+/// [`resolve`], with the record it appended.
+async fn resolve_recorded<J: Journal, G: Engine, C: Clock>(
+    journal: &J,
+    guard: &G,
+    clock: &C,
+    run: &RunId,
+    wait: &WaitId,
+    signal: Signal,
+) -> Result<(RunState, Option<Recorded>), ResolveError> {
+    let signal = scrub::scrub_signal(guard, signal).await?;
+    let event = Event::WaitResolved {
+        wait: wait.clone(),
+        signal: signal.clone(),
+    };
+    let events = std::slice::from_ref(&event);
+    for _ in 0..32 {
+        let log = journal.read(run, Seq::new(0)).await?;
+        if log.is_empty() {
+            return Err(crate::HarnessError::NoSuchRun.into());
+        }
+        let state = fold(run, &log)?;
+        if !state.waits.iter().any(|w| w.id() == wait) {
+            resolved_before(&log, wait, &signal)?;
+            return Ok((state, None));
+        }
+        let at = clock.now();
+        let next = fold_events(&state, events, at)?;
+        let key = wait_key(run, state.seq, wait);
+        match journal
+            .append(run, state.seq, state.epoch, &key, at, events)
+            .await
+        {
+            Ok(end) if end == next.seq => {
+                let rec = Recorded {
+                    schema: crate::SCHEMA_VERSION,
+                    seq: end,
+                    at,
+                    event,
+                };
+                return Ok((next, Some(rec)));
+            }
+            // Another writer moved the run first, such as one that resolved
+            // the wait or claimed the run. Read what it wrote.
+            Ok(_)
+            | Err(
+                crate::HarnessError::Conflict(_)
+                | crate::HarnessError::Idempotency
+                | crate::HarnessError::Fenced(_),
+            ) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(crate::HarnessError::Unavailable("resolve kept losing races".into()).into())
+}
+
+/// `Ok` when `wait` resolved with `signal` before, else why the signal
+/// resolves nothing.
+fn resolved_before(log: &[Recorded], wait: &WaitId, signal: &Signal) -> Result<(), ResolveError> {
+    let mut latest = None;
+    for rec in log {
+        if let Event::WaitResolved {
+            wait: id,
+            signal: prev,
+        } = &rec.event
+            && id == wait
+        {
+            if prev == signal {
+                return Ok(());
+            }
+            latest = Some(prev);
+        }
+    }
+    Err(latest.map_or(ResolveError::NoSuchWait, |signal| {
+        ResolveError::AlreadyResolved {
+            signal: signal.clone(),
+        }
+    }))
+}
 
 impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
-    /// Resolves an open wait without resuming the run. Repeating a signal
-    /// that already resolved `wait` returns the run and writes nothing. Any
-    /// other signal for a wait that is not open is
-    /// [`crate::HarnessError::StaleSignal`].
+    /// Resolves an open wait without resuming the run, as [`resolve`] does,
+    /// and hands the record it appends to the sinks.
     pub async fn resolve_wait(
         &mut self,
         run: &RunId,
         wait: &WaitId,
         signal: Signal,
-    ) -> Result<RunState, crate::HarnessError> {
-        let state = self.load(run).await?;
-        if state.state == crate::State::Start {
-            return Err(crate::HarnessError::NoSuchRun);
-        }
-        let signal = scrub::scrub_signal(&self.guard, signal).await?;
-        let event = Event::WaitResolved {
-            wait: wait.clone(),
-            signal: signal.clone(),
-        };
-        if state.waits.iter().any(|w| w.id() == wait) && legal(state.state, &event) {
-            if !still_legal(&state, std::slice::from_ref(&event), self.clock.now()) {
-                return Err(crate::HarnessError::StaleSignal);
-            }
-            let (epoch, key) = (state.epoch, wait_key(run, state.seq, wait));
-            match self.write(state, epoch, key, event).await {
-                Ok(state) => return Ok(state),
-                Err(crate::HarnessError::Idempotency) => {
-                    return Err(crate::HarnessError::StaleSignal);
-                }
-                // Another writer moved the run first, such as one that resolved the wait.
-                Err(crate::HarnessError::Conflict(_)) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        let log = self.journal.read(run, Seq::new(0)).await?;
-        let same = log.iter().any(|rec| {
-            matches!(
-                &rec.event,
-                Event::WaitResolved {
-                    wait: id,
-                    signal: prev,
-                } if id == wait && prev == &signal
-            )
-        });
-        if same {
-            fold(run, &log)
-        } else {
-            Err(crate::HarnessError::StaleSignal)
-        }
+    ) -> Result<RunState, ResolveError> {
+        let (state, rec) =
+            resolve_recorded(&self.journal, &self.guard, &self.clock, run, wait, signal).await?;
+        emit(&self.sinks, run, rec.as_slice()).await;
+        Ok(state)
     }
 
     /// Resolves an open wait and continues the run to its next stop.
@@ -62,9 +135,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         wait: &WaitId,
         signal: Signal,
         cancel: &CancelToken,
-    ) -> Result<RunState, crate::HarnessError> {
+    ) -> Result<RunState, ResolveError> {
         let state = self.resolve_wait(run, wait, signal).await?;
-        self.continue_run(run, &state, cancel).await
+        Ok(self.continue_run(run, &state, cancel).await?)
     }
 
     /// Stops a run no one is driving and ends it, with `reason` and `detail`
@@ -120,12 +193,12 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         &mut self,
         state: RunState,
         epoch: Epoch,
-        input: &Input,
+        start: &Event,
         detail: Option<String>,
     ) -> Result<Outcome, crate::HarnessError> {
         let state = self
             .write_derived(state, Some(epoch), |state| {
-                Ok(cancel_batch(state, input, detail.as_deref()))
+                Ok(cancel_batch(state, start, detail.as_deref()))
             })
             .await?;
         let parked = !matches!(
@@ -192,7 +265,7 @@ fn stop_batch(
         S::Done | S::Stopped | S::Failed => Vec::new(),
         S::Closing => vec![ended(state)],
         S::Start => match start {
-            Some(input) => vec![started(input), stopping],
+            Some(input) => vec![started(input, None), stopping],
             None => return Err(crate::HarnessError::NoSuchRun),
         },
         S::Compose | S::Model | S::Gate | S::Tools | S::Verify | S::Suspended => {
@@ -217,7 +290,7 @@ fn stop_batch(
 /// `Cancelled` and the run gets `RunStopping`, then `RunEnded` as any closing
 /// run does. A running `Effect::Once` tool is lost as in a crash instead: the
 /// run parks on its unknown outcome and stops once the host has answered it.
-pub(super) fn cancel_batch(state: &RunState, input: &Input, detail: Option<&str>) -> Vec<Event> {
+pub(super) fn cancel_batch(state: &RunState, start: &Event, detail: Option<&str>) -> Vec<Event> {
     use crate::State as S;
     let stopping = Event::RunStopping {
         reason: StopReason::Cancelled,
@@ -227,7 +300,7 @@ pub(super) fn cancel_batch(state: &RunState, input: &Input, detail: Option<&str>
     match state.state {
         S::Done | S::Stopped | S::Failed => Vec::new(),
         S::Closing => vec![ended(state)],
-        S::Start => vec![started(input), stopping],
+        S::Start => vec![start.clone(), stopping],
         S::Suspended
             if state
                 .waits

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 
 /// The journal format version every `Recorded` carries.
-pub const SCHEMA_VERSION: u16 = 9;
+pub const SCHEMA_VERSION: u16 = 10;
 
 /// Wall-clock time in unix milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -211,6 +211,17 @@ fn usage_empty(usage: &crate::Usage) -> bool {
 pub struct Tag {
     pub key: String,
     pub value: String,
+}
+
+/// A call a person approved before its run started, such as an accepted
+/// proposal. A run that starts with one makes this call and asks no model.
+/// See [`crate::Agent::run_call`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredCall {
+    pub call: crate::model::ToolCall,
+    /// The approval's tags, which each gate ruling on the call carries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<Tag>,
 }
 
 /// What a suspended run is waiting for. `id` is what a `WaitResolved` names.
@@ -476,6 +487,11 @@ pub enum Event {
         /// Sticky when the parent was tainted at spawn. Old starts stay clean.
         #[serde(default, skip_serializing_if = "is_false")]
         tainted: bool,
+        /// The one call a run from [`crate::Agent::run_call`] makes, in
+        /// place of any model call. Boxed to keep [`Event`] small. Absent
+        /// before schema 10.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stored: Option<Box<StoredCall>>,
     },
     /// Fences writes from the previous worker.
     RunClaimed {
@@ -628,7 +644,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::model::{ErrorClass, Message, Request, Role, Usage};
+    use crate::model::{ErrorClass, Message, Request, Role, ToolCall, Usage};
     use crate::tool::{Effect, ToolOutcome};
     use crate::{Params, RequestHash, RequestRecord, Splice};
 
@@ -684,13 +700,27 @@ mod tests {
                     texts: Box::new(ToolTexts { rejected: Some("user denied approval".into()),
                         denied: Some("{reason}".into()), ..ToolTexts::default() }),
                     stop_on_reject: true },
-                parent: Some(ParentRef { run: RunId::new("p") }), tainted: false },
+                parent: Some(ParentRef { run: RunId::new("p") }), tainted: false, stored: None },
              json!({"kind": "run_started", "input": {"messages": [hi_json]},
                 "pin": {"schema": 1, "instructions": "be brief", "model": "m1", "max_turns": 8,
                     "max_repairs": 2, "max_tokens": 512, "tools": {"grep": "fp1"},
                     "texts": {"denied": "{reason}", "rejected": "user denied approval"},
                     "stop_on_reject": true},
                 "parent": {"run": "p"}})),
+            (Event::RunStarted { input: RunInput::default(),
+                pin: Pin { schema: 1, instructions: String::new(), model: "m1".into(), max_turns: 1,
+                    max_repairs: 0, max_tokens: None, temperature: None, budget_tokens: None,
+                    max_child_depth: None, max_children: None, max_repeat_calls: None,
+                    max_model_attempts: None, fallback_models: Vec::new(), compact_tokens: None,
+                    meta: RunMeta::default(), response_format: None, tools: BTreeMap::new(),
+                    texts: Box::default(), stop_on_reject: false },
+                parent: None, tainted: false, stored: Some(Box::new(StoredCall {
+                    call: ToolCall { id: c1.clone(), name: "send".into(), arguments: json!({"to": "ada"}), invalid: None },
+                    tags: vec![Tag { key: "approval_id".into(), value: "ap-1".into() }] })) },
+             json!({"kind": "run_started", "input": {},
+                "pin": {"schema": 1, "instructions": "", "model": "m1", "max_turns": 1, "max_repairs": 0},
+                "stored": {"call": {"id": "c1", "name": "send", "arguments": {"to": "ada"}},
+                    "tags": [{"key": "approval_id", "value": "ap-1"}]}})),
             (Event::RunClaimed { epoch: Epoch::new(2) }, json!({"kind": "run_claimed", "epoch": 2})),
             (Event::BeforeRunPassed, json!({"kind": "before_run_passed"})),
             (Event::HistoryEdited { hook: "compact".into(),
