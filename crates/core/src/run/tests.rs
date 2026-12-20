@@ -7,9 +7,9 @@ use super::*;
 use crate::testing::ScriptedProvider;
 use crate::tool::ToolSpec;
 use crate::{
-    Effect, ErrorClass, FinishReason, Gate, HarnessError, HookFuture, Hooks, Journal, MemJournal,
-    ModelError, Part, PartKind, Recovery, Resolution, Response, ResponseFormat, Risk, State, Tool,
-    ToolError, Usage, hook_ready,
+    Effect, ErrorClass, FinishReason, Gate, HarnessError, HistoryEdit, HookFuture, Hooks, Journal,
+    MemJournal, ModelError, Part, PartKind, Recovery, Resolution, Response, ResponseFormat, Risk,
+    State, Tool, ToolError, Usage, hook_ready,
 };
 
 type TestAgent<J = MemJournal> = Agent<J, ScriptedProvider, Manual, NoopWaker, NoopEngine>;
@@ -1763,6 +1763,8 @@ struct BeforeKind {
     inner: MemJournal,
     kind: EventKind,
     armed: Mutex<bool>,
+    usage: Usage,
+    untrusted: bool,
 }
 
 impl Journal for BeforeKind {
@@ -1788,8 +1790,8 @@ impl Journal for BeforeKind {
                     end_seq: Seq::new(1),
                     reason: StopReason::Completed,
                     output: Some("x".into()),
-                    usage: Usage::default(),
-                    untrusted: false,
+                    usage: self.usage,
+                    untrusted: self.untrusted,
                 };
                 ready(self.inner.append(
                     run,
@@ -1819,6 +1821,22 @@ fn before(kind: EventKind) -> BeforeKind {
         inner: MemJournal::new(),
         kind,
         armed: Mutex::new(true),
+        usage: Usage::default(),
+        untrusted: false,
+    }
+}
+
+fn before_tainted(kind: EventKind) -> BeforeKind {
+    BeforeKind {
+        untrusted: true,
+        ..before(kind)
+    }
+}
+
+fn before_usage(kind: EventKind, usage: Usage) -> BeforeKind {
+    BeforeKind {
+        usage,
+        ..before(kind)
     }
 }
 
@@ -3784,5 +3802,130 @@ fn contiguous_read_tools_run_concurrently_while_non_reads_stay_serial() {
             ("write_once", "write_once"),
             ("write_idem", "write_idem"),
         ]
+    );
+}
+
+struct BadRange;
+
+impl Hooks for BadRange {
+    fn context<'a>(
+        &'a self,
+        _: &'a RunState,
+        _: &'a [crate::Message],
+    ) -> HookFuture<'a, Option<HistoryEdit>> {
+        hook_ready(Some(HistoryEdit {
+            from: 99,
+            to: 100,
+            insert: vec![],
+            source: None,
+            usage: Usage::default(),
+        }))
+    }
+}
+
+#[test]
+fn an_illegal_history_edit_is_not_journaled() {
+    let input = input("bad-edit");
+    let mut hooks = HookList::new();
+    hooks.push("bad", BadRange);
+    let mut worker = agent(vec![Ok(text("done"))], ToolRegistry::new(), hooks);
+    let err = ready(worker.run(&input)).unwrap_err();
+    assert!(matches!(
+        err,
+        HarnessError::IllegalTransition {
+            from: State::Compose,
+            event: "history_edited",
+        }
+    ));
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    assert!(
+        log.iter()
+            .all(|rec| !matches!(rec.event, Event::HistoryEdited { .. }))
+    );
+    assert!(fold(&input.run, &log).is_ok());
+}
+
+#[test]
+fn a_taint_race_before_tool_started_does_not_start_the_tool() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(AtomicUsize::new(0));
+    let mut tools = ToolRegistry::new();
+    tools
+        .add(Box::new(named("shell", Risk::Dangerous, false, &hits)))
+        .unwrap();
+    let mut hooks = HookList::new();
+    hooks.push(
+        "policy",
+        TaintPolicy {
+            seen: seen.clone(),
+            mode: Mode::Deny,
+        },
+    );
+    let mut worker = test_agent(
+        before_tainted(EventKind::ToolStarted),
+        ScriptedProvider::new(vec![Ok(call("c1", "shell")), Ok(text("done"))]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_tools(tools)
+    .with_hooks(hooks);
+    let Outcome::Done(state) = ready(worker.run(&input("taint-race"))).unwrap() else {
+        panic!("taint race did not finish");
+    };
+    let log = ready(worker.journal.read(&RunId::new("taint-race"), Seq::new(0))).unwrap();
+    let started = log
+        .iter()
+        .any(|rec| matches!(rec.event, Event::ToolStarted { .. }));
+    let refused = log.iter().any(|rec| {
+        matches!(
+            &rec.event,
+            Event::ToolDone {
+                outcome: ToolOutcome::Failed { message },
+                ..
+            } if message == "tainted run"
+        )
+    });
+    assert_eq!(
+        (
+            state.tainted,
+            hits.load(Ordering::Relaxed),
+            started,
+            refused,
+            state.stop,
+        ),
+        (true, 0, false, true, Some(StopReason::Completed))
+    );
+}
+
+#[test]
+fn a_usage_race_before_model_started_exhausts_the_budget() {
+    let mut input = input("budget-race");
+    input.pin.budget_tokens = Some(10);
+    let mut worker = test_agent(
+        before_usage(
+            EventKind::ModelStarted,
+            Usage {
+                input: 10,
+                output: 0,
+                ..Usage::default()
+            },
+        ),
+        ScriptedProvider::new(vec![Ok(text("done"))]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    );
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("budget race did not finish");
+    };
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let model_started = log
+        .iter()
+        .any(|rec| matches!(rec.event, Event::ModelStarted { .. }));
+    assert_eq!(
+        (
+            state.stop,
+            state.usage.total(),
+            model_started,
+            worker.model.requests().len(),
+        ),
+        (Some(StopReason::BudgetExhausted), 10, false, 0)
     );
 }
