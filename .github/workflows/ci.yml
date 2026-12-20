@@ -40,7 +40,7 @@ jobs:
       - name: Test facade feature combinations
         run: |
           cargo test --no-default-features
-          for feature in policies redact anthropic eval testing; do
+          for feature in policies redact anthropic openai eval testing; do
             cargo test --no-default-features --features "$feature"
           done
       - name: Run bare core examples

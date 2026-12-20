@@ -333,6 +333,7 @@ fn call(id: &str, name: &str) -> Response {
             id: CallId::new(id),
             name: name.into(),
             arguments: serde_json::json!({}),
+            invalid: None,
         }],
         finish: FinishReason::ToolCalls,
         usage: Usage::default(),
@@ -535,11 +536,13 @@ fn pair(fetch: &str, shell: &str) -> Response {
                 id: CallId::new(fetch),
                 name: "fetch".into(),
                 arguments: serde_json::json!({}),
+                invalid: None,
             },
             ToolCall {
                 id: CallId::new(shell),
                 name: "shell".into(),
                 arguments: serde_json::json!({}),
+                invalid: None,
             },
         ],
         finish: FinishReason::ToolCalls,
@@ -1056,6 +1059,60 @@ fn an_unknown_tool_is_denied_and_the_model_sees_it() {
     assert_eq!(answer(&state).as_deref(), Some("after"));
 }
 
+struct SeenByGate(Arc<Mutex<Vec<String>>>);
+
+impl Hooks for SeenByGate {
+    fn before_tool<'a>(
+        &'a self,
+        _: &'a RunState,
+        call: &'a ToolCall,
+        _: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        self.0.lock().unwrap().push(call.id.as_str().to_owned());
+        hook_ready(None)
+    }
+}
+
+#[test]
+fn a_call_with_unreadable_arguments_fails_unrun_and_the_model_reads_why() {
+    let input = input("run-invalid");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut batch = call("c1", "grep");
+    batch.tool_calls.push(ToolCall {
+        id: CallId::new("c2"),
+        name: "grep".into(),
+        arguments: serde_json::json!("{\"q\": "),
+        invalid: Some("invalid JSON in tool arguments: EOF".into()),
+    });
+    let gated = Arc::new(Mutex::new(Vec::new()));
+    let mut hooks = HookList::new();
+    hooks.push("seen", SeenByGate(gated.clone()));
+    let mut worker = agent(vec![Ok(batch), Ok(text("after"))], grep(&hits), hooks);
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("run did not finish");
+    };
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+    let gated = gated.lock().unwrap().clone();
+    assert!(!gated.is_empty() && gated.iter().all(|id| id == "c1"));
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    assert!(!log.iter().any(|rec| matches!(
+        &rec.event,
+        Event::ToolGated { call, .. } | Event::ToolStarted { call, .. } | Event::ToolDone { call, .. }
+            if call.as_str() == "c2"
+    )));
+    let read = worker.model.requests()[1]
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id == Some(CallId::new("c2")))
+        .map(|m| (m.role, m.content.clone()));
+    assert_eq!(
+        read,
+        Some((Role::Tool, "invalid JSON in tool arguments: EOF".into()))
+    );
+    assert_eq!(answer(&state).as_deref(), Some("after"));
+    assert_eq!(fold(&input.run, &log).unwrap().history, state.history);
+}
+
 #[test]
 fn a_killed_run_resumes_to_the_same_history_without_calling_once_twice() {
     let input = input("run-5");
@@ -1509,6 +1566,7 @@ fn spawn_call(id: &str, prompt: &str) -> Response {
             id: CallId::new(id),
             name: START_BACKGROUND.into(),
             arguments: serde_json::json!({ "prompt": prompt }),
+            invalid: None,
         }],
         finish: FinishReason::ToolCalls,
         usage: Usage::default(),
@@ -1743,6 +1801,7 @@ fn a_call_without_a_prompt_fails_the_tool_and_starts_no_child() {
             id: CallId::new("c1"),
             name: START_BACKGROUND.into(),
             arguments: serde_json::json!({}),
+            invalid: None,
         }],
         finish: FinishReason::ToolCalls,
         usage: Usage::default(),
@@ -2570,6 +2629,7 @@ fn spawn_limits(extra: serde_json::Value, usage: Usage) -> Response {
             id: CallId::new("c1"),
             name: START_BACKGROUND.into(),
             arguments,
+            invalid: None,
         }],
         finish: FinishReason::ToolCalls,
         usage,
@@ -3872,6 +3932,7 @@ fn model_and_tool_observers_receive_context_and_meta() {
                     id: CallId::new("c1"),
                     name: "ping".into(),
                     arguments: json!({"q": "hi"}),
+                    invalid: None,
                 }],
                 finish: FinishReason::ToolCalls,
                 usage: Usage::default(),
@@ -4175,21 +4236,25 @@ fn contiguous_read_tools_run_concurrently_while_non_reads_stay_serial() {
                 id: CallId::new("c1"),
                 name: "read_a".into(),
                 arguments: json!({}),
+                invalid: None,
             },
             ToolCall {
                 id: CallId::new("c2"),
                 name: "read_b".into(),
                 arguments: json!({}),
+                invalid: None,
             },
             ToolCall {
                 id: CallId::new("c3"),
                 name: "write_once".into(),
                 arguments: json!({}),
+                invalid: None,
             },
             ToolCall {
                 id: CallId::new("c4"),
                 name: "write_idem".into(),
                 arguments: json!({}),
+                invalid: None,
             },
         ],
         finish: FinishReason::ToolCalls,
@@ -5025,6 +5090,52 @@ fn an_edited_history_fails_the_next_request_rebuild() {
         *outcome = ToolOutcome::Ok {
             content: "pwned".into(),
         };
+    }
+    let next = log[done..]
+        .iter()
+        .find(|rec| matches!(rec.event, Event::ModelStarted { .. }))
+        .unwrap()
+        .seq;
+    assert!(matches!(
+        crate::requests(&input.run, &log),
+        Err(HarnessError::RequestMismatch(seq)) if seq == next
+    ));
+}
+
+#[test]
+fn an_unreadable_call_in_history_rebuilds_exactly_and_an_edit_to_it_fails() {
+    let input = input("invalid-rebuild");
+    let mut batch = call("c1", "ping");
+    batch.tool_calls.push(ToolCall {
+        id: CallId::new("c2"),
+        name: "ping".into(),
+        arguments: serde_json::json!("{\"q\": "),
+        invalid: Some("invalid JSON in tool arguments: EOF".into()),
+    });
+    let replies = vec![Ok(batch), Ok(text("done"))];
+    let mut worker = agent(replies, ping_tools(), HookList::new());
+    ready(worker.run(&input)).unwrap();
+    let wire = serde_json::to_string(&journal_of(&worker, &input.run)).unwrap();
+    let mut log: Vec<Recorded> = serde_json::from_str(&wire).unwrap();
+    let sent = worker.model.requests();
+    assert_eq!(sent_requests(&log, &input.run), sent);
+    let carried = sent[1]
+        .messages
+        .iter()
+        .flat_map(|m| &m.tool_calls)
+        .find(|c| c.id.as_str() == "c2")
+        .and_then(|c| c.invalid.clone());
+    assert_eq!(
+        carried.as_deref(),
+        Some("invalid JSON in tool arguments: EOF")
+    );
+
+    let done = log
+        .iter()
+        .position(|rec| matches!(rec.event, Event::ModelDone { .. }))
+        .unwrap();
+    if let Event::ModelDone { reply, .. } = &mut log[done].event {
+        reply.tool_calls[1].arguments = serde_json::json!("{\"q\": 1}");
     }
     let next = log[done..]
         .iter()

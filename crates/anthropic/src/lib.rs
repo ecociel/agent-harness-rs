@@ -79,6 +79,7 @@ mod tests {
             id: CallId::new("toolu_1"),
             name: "search".into(),
             arguments: json!({"q": "rust"}),
+            invalid: None,
         }];
         let mut tool = msg(Role::Tool, "found");
         tool.tool_call_id = Some(CallId::new("toolu_1"));

@@ -1,6 +1,6 @@
 # Examples
 
-All 15 examples compile against the root facade crate and run with no API key.
+All 16 examples compile against the root facade crate and run with no API key.
 `examples/support` holds shared clocks, poll helpers, a parking executor, and scripted models, one of which streams its reply.
 
 ## Core with no default features
@@ -33,6 +33,7 @@ Run these examples with `--no-default-features --features redact`.
 Run each example with its matching Cargo feature.
 
 - [`anthropic_stub`](anthropic_stub.rs) calls `Anthropic` over a stub `Transport` and classifies HTTP 401. `cargo run --no-default-features --features anthropic --example anthropic_stub`
+- [`openai_stub`](openai_stub.rs) runs `Agent::run` through `OpenAi` against a chat completions stub on 127.0.0.1, streams reply text to a delta sink, fails a tool call whose arguments are not JSON without running it, and logs the wire with a `TcpStream` `Transport` and `WrapModel`. `cargo run --no-default-features --features openai --example openai_stub`
 - [`testing`](testing.rs) replays `ScriptedProvider` and runs journal `conformance` on `MemJournal`. `cargo run --no-default-features --features testing --example testing`
 - [`eval`](eval.rs) runs `evaluate` on `Local`, adds `JsonFieldGrader` and `FnGrader` via `evaluate_with`, and checks `SuiteReport::regressions` with `evaluate_suite`. `cargo run --no-default-features --features eval --example eval`
 

@@ -26,6 +26,7 @@ pub fn parse_response(body: &Value) -> Result<Response, ModelError> {
                         .unwrap_or("")
                         .to_owned(),
                     arguments: block.get("input").cloned().unwrap_or(Value::Null),
+                    invalid: None,
                 }),
                 _ => {}
             }

@@ -290,6 +290,7 @@ async fn one_message<G: Engine>(guard: &G, message: &mut Message) -> Result<(), 
     }
     for call in &mut message.tool_calls {
         guard.value(&mut call.arguments).await?;
+        slot_opt(guard, &mut call.invalid).await?;
     }
     Ok(())
 }
@@ -393,6 +394,29 @@ mod tests {
                 .contains("ada@")
         );
         assert_eq!(message.parts[0].reference.as_deref(), Some("blob:1"));
+    }
+
+    #[test]
+    fn unreadable_tool_arguments_and_their_error_are_scrubbed() {
+        let mut message = Message {
+            role: Role::Assistant,
+            content: String::new(),
+            parts: Vec::new(),
+            tool_calls: vec![crate::ToolCall {
+                id: crate::CallId::new("c1"),
+                name: "mail".into(),
+                arguments: Value::String("{\"to\": \"ada@b.ch".into()),
+                invalid: Some("bad JSON near ada@b.ch".into()),
+            }],
+            tool_call_id: None,
+            name: None,
+            source: None,
+            opaque: None,
+        };
+        ready(one_message(&MaskEngine, &mut message)).unwrap();
+        let call = &message.tool_calls[0];
+        assert_eq!(call.arguments, Value::String("{\"to\": \"[masked]".into()));
+        assert_eq!(call.invalid.as_deref(), Some("bad JSON near [masked]"));
     }
 
     #[test]
