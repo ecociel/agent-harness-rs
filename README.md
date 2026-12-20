@@ -22,6 +22,7 @@ This workspace includes no database driver, no HTTP client, and no async runtime
 - `Agent::resolve_wait` records a wait resolution without resuming execution so a later `Agent::run` can drive the next turn.
 - `RunMeta` pins `owner`, `tenant`, and `tags` on `Pin`, passes them to `ModelContext`, and inherits them into child runs.
 - `ResponseFormat` pins a JSON Schema on `Pin` and forwards it on every `Request`.
+- `Event::ModelStarted` journals a `RequestRecord`: the model, the settings and tools when they change, the `before_model` edits, and a `RequestHash` of the whole request. Its size does not grow with the history. `RequestRecord::rebuild` and `requests` rebuild the exact request from the folded journal and check it against the hash.
 - `Event::ModelDone` journals the provider's `FinishReason`. A `Length` reply ends the run `Truncated` and runs none of its tool calls. A `Refusal` or `ContentFilter` reply ends it `Refused`.
 - A streaming provider pushes reply text with `ctx.deltas.text` while `complete` runs. `Agent::with_delta_sink` hands each piece to the host as a `Delta` with run, turn, and attempt, before `ModelDone` is written. Deltas are not journaled.
 - The guard's `Engine::stream` redacts deltas. `NoopEngine` passes them through, `Rules` holds back a secret split across pieces, and an `Engine` without a stream withholds them.

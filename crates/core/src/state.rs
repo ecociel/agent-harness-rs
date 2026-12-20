@@ -342,14 +342,7 @@ mod tests {
         let model_started = Event::ModelStarted {
             turn: 1,
             attempt: 0,
-            request: crate::Request {
-                model: "m".into(),
-                messages: vec![],
-                tools: vec![],
-                max_tokens: None,
-                temperature: None,
-                response_format: None,
-            },
+            request: crate::RequestRecord::stub("m"),
         };
         let resolved = Event::WaitResolved {
             wait: WaitId::new("w1"),

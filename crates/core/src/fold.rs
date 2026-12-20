@@ -58,6 +58,8 @@ pub struct RunState {
     pub pin: Option<Pin>,
     pub parent: Option<ParentRef>,
     pub history: Vec<Message>,
+    /// The tools the latest `ModelStarted` sent the model.
+    pub tools: Vec<crate::ToolSpec>,
     pub turn: u32,
     pub pending_model: Option<PendingModel>,
     pub retry: Option<PendingRetry>,
@@ -98,6 +100,7 @@ impl RunState {
             pin: None,
             parent: None,
             history: Vec::new(),
+            tools: Vec::new(),
             turn: 0,
             pending_model: None,
             retry: None,
@@ -186,8 +189,15 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             s.compact_now = false;
             State::Compose
         }
-        Event::ModelStarted { turn, attempt, .. } => {
+        Event::ModelStarted {
+            turn,
+            attempt,
+            request,
+        } => {
             let (turn, attempt) = (*turn, *attempt);
+            if let Some(tools) = &request.tools {
+                s.tools = tools.clone();
+            }
             if attempt == 0 {
                 s.turn = s.turn.saturating_add(1);
                 s.model_override = None;
@@ -625,7 +635,9 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{ChildTask, ErrorClass, HistoryEdit, IdemKey, Request, RunInput, RunMeta, Signal};
+    use crate::{
+        ChildTask, ErrorClass, HistoryEdit, IdemKey, RequestRecord, RunInput, RunMeta, Signal,
+    };
 
     #[rustfmt::skip]
     fn rec(seq: u64, event: Event) -> Recorded {
@@ -637,8 +649,7 @@ pub(crate) mod tests {
     pub(crate) fn journal() -> (Vec<Recorded>, Vec<State>) {
         use State as S;
         let msg = |role, text: &str| message(role, text.into());
-        let model = |attempt| Event::ModelStarted { turn: 1, attempt, request: Request { model: "m".into(),
-            messages: vec![], tools: vec![], max_tokens: None, temperature: None, response_format: None } };
+        let model = |attempt| Event::ModelStarted { turn: 1, attempt, request: RequestRecord::stub("m") };
         let reply = |calls: &[&str]| Event::ModelDone { turn: 1, finish: FinishReason::ToolCalls, usage: Usage { input: 2, output: 1, ..Usage::default() },
             reply: Message { tool_calls: calls.iter().map(|id| ToolCall { id: CallId::new(*id), name: "grep".into(),
                 arguments: json!({}) }).collect(), ..msg(Role::Assistant, "ok") } };
@@ -804,14 +815,7 @@ pub(crate) mod tests {
             Event::ModelStarted {
                 turn: 2,
                 attempt: 0,
-                request: Request {
-                    model: "m".into(),
-                    messages: vec![],
-                    tools: vec![],
-                    max_tokens: None,
-                    temperature: None,
-                    response_format: None,
-                },
+                request: RequestRecord::stub("m"),
             },
         );
         let same = |seq, args| {
@@ -921,14 +925,7 @@ pub(crate) mod tests {
             Event::ModelStarted {
                 turn: 1,
                 attempt: 0,
-                request: Request {
-                    model: "m".into(),
-                    messages: vec![],
-                    tools: vec![],
-                    max_tokens: None,
-                    temperature: None,
-                    response_format: None,
-                },
+                request: RequestRecord::stub("m"),
             },
             Event::ModelDone {
                 turn: 1,

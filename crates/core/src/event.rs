@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 
 /// The journal format version every `Recorded` carries.
-pub const SCHEMA_VERSION: u16 = 3;
+pub const SCHEMA_VERSION: u16 = 4;
 
 /// Wall-clock time in unix milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -368,10 +368,14 @@ pub enum Event {
         hook: String,
         edit: HistoryEdit,
     },
+    /// `request` holds what the journal before it does not. Rebuild the
+    /// request with [`crate::RequestRecord::rebuild`] or [`crate::requests`].
+    /// Before schema 4 it held the whole request, which this version does
+    /// not read.
     ModelStarted {
         turn: u32,
         attempt: u32,
-        request: crate::model::Request,
+        request: crate::RequestRecord,
     },
     /// `finish` decides how the run goes on. `Length` ends it `Truncated`
     /// and `Refusal` or `ContentFilter` end it `Refused`, without running
@@ -480,6 +484,7 @@ mod tests {
     use super::*;
     use crate::model::{ErrorClass, FinishReason, Message, Request, Role, Usage};
     use crate::tool::{Effect, ToolOutcome};
+    use crate::{Params, RequestHash, RequestRecord, Splice};
 
     fn msg(role: Role, text: &str) -> Message {
         Message {
@@ -507,6 +512,14 @@ mod tests {
     fn every_event_round_trips_as_one_object() {
         let (c1, kid, hi) = (CallId::new("c1"), RunId::new("kid"), msg(Role::User, "hi"));
         let hi_json = json!({"role": "user", "content": "hi"});
+        let hash = RequestHash::of(&Request {
+            model: "m1".into(),
+            messages: vec![hi.clone()],
+            tools: vec![],
+            max_tokens: Some(64),
+            temperature: None,
+            response_format: None,
+        });
         #[rustfmt::skip]
         let cases: Vec<(Event, Value)> = vec![
             (Event::RunStarted {
@@ -532,10 +545,12 @@ mod tests {
             (Event::HistoryEdited { hook: "compact".into(),
                 edit: HistoryEdit { from: 0, to: 3, insert: vec![hi.clone()], source: None, usage: Usage::default() } },
              json!({"kind": "history_edited", "hook": "compact", "edit": {"from": 0, "to": 3, "with": [hi_json]}})),
-            (Event::ModelStarted { turn: 1, attempt: 0, request: Request { model: "m1".into(),
-                messages: vec![hi], tools: vec![], max_tokens: None, temperature: None, response_format: None } },
+            (Event::ModelStarted { turn: 1, attempt: 0, request: RequestRecord { model: "m1".into(),
+                params: Some(Params { max_tokens: Some(64), temperature: None, response_format: None }),
+                tools: Some(vec![]), edits: vec![Splice { from: 0, to: 0, with: vec![hi] }], hash: hash.clone() } },
              json!({"kind": "model_started", "turn": 1, "attempt": 0,
-                "request": {"model": "m1", "messages": [hi_json]}})),
+                "request": {"model": "m1", "params": {"max_tokens": 64}, "tools": [],
+                    "edits": [{"from": 0, "to": 0, "with": [hi_json]}], "hash": hash.as_str()}})),
             (Event::ModelDone { turn: 1, reply: msg(Role::Assistant, "yo"),
                 usage: Usage { input: 3, output: 1, cached: 0, reasoning: 0 }, finish: FinishReason::Length },
              json!({"kind": "model_done", "turn": 1, "reply": {"role": "assistant", "content": "yo"},

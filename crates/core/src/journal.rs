@@ -169,6 +169,8 @@ impl MemJournal {
         }
         let end = Seq::new(next);
         let log = runs.entry(run.clone()).or_default();
+        #[cfg(test)]
+        rebuild_requests(run, &log.events, &recorded);
         log.events.extend(recorded);
         log.idem.insert(idem.clone(), (end, events.to_vec()));
         log.epoch = epoch;
@@ -189,15 +191,42 @@ impl MemJournal {
     }
 }
 
+/// In this crate's tests, every `ModelStarted` a `MemJournal` stores must
+/// rebuild to its hash after the log goes through JSON.
+#[cfg(test)]
+fn rebuild_requests(run: &RunId, log: &[Recorded], fresh: &[Recorded]) {
+    if !fresh
+        .iter()
+        .any(|rec| matches!(rec.event, Event::ModelStarted { .. }))
+    {
+        return;
+    }
+    let all: Vec<&Recorded> = log.iter().chain(fresh).collect();
+    let wire = serde_json::to_string(&all).expect("log encodes");
+    let back: Vec<Recorded> = serde_json::from_str(&wire).expect("log decodes");
+    let mut state = crate::RunState::new(run.clone());
+    for rec in &back {
+        if let Event::ModelStarted { request, .. } = &rec.event
+            && let Err(err) = request.rebuild(&state)
+        {
+            panic!("{run}: {err}");
+        }
+        match crate::fold_one(state, rec) {
+            Ok(next) => state = next,
+            Err(_) => return,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::future::Future;
     use std::task::Context;
     use std::task::Poll;
 
     use super::*;
-    use crate::{Event, Pin, Request, RunInput, fold, fold_one};
+    use crate::journaltest::sample;
+    use crate::{fold, fold_one};
 
     fn ready<F: Future>(fut: F) -> F::Output {
         let mut fut = std::pin::pin!(fut);
@@ -207,50 +236,6 @@ mod tests {
             Poll::Ready(value) => value,
             Poll::Pending => panic!("mem journal future stayed pending"),
         }
-    }
-
-    fn sample() -> Vec<Event> {
-        let pin = Pin {
-            schema: 1,
-            instructions: String::new(),
-            model: "m".into(),
-            max_turns: 4,
-            max_repairs: 0,
-            max_tokens: None,
-            budget_tokens: None,
-            temperature: None,
-            max_child_depth: None,
-            max_children: None,
-            max_repeat_calls: None,
-            max_model_attempts: None,
-            fallback_models: Vec::new(),
-            compact_tokens: None,
-            meta: Default::default(),
-            response_format: None,
-            tools: BTreeMap::new(),
-        };
-        let request = Request {
-            model: "m".into(),
-            messages: vec![],
-            tools: vec![],
-            max_tokens: None,
-            temperature: None,
-            response_format: None,
-        };
-        vec![
-            Event::RunStarted {
-                input: RunInput::default(),
-                pin,
-                parent: None,
-                tainted: false,
-            },
-            Event::ModelStarted {
-                turn: 1,
-                attempt: 0,
-                request,
-            },
-            Event::ModelLost { turn: 1 },
-        ]
     }
 
     #[test]
