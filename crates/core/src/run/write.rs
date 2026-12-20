@@ -299,15 +299,16 @@ pub(super) fn failure_batch(state: &RunState, failed: &[Event]) -> Vec<Event> {
             tainted: *tainted,
         });
     }
+    let detail = Some("redaction failed".to_owned());
     let stopping = Event::RunStopping {
         reason: StopReason::Failed,
         hook: None,
-        detail: None,
+        detail: detail.clone(),
     };
     let ended = Event::RunEnded {
         reason: StopReason::Failed,
         output: None,
-        detail: None,
+        detail,
     };
     let cursor = if batch.is_empty() {
         state.state
@@ -339,12 +340,14 @@ pub(super) fn step_key(run: &RunId, epoch: Epoch, seq: Seq, kind: EventKind) -> 
     ))
 }
 
-pub(super) fn wait_key(run: &RunId, turn: u32, wait: &WaitId) -> IdemKey {
-    IdemKey::new(format!("{run}:wait:{turn}:{}", wait.as_str()))
+/// A host stop's key, apart from the driver's keys so a worker still driving
+/// the run gets a conflict and folds the stop.
+pub(super) fn stop_key(run: &RunId, seq: Seq) -> IdemKey {
+    IdemKey::new(format!("{run}:stop:{}", seq.as_u64()))
 }
 
-pub(super) fn cancel_key(run: &RunId) -> IdemKey {
-    IdemKey::new(format!("{run}:cancel"))
+pub(super) fn wait_key(run: &RunId, turn: u32, wait: &WaitId) -> IdemKey {
+    IdemKey::new(format!("{run}:wait:{turn}:{}", wait.as_str()))
 }
 
 pub(super) fn compact_key(run: &RunId, turn: u32) -> IdemKey {

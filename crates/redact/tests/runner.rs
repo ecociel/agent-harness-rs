@@ -298,10 +298,17 @@ mod redact_proof {
         let body = dump(&log);
         assert!(!leaked(&body));
         let ended = log.iter().find_map(|rec| match &rec.event {
-            Event::RunEnded { reason, output, .. } => Some((*reason, output.clone())),
+            Event::RunEnded {
+                reason,
+                output,
+                detail,
+            } => Some((*reason, output.clone(), detail.clone())),
             _ => None,
         });
-        assert_eq!(ended, Some((StopReason::Failed, None)));
+        assert_eq!(
+            ended,
+            Some((StopReason::Failed, None, Some("redaction failed".into())))
+        );
         assert_eq!(worker.model().requests().len(), 0);
     }
 

@@ -1399,53 +1399,6 @@ fn a_passed_deadline_expires_and_a_future_deadline_parks() {
 }
 
 #[test]
-fn cancel_while_parked_ends_cancelled() {
-    let input = input("run-9");
-    let wait = Wait::User {
-        id: WaitId::new("user"),
-    };
-    let mut hooks = HookList::new();
-    hooks.push("await", AlwaysAwait(wait));
-    let mut worker = agent(
-        vec![Ok(call("c1", "grep"))],
-        grep(&Arc::new(AtomicUsize::new(0))),
-        hooks,
-    );
-    let missing = RunId::new("missing");
-    let err = ready(worker.cancel(&missing)).unwrap_err();
-    assert!(
-        matches!(err, HarnessError::NoSuchRun)
-            && ready(worker.journal.read(&missing, Seq::new(0)))
-                .unwrap()
-                .is_empty()
-    );
-    assert!(matches!(
-        ready(worker.run(&input, &CancelToken::new())).unwrap(),
-        Outcome::Parked(_)
-    ));
-    let closing = ready(worker.cancel(&input.run)).unwrap();
-    assert_eq!(
-        (closing.state, closing.stop),
-        (State::Closing, Some(StopReason::Cancelled))
-    );
-    let Outcome::Done(ended) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
-        panic!("cancel did not end");
-    };
-    assert_eq!(
-        (ended.state, ended.stop),
-        (State::Stopped, Some(StopReason::Cancelled))
-    );
-    let again = ready(worker.cancel(&input.run)).unwrap();
-    assert_eq!(again.state, State::Stopped);
-    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
-    let stops = log
-        .iter()
-        .filter(|rec| matches!(rec.event, Event::RunStopping { .. }))
-        .count();
-    assert_eq!(stops, 1);
-}
-
-#[test]
 fn resume_keeps_the_journaled_pin() {
     let mut first = input("run-10");
     first.pin.instructions = "pin-a".into();
@@ -2586,10 +2539,17 @@ fn a_panicking_child_fails_and_completes_the_parent() {
         _ => None,
     });
     let parent_state = fold(&input.run, &parent_log).unwrap();
+    let reply = ended
+        .history
+        .iter()
+        .find(|m| m.role == Role::Tool)
+        .map(|m| m.content.as_str());
     assert_eq!(
         (
             ended.state,
             ended.stop,
+            ended.stop_detail.as_deref(),
+            reply,
             reason,
             parent_state.state,
             completions(&parent_log),
@@ -2597,6 +2557,8 @@ fn a_panicking_child_fails_and_completes_the_parent() {
         (
             State::Failed,
             Some(StopReason::Failed),
+            Some("panicked: tool blew up"),
+            Some("outcome unknown"),
             Some(StopReason::Failed),
             State::Done,
             1
@@ -5256,4 +5218,30 @@ fn a_float_in_exponent_form_rebuilds_after_jsonb() {
     assert_eq!(args["small"].as_f64(), Some(1e-7));
 }
 
+/// A [`MemJournal`] that a second worker in the test can append to.
+struct Shared(Arc<MemJournal>);
+
+impl Journal for Shared {
+    fn append(
+        &self,
+        run: &RunId,
+        expected: Seq,
+        epoch: Epoch,
+        idem: &IdemKey,
+        at: Timestamp,
+        events: &[Event],
+    ) -> impl Future<Output = Result<Seq, HarnessError>> + Send {
+        self.0.append(run, expected, epoch, idem, at, events)
+    }
+
+    fn read(
+        &self,
+        run: &RunId,
+        after: Seq,
+    ) -> impl Future<Output = Result<Vec<Recorded>, HarnessError>> + Send {
+        self.0.read(run, after)
+    }
+}
+
 mod cancel;
+mod stop;

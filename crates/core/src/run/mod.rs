@@ -2,8 +2,13 @@
 //! It claims a higher epoch, and every append uses that epoch and a key of
 //! run, claim epoch, expected seq, and event kind. `Sleep` awaits [`Clock`]. `Park`
 //! returns [`Outcome::Parked`] unless a timer wait is due, in which case the
-//! runner records `WaitResolved`. `signal` and `cancel` append with stable
-//! keys. `ToolStarted` is journaled before the tool runs.
+//! runner records `WaitResolved`. `signal` appends with a stable key.
+//! `ToolStarted` is journaled before the tool runs.
+//!
+//! The host ends a run no one drives with `stop`, and journals a run it
+//! will not start with `refuse`. Both write what `stop_batch` derives from
+//! the folded state, so a rerun after a crash writes the same and a rerun
+//! after the end writes nothing.
 //!
 //! Every driven run takes a [`CancelToken`]. The runner checks it before each
 //! step and races the model call, tool calls, compaction and retry sleeps
@@ -432,7 +437,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                             Event::RunStopping {
                                 reason: StopReason::Failed,
                                 hook: None,
-                                detail: None,
+                                detail: Some("context too long: nothing to compact".into()),
                             },
                         )
                         .await;
@@ -493,6 +498,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     recovery: crate::Recovery::GiveUp,
                     hook: None,
                     usage: err.usage,
+                    message: err.message,
                 }),
         };
         self.record_step(state, fence, event).await
@@ -567,7 +573,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                             fallback_index = at;
                         }
                         Recovery::Retry { .. } | Recovery::GiveUp => {
-                            return self.fail_compact(state, fence, billed).await;
+                            let detail = format!("compaction failed: {err}");
+                            return self.fail_compact(state, fence, billed, detail).await;
                         }
                     }
                 }
@@ -622,11 +629,12 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         state: RunState,
         fence: Fence<'_>,
         usage: Usage,
+        detail: String,
     ) -> Result<RunState, WriteError> {
         let stopping = Event::RunStopping {
             reason: StopReason::Failed,
             hook: None,
-            detail: None,
+            detail: Some(detail),
         };
         let key = step_key(&state.id, fence.epoch, state.seq, EventKind::RunStopping);
         if usage == Usage::default() {
@@ -764,7 +772,7 @@ mod write;
 
 use children::{background_enabled, background_spec};
 use tools::{required, tool_key};
-use write::{Fence, WriteError, cancel_key, compact_key, emit, step_key, still_legal, wait_key};
+use write::{Fence, WriteError, compact_key, emit, step_key, still_legal, stop_key, wait_key};
 
 #[cfg(test)]
 mod tests;

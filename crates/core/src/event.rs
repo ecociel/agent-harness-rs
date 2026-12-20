@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 
 /// The journal format version every `Recorded` carries.
-pub const SCHEMA_VERSION: u16 = 5;
+pub const SCHEMA_VERSION: u16 = 6;
 
 /// Wall-clock time in unix milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -243,6 +243,8 @@ mod millis {
     }
 }
 
+/// Why a run stopped. `RunEnded` ends `Completed` in `Done`, `Failed` in
+/// `Failed`, and every other reason in `Stopped`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
@@ -256,6 +258,8 @@ pub enum StopReason {
     Cancelled,
     Failed,
     Refused,
+    /// A person denied a gated call and the host stopped the run.
+    Denied,
     Truncated,
     Suspended,
 }
@@ -273,6 +277,7 @@ impl StopReason {
             StopReason::Cancelled => "cancelled",
             StopReason::Failed => "failed",
             StopReason::Refused => "refused",
+            StopReason::Denied => "denied",
             StopReason::Truncated => "truncated",
             StopReason::Suspended => "suspended",
         }
@@ -418,6 +423,11 @@ pub enum Event {
         /// Spend billed before the call failed. Absent when zero.
         #[serde(default, skip_serializing_if = "usage_empty")]
         usage: crate::model::Usage,
+        /// The provider's error text, redacted, then capped at 1000
+        /// characters. A `GiveUp` hands it to `RunEnded` as the detail.
+        /// Absent when empty, and before schema 6.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        message: String,
     },
     ModelLost {
         turn: u32,
@@ -461,7 +471,8 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hook: Option<String>,
         /// Why, in the stopper's words, such as a [`crate::CancelToken`]'s
-        /// detail. Absent before schema 5.
+        /// detail. Redacted, then capped at 1000 characters. Absent before
+        /// schema 5.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
@@ -469,7 +480,8 @@ pub enum Event {
         reason: StopReason,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
-        /// The stop's detail, so the last event says why the run ended.
+        /// Why the run ended: the `RunStopping` detail, the failed model
+        /// call's message, or a guardrail's block reason.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
@@ -590,9 +602,9 @@ mod tests {
                 "usage": {"input": 0, "output": 0}, "finish": "refusal"})),
             (Event::ModelFailed { turn: 1, class: ErrorClass::RateLimit,
                 recovery: Recovery::Retry { after: Duration::from_millis(1500) }, hook: None,
-                usage: Usage::default() },
+                usage: Usage::default(), message: "429 slow down".into() },
              json!({"kind": "model_failed", "turn": 1, "class": "rate_limit",
-                "recovery": {"kind": "retry", "after": 1500}})),
+                "recovery": {"kind": "retry", "after": 1500}, "message": "429 slow down"})),
             (Event::ModelLost { turn: 2 }, json!({"kind": "model_lost", "turn": 2})),
             (Event::ToolGated { call: c1.clone(),
                 decision: Decision::Await { wait: Wait::Approval { id: WaitId::new("w1"), call: c1.clone() } },
@@ -619,6 +631,8 @@ mod tests {
              json!({"kind": "run_ended", "reason": "completed", "output": "ok"})),
             (Event::RunEnded { reason: StopReason::Cancelled, output: None, detail: Some("paused".into()) },
              json!({"kind": "run_ended", "reason": "cancelled", "detail": "paused"})),
+            (Event::RunEnded { reason: StopReason::Denied, output: None, detail: Some("not now".into()) },
+             json!({"kind": "run_ended", "reason": "denied", "detail": "not now"})),
             (Event::ChildSpawned { child: kid.clone(), key: ChildKey::new("ck"),
                 task: ChildTask { prompt: "dig".into() } },
              json!({"kind": "child_spawned", "child": "kid", "key": "ck", "task": {"prompt": "dig"}})),
@@ -714,6 +728,7 @@ mod tests {
             StopReason::Cancelled,
             StopReason::Failed,
             StopReason::Refused,
+            StopReason::Denied,
             StopReason::Truncated,
             StopReason::Suspended,
         ] {
@@ -763,6 +778,7 @@ mod tests {
                 cached: 0,
                 reasoning: 0,
             },
+            message: String::new(),
         };
         let wire = json!({
             "kind": "model_failed",
