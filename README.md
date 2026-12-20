@@ -113,8 +113,8 @@ Run either command to get started.
 
 ## Crate
 
-Current release is `0.4.0`.
-See [CHANGELOG.md](CHANGELOG.md) for breaking API notes (`EventSink::emit`, child epoch, hook precedence) and the [#69](https://github.com/ecociel/agent-harness-rs/issues/69) correctness fixes.
+Current release is `0.5.0`.
+See [CHANGELOG.md](CHANGELOG.md) for breaking API notes per release.
 
 Minimum supported Rust is 1.88.
 The license is MIT.
