@@ -240,8 +240,8 @@ pub(super) fn step_key(run: &RunId, epoch: Epoch, seq: Seq, kind: EventKind) -> 
     ))
 }
 
-pub(super) fn wait_key(run: &RunId, wait: &WaitId) -> IdemKey {
-    IdemKey::new(format!("{run}:wait:{}", wait.as_str()))
+pub(super) fn wait_key(run: &RunId, turn: u32, wait: &WaitId) -> IdemKey {
+    IdemKey::new(format!("{run}:wait:{turn}:{}", wait.as_str()))
 }
 
 pub(super) fn cancel_key(run: &RunId) -> IdemKey {

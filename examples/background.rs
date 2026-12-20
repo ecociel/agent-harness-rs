@@ -2,7 +2,7 @@
 //! rolls usage into a live parent parked on `Wait::Child`, and delivers its result on resume.
 //!
 //! `start_background` is a core builtin enabled through `Pin.tools`.
-//! The child id is `child:{parent}:{call}` and inherits a tightened pin together with `Pin.meta`.
+//! The child id is `child:{parent}:{turn}:{call}` and inherits a tightened pin together with `Pin.meta`.
 //! The parent parks on `Wait::Child`, the host runs the child with `run_child` and steers `Wait::User` with `steer`,
 //! and child completion wakes the parent with rolled-up usage.
 //! When the parent resumes via `Agent::run`, the runner records `Event::CompletionDelivered` and delivers the child result into parent history.
@@ -34,7 +34,7 @@ fn main() {
     );
     spawn.usage = support::tokens(4, 1);
     let mut parent_wait =
-        support::tool_call("c2", "await_child", json!({ "child": "child:parent:c1" }));
+        support::tool_call("c2", "await_child", json!({ "child": "child:parent:1:c1" }));
     parent_wait.usage = support::tokens(2, 1);
     let mut child_pause = support::tool_call("k1", "checkpoint", json!({}));
     child_pause.usage = support::tokens(3, 1);
@@ -93,7 +93,7 @@ fn main() {
     let Outcome::Parked(parked_parent) = support::poll(agent.run(&input)).unwrap() else {
         panic!("parent did not park on Wait::Child");
     };
-    let child = child_id(&input.run, &CallId::new("c1"));
+    let child = child_id(&input.run, &CallId::new("c1"), 1);
     let open = support::poll(unfinished_children(
         agent.journal(),
         &agent.journal().run_ids(),
@@ -108,7 +108,7 @@ fn main() {
         child_pin.budget_tokens,
         child_pin.meta.tenant
     );
-    assert_eq!(child.as_str(), "child:parent:c1");
+    assert_eq!(child.as_str(), "child:parent:1:c1");
     assert_eq!(parked_parent.state, State::Suspended);
     assert_eq!(
         parked_parent.waits,

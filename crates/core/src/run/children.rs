@@ -323,7 +323,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             Ok(prompt) => prompt,
             Err(_) => return Err(WriteError::Other(self.fail_redaction(state, epoch).await)),
         };
-        let key = tool_key(&state.id, id);
+        let key = tool_key(&state.id, state.seq, id);
         let started = Event::ToolStarted {
             call: id.clone(),
             effect: Effect::Idempotent,
@@ -333,11 +333,13 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             pin: narrow_pin(&pin, state.usage.total(), &child_limits(&call.arguments)),
             tainted: state.tainted,
         };
+        let turn = state.turn;
         let state = self.record_step(state, epoch, started).await?;
         let Started { child, spawned } = start_child(
             &self.journal,
             &state.id,
             id,
+            turn,
             &task,
             &child_pin,
             self.clock.now(),

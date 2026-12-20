@@ -862,7 +862,9 @@ fn a_scripted_run_calls_the_tool_once_and_finishes() {
     assert_eq!(hits.load(Ordering::Relaxed), 1);
     assert!(log.iter().any(|rec| matches!(
         &rec.event,
-        Event::ToolStarted { key, .. } if key == &tool_key(&input.run, &CallId::new("c1"))
+        Event::ToolStarted { call, key, .. }
+            if call.as_str() == "c1"
+                && key == &tool_key(&input.run, Seq::new(rec.seq.as_u64() - 1), call)
     )));
     assert!(state.history.iter().any(|message| message.content == "42"));
     assert_eq!(
@@ -1377,7 +1379,7 @@ fn start_background_spawns_and_the_parent_finishes() {
         panic!("parent did not finish");
     };
     assert_eq!(state.state, State::Done);
-    let child = RunId::new("child:parent:c1");
+    let child = RunId::new("child:parent:1:c1");
     assert!(state.children.contains_key(&child));
     let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
     let spawned = log
@@ -1421,7 +1423,7 @@ fn a_killed_child_resumes_to_the_same_end() {
     );
     let parent = input_background("parent");
     ready(clean.run(&parent)).unwrap();
-    let child = RunId::new("child:parent:c1");
+    let child = RunId::new("child:parent:1:c1");
     let Outcome::Done(want) = ready(clean.run_child(&child)).unwrap() else {
         panic!("clean child did not finish");
     };
@@ -1514,7 +1516,7 @@ fn a_crash_before_the_parent_spawn_record_retries() {
     );
     let input = input_background("parent");
     assert!(ready(worker.run(&input)).is_err());
-    let child = RunId::new("child:parent:c1");
+    let child = RunId::new("child:parent:1:c1");
     assert_eq!(
         ready(worker.journal.read(&child, Seq::new(0)))
             .unwrap()
@@ -1592,7 +1594,7 @@ fn the_sweep_finds_an_unfinished_child() {
     );
     let input = input_background("parent");
     ready(worker.run(&input)).unwrap();
-    let child = RunId::new("child:parent:c1");
+    let child = RunId::new("child:parent:1:c1");
     let unfinished = ready(crate::unfinished_children(
         &worker.journal,
         &worker.journal.run_ids(),
@@ -1631,7 +1633,7 @@ impl Waker for CountWake {
 }
 
 fn child_of(parent: &RunId) -> RunId {
-    crate::child_id(parent, &CallId::new("c1"))
+    crate::child_id(parent, &CallId::new("c1"), 1)
 }
 
 fn completions(log: &[Recorded]) -> usize {
@@ -1658,6 +1660,7 @@ fn a_finished_child_records_one_completion() {
         &worker.journal,
         &parent.run,
         &CallId::new("c1"),
+        1,
         &crate::ChildTask {
             prompt: "look".into(),
         },
@@ -1717,6 +1720,7 @@ fn a_parked_parent_resumes_when_the_child_completes() {
         &worker.journal,
         &parent.run,
         &CallId::new("c1"),
+        1,
         &crate::ChildTask {
             prompt: "look".into(),
         },
@@ -1780,7 +1784,7 @@ impl Journal for BeforeKind {
                     .map(|rec| rec.seq)
                     .unwrap_or(Seq::new(0));
                 let completion = Completion {
-                    child: RunId::new(format!("child:{run}:c1")),
+                    child: RunId::new(format!("child:{run}:1:c1")),
                     end_seq: Seq::new(1),
                     reason: StopReason::Completed,
                     output: Some("x".into()),
@@ -1970,7 +1974,7 @@ fn a_repeated_steer_resolves_the_user_wait_once() {
     let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
         panic!("parent did not finish");
     };
-    let child = RunId::new("child:parent:c1");
+    let child = RunId::new("child:parent:1:c1");
     assert!(matches!(
         ready(worker.run_child(&child)).unwrap(),
         Outcome::Parked(_)
@@ -2028,7 +2032,7 @@ fn cancel_after_the_parent_ended_still_stops_the_child() {
         panic!("parent did not finish");
     };
     assert_eq!(parent.state, State::Done);
-    let child = RunId::new("child:parent:c1");
+    let child = RunId::new("child:parent:1:c1");
     let parent = ready(worker.cancel_child(&input.run, &child)).unwrap();
     assert_eq!(parent.state, State::Done);
     let stopping = ready(worker.journal.read(&child, Seq::new(0))).unwrap();
@@ -2072,7 +2076,7 @@ fn steer_writes_nothing_for_a_foreign_or_unready_child() {
     let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
         panic!("parent did not finish");
     };
-    let child = RunId::new("child:parent:c1");
+    let child = RunId::new("child:parent:1:c1");
     let foreign = ready(worker.steer(&input.run, &RunId::new("child:other:c1"), "x"));
     let unready = ready(worker.steer(&input.run, &child, "x"));
     let parent_log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
@@ -2109,7 +2113,7 @@ fn two_steers_with_the_same_message_on_successive_waits() {
     let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
         panic!("parent did not finish");
     };
-    let child = RunId::new("child:parent:c1");
+    let child = RunId::new("child:parent:1:c1");
     assert!(matches!(
         ready(worker.run_child(&child)).unwrap(),
         Outcome::Parked(_)
@@ -2165,7 +2169,7 @@ fn cancel_of_a_finished_child_writes_nothing_on_the_parent() {
     let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
         panic!("parent did not finish");
     };
-    let child = RunId::new("child:parent:c1");
+    let child = RunId::new("child:parent:1:c1");
     let Outcome::Done(_) = ready(worker.run_child(&child)).unwrap() else {
         panic!("child did not finish");
     };
@@ -2199,7 +2203,7 @@ fn a_panicking_child_fails_and_completes_the_parent() {
     let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
         panic!("parent did not finish");
     };
-    let child = RunId::new("child:parent:c1");
+    let child = RunId::new("child:parent:1:c1");
     let Outcome::Done(ended) = ready(worker.run_child(&child)).unwrap() else {
         panic!("panic escaped the child run");
     };
@@ -2277,7 +2281,7 @@ fn depth_cap_fails_a_grandchild() {
     let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
         panic!("parent did not finish");
     };
-    let child = RunId::new("child:parent:c1");
+    let child = RunId::new("child:parent:1:c1");
     let Outcome::Done(ended) = ready(worker.run_child(&child)).unwrap() else {
         panic!("child did not finish");
     };
@@ -2289,7 +2293,7 @@ fn depth_cap_fails_a_grandchild() {
                 if message == "child depth cap exceeded"
         )
     });
-    let grandchild = RunId::new("child:child:parent:c1:c2");
+    let grandchild = RunId::new("child:child:parent:1:c1:1:c2");
     let empty = ready(worker.journal.read(&grandchild, Seq::new(0)))
         .unwrap()
         .is_empty();
@@ -2379,6 +2383,7 @@ fn a_spawn_journals_the_narrowed_pin() {
         &worker.journal,
         &input.run,
         &CallId::new("c1"),
+        1,
         &crate::ChildTask {
             prompt: "look".into(),
         },
@@ -2470,7 +2475,13 @@ fn a_tainted_parent_starts_a_tainted_child() {
         panic!("parent did not finish");
     };
     assert!(parent.tainted);
-    let child = child_of(&input.run);
+    let child = parent
+        .children
+        .keys()
+        .next()
+        .cloned()
+        .expect("tainted parent spawned a child");
+    assert_eq!(child, crate::child_id(&input.run, &CallId::new("c1"), 2));
     let log = ready(worker.journal.read(&child, Seq::new(0))).unwrap();
     let Event::RunStarted { tainted: true, .. } = &log[0].event else {
         panic!("child start was clean");
@@ -3029,6 +3040,7 @@ fn completion_delivered_injects_child_message_into_resumed_parent() {
         &worker.journal,
         &parent.run,
         &CallId::new("c1"),
+        1,
         &crate::ChildTask {
             prompt: "investigate".into(),
         },
@@ -3468,7 +3480,14 @@ fn model_and_tool_observers_receive_context_and_meta() {
 
     let before_tool = tool_obs.before.lock().unwrap().clone();
     let after_tool = tool_obs.after.lock().unwrap().clone();
-    let want_key = tool_key(&input.run, &CallId::new("c1"));
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let want_key = log
+        .iter()
+        .find_map(|rec| match &rec.event {
+            Event::ToolStarted { call, key, .. } if call.as_str() == "c1" => Some(key.clone()),
+            _ => None,
+        })
+        .expect("tool started");
     assert_eq!(
         before_tool,
         vec![(
