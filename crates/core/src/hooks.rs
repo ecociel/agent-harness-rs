@@ -1,8 +1,10 @@
 //! Async decision hooks.
 //!
 //! The runner journals each decision and does not call the hook again on
-//! replay. Hooks run in registration order. The first `Some` wins, and that
-//! hook's name is stored on the event (`hook`, or `by` for a tool gate).
+//! replay. Hooks run in registration order. `before_tool` and `check_output`
+//! collect every `Some` and pick by precedence; other decision hooks keep
+//! first-`Some`. The winning hook's name is stored on the event (`hook`, or
+//! `by` for a tool gate).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -234,17 +236,24 @@ impl HookList {
         call: &ToolCall,
         spec: Option<&ToolSpec>,
     ) -> Option<Event> {
+        let mut winner: Option<(String, Gate)> = None;
+        let mut best = u8::MAX;
         for (hook, entry) in self.iter() {
-            if let Some(gate) = entry.before_tool(state, call, spec).await {
-                return Some(Event::ToolGated {
-                    call: call.id.clone(),
-                    decision: gate.decision,
-                    by: Some(hook.to_owned()),
-                    tags: gate.tags,
-                });
+            let Some(gate) = entry.before_tool(state, call, spec).await else {
+                continue;
+            };
+            let rank = gate_rank(state, call, &gate);
+            if rank < best {
+                best = rank;
+                winner = Some((hook.to_owned(), gate));
             }
         }
-        None
+        winner.map(|(by, gate)| Event::ToolGated {
+            call: call.id.clone(),
+            decision: gate.decision,
+            by: Some(by),
+            tags: gate.tags,
+        })
     }
 
     pub async fn after_tool(&self, state: &RunState, call: &ToolCall, outcome: &mut ToolOutcome) {
@@ -254,15 +263,45 @@ impl HookList {
     }
 
     pub async fn check_output(&self, state: &RunState, output: &str) -> Option<Event> {
+        let mut winner: Option<(String, Verdict)> = None;
+        let mut best = u8::MAX;
         for (hook, entry) in self.iter() {
-            if let Some(verdict) = entry.check_output(state, output).await {
-                return Some(Event::OutputChecked {
-                    verdict,
-                    hook: Some(hook.to_owned()),
-                });
+            let Some(verdict) = entry.check_output(state, output).await else {
+                continue;
+            };
+            let rank = verdict_rank(&verdict);
+            if rank < best {
+                best = rank;
+                winner = Some((hook.to_owned(), verdict));
             }
         }
-        None
+        winner.map(|(hook, verdict)| Event::OutputChecked {
+            verdict,
+            hook: Some(hook),
+        })
+    }
+}
+
+fn gate_rank(state: &RunState, call: &ToolCall, gate: &Gate) -> u8 {
+    match &gate.decision {
+        Decision::Halt { .. } => 0,
+        Decision::Deny { .. } => 1,
+        Decision::Await { wait } => {
+            let granted = state
+                .calls
+                .iter()
+                .any(|c| c.call.id == call.id && c.granted.as_ref() == Some(wait.id()));
+            if granted { 3 } else { 2 }
+        }
+        Decision::Allow => 3,
+    }
+}
+
+fn verdict_rank(verdict: &Verdict) -> u8 {
+    match verdict {
+        Verdict::Block { .. } => 0,
+        Verdict::Revise { .. } => 1,
+        Verdict::Accept => 2,
     }
 }
 
@@ -290,6 +329,8 @@ mod tests {
         seen: Arc<Mutex<Vec<&'static str>>>,
         edit: bool,
         allow: bool,
+        gate: Option<Gate>,
+        verdict: Option<Verdict>,
     }
 
     impl Hooks for Named {
@@ -345,6 +386,9 @@ mod tests {
             _: Option<&'a ToolSpec>,
         ) -> HookFuture<'a, Option<Gate>> {
             self.seen.lock().unwrap().push(self.name);
+            if let Some(gate) = &self.gate {
+                return hook_ready(Some(gate.clone().with_tag("hook", self.name)));
+            }
             hook_ready(
                 self.allow
                     .then(|| Gate::allow().with_tag("hook", self.name)),
@@ -375,30 +419,33 @@ mod tests {
             _: &'a str,
         ) -> HookFuture<'a, Option<Verdict>> {
             self.seen.lock().unwrap().push(self.name);
+            if let Some(verdict) = &self.verdict {
+                return hook_ready(Some(verdict.clone()));
+            }
             hook_ready(self.allow.then_some(Verdict::Accept))
+        }
+    }
+
+    fn named(
+        name: &'static str,
+        seen: &Arc<Mutex<Vec<&'static str>>>,
+        edit: bool,
+        allow: bool,
+    ) -> Named {
+        Named {
+            name,
+            seen: seen.clone(),
+            edit,
+            allow,
+            gate: None,
+            verdict: None,
         }
     }
 
     fn pair(seen: &Arc<Mutex<Vec<&'static str>>>, first_decides: bool) -> HookList {
         let mut list = HookList::new();
-        list.push(
-            "a",
-            Named {
-                name: "a",
-                seen: seen.clone(),
-                edit: first_decides,
-                allow: first_decides,
-            },
-        );
-        list.push(
-            "b",
-            Named {
-                name: "b",
-                seen: seen.clone(),
-                edit: true,
-                allow: true,
-            },
-        );
+        list.push("a", named("a", seen, first_decides, first_decides));
+        list.push("b", named("b", seen, true, true));
         list
     }
 
@@ -453,7 +500,63 @@ mod tests {
             event,
             Event::OutputChecked { hook: Some(h), verdict: Verdict::Accept, .. } if h == "a"
         ));
-        assert_eq!(seen.lock().unwrap().as_slice(), ["a", "a", "a"]);
+        assert_eq!(seen.lock().unwrap().as_slice(), ["a", "a", "a", "b"]);
+
+        seen.lock().unwrap().clear();
+        let mut ranked = HookList::new();
+        ranked.push(
+            "allow",
+            Named {
+                gate: Some(Gate::allow()),
+                ..named("allow", &seen, false, false)
+            },
+        );
+        ranked.push(
+            "deny",
+            Named {
+                gate: Some(Gate::deny("no")),
+                ..named("deny", &seen, false, false)
+            },
+        );
+        let event = block(ranked.before_tool(&state, &call, None)).unwrap();
+        assert!(matches!(
+            event,
+            Event::ToolGated {
+                by: Some(hook),
+                decision: Decision::Deny { .. },
+                ..
+            } if hook == "deny"
+        ));
+        assert_eq!(seen.lock().unwrap().as_slice(), ["allow", "deny"]);
+
+        seen.lock().unwrap().clear();
+        let mut out = HookList::new();
+        out.push(
+            "accept",
+            Named {
+                verdict: Some(Verdict::Accept),
+                ..named("accept", &seen, false, false)
+            },
+        );
+        out.push(
+            "block",
+            Named {
+                verdict: Some(Verdict::Block {
+                    reason: "bad".into(),
+                }),
+                ..named("block", &seen, false, false)
+            },
+        );
+        let event = block(out.check_output(&state, "answer")).unwrap();
+        assert!(matches!(
+            event,
+            Event::OutputChecked {
+                hook: Some(h),
+                verdict: Verdict::Block { .. },
+                ..
+            } if h == "block"
+        ));
+        assert_eq!(seen.lock().unwrap().as_slice(), ["accept", "block"]);
     }
 
     #[test]
@@ -577,24 +680,8 @@ mod tests {
     fn primary_hooks_run_before_fallbacks_and_clear_fallbacks_drops_only_fallbacks() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut list = HookList::new();
-        list.push_fallback(
-            "fb",
-            Named {
-                name: "fb",
-                seen: seen.clone(),
-                edit: true,
-                allow: true,
-            },
-        );
-        list.push(
-            "primary",
-            Named {
-                name: "primary",
-                seen: seen.clone(),
-                edit: false,
-                allow: true,
-            },
-        );
+        list.push_fallback("fb", named("fb", &seen, true, true));
+        list.push("primary", named("primary", &seen, false, true));
         let state = RunState::new(crate::RunId::new("r"));
         let call = ToolCall {
             id: CallId::new("c1"),
@@ -604,7 +691,7 @@ mod tests {
 
         let event = block(list.before_tool(&state, &call, None)).unwrap();
         assert!(matches!(event, Event::ToolGated { by: Some(h), .. } if h == "primary"));
-        assert_eq!(seen.lock().unwrap().as_slice(), ["primary"]);
+        assert_eq!(seen.lock().unwrap().as_slice(), ["primary", "fb"]);
 
         seen.lock().unwrap().clear();
         let event = block(list.context(&state, &[])).unwrap();
@@ -649,5 +736,43 @@ mod tests {
         list.clear_fallbacks();
         assert!(block(list.context(&state, &[])).is_none());
         assert!(block(list.before_tool(&state, &call, None)).is_some());
+
+        seen.lock().unwrap().clear();
+        let wait = Wait::Approval {
+            id: crate::WaitId::new("approve-c1"),
+            call: call.id.clone(),
+        };
+        let mut granted_state = state.clone();
+        granted_state.calls = vec![CallState {
+            call: call.clone(),
+            decision: Some(Decision::Allow),
+            granted: Some(crate::WaitId::new("approve-c1")),
+            started: None,
+            outcome: None,
+        }];
+        let mut granted = HookList::new();
+        granted.push(
+            "await",
+            Named {
+                gate: Some(Gate::await_wait(wait)),
+                ..named("await", &seen, false, false)
+            },
+        );
+        granted.push(
+            "deny",
+            Named {
+                gate: Some(Gate::deny("schema")),
+                ..named("deny", &seen, false, false)
+            },
+        );
+        let event = block(granted.before_tool(&granted_state, &call, None)).unwrap();
+        assert!(matches!(
+            event,
+            Event::ToolGated {
+                by: Some(h),
+                decision: Decision::Deny { .. },
+                ..
+            } if h == "deny"
+        ));
     }
 }

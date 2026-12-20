@@ -145,6 +145,7 @@ pub(crate) async fn scrub_event<G: Engine>(
             slot_opt(guard, &mut completion.output).await?;
         }
         Event::RunClaimed { .. }
+        | Event::BeforeRunPassed
         | Event::ModelFailed { .. }
         | Event::ModelLost { .. }
         | Event::ToolStarted { .. }

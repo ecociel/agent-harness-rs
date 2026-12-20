@@ -1506,8 +1506,9 @@ fn a_killed_child_resumes_to_the_same_end() {
 #[test]
 fn a_crash_before_the_parent_spawn_record_retries() {
     // Appends before the [ChildSpawned, ToolDone] batch: claim, start,
-    // model start/done, gate, tool start, then the child RunStarted.
-    let journal = CrashJournal::after(7);
+    // before_run_passed, model start/done, gate, tool start, then the
+    // child RunStarted.
+    let journal = CrashJournal::after(8);
     let mut worker = test_agent(
         journal,
         ScriptedProvider::new(vec![Ok(spawn_call("c1", "look")), Ok(text("done"))]),

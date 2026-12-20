@@ -43,6 +43,7 @@ impl State {
 pub enum EventKind {
     RunStarted,
     RunClaimed,
+    BeforeRunPassed,
     HistoryEdited,
     ModelStarted,
     ModelDone,
@@ -69,6 +70,7 @@ impl EventKind {
         match self {
             EventKind::RunStarted => "run_started",
             EventKind::RunClaimed => "run_claimed",
+            EventKind::BeforeRunPassed => "before_run_passed",
             EventKind::HistoryEdited => "history_edited",
             EventKind::ModelStarted => "model_started",
             EventKind::ModelDone => "model_done",
@@ -96,6 +98,7 @@ impl Event {
         match self {
             Event::RunStarted { .. } => EventKind::RunStarted,
             Event::RunClaimed { .. } => EventKind::RunClaimed,
+            Event::BeforeRunPassed => EventKind::BeforeRunPassed,
             Event::HistoryEdited { .. } => EventKind::HistoryEdited,
             Event::ModelStarted { .. } => EventKind::ModelStarted,
             Event::ModelDone { .. } => EventKind::ModelDone,
@@ -125,6 +128,7 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Start, E::RunStarted, &[S::Compose]),
 
     (S::Compose, E::HistoryEdited, &[S::Compose]),
+    (S::Compose, E::BeforeRunPassed, &[S::Compose]),
     (S::Compose, E::ModelStarted, &[S::Model]),
     (S::Compose, E::ChildSpawned, &[S::Compose]),
     (S::Compose, E::ChildCompleted, &[S::Compose]),
@@ -223,6 +227,7 @@ mod tests {
         match kind {
             E::RunStarted
             | E::RunClaimed
+            | E::BeforeRunPassed
             | E::HistoryEdited
             | E::ModelStarted
             | E::ModelDone

@@ -359,11 +359,17 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         &mut self,
         state: RunState,
         epoch: Epoch,
-        input: &Input,
+        _input: &Input,
         model: &str,
     ) -> Result<RunState, WriteError> {
-        if let Some(event) = self.hooks.before_run(&state, &input.input).await {
-            return self.record_step(state, epoch, event).await;
+        if !state.before_run_done && state.turn == 0 {
+            let run_input = RunInput {
+                messages: state.history.clone(),
+            };
+            if let Some(event) = self.hooks.before_run(&state, &run_input).await {
+                return self.record_step(state, epoch, event).await;
+            }
+            return self.record_step(state, epoch, Event::BeforeRunPassed).await;
         }
         if let Some(pending) = state.undelivered.first().cloned() {
             let key = IdemKey::new(format!(
