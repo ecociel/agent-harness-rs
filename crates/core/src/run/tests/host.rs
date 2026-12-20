@@ -592,6 +592,66 @@ fn resolve_needs_only_the_journal_and_says_why_a_signal_resolves_nothing() {
     assert_eq!((state.state, hits.load(Ordering::SeqCst)), (State::Done, 1));
 }
 
+/// Asks for a sign-in under one id until the person has answered twice.
+struct SignIn(ToolSpec);
+
+impl Tool for SignIn {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+
+    fn call<'a>(&'a self, ctx: ToolCtx<'a>, _: &'a Value) -> ToolFuture<'a> {
+        let answered = ctx.resolved.len();
+        Box::pin(std::future::ready(if answered < 2 {
+            Err(ToolError::Await {
+                wait: Wait::Connector {
+                    id: WaitId::new("sign-in"),
+                    call: ctx.call.id.clone(),
+                },
+                tags: Vec::new(),
+            })
+        } else {
+            Ok("synced".into())
+        }))
+    }
+}
+
+#[test]
+fn a_wait_id_that_resolved_twice_names_its_latest_signal() {
+    let case = input("sign-in-twice");
+    let mut tools = ToolRegistry::new();
+    let spec = Arc::into_inner(outbox(Effect::Idempotent, Ok("")))
+        .unwrap()
+        .spec;
+    let spec = ToolSpec {
+        name: "connect".into(),
+        ..spec
+    };
+    tools.add(Box::new(SignIn(spec))).unwrap();
+    let mut worker = agent(
+        vec![Ok(call("c1", "connect")), Ok(text("done"))],
+        tools,
+        HookList::new(),
+    );
+    let sign_in = WaitId::new("sign-in");
+    let (rerun, approved) = (Signal::rerun(None), Signal::approved(Some("ada".into())));
+    for signal in [&rerun, &approved] {
+        let parked = ready(worker.run(&case, &CancelToken::new())).unwrap();
+        assert!(matches!(parked, Outcome::Parked(_)), "{parked:?}");
+        ready(worker.resolve_wait(&case.run, &sign_in, signal.clone())).unwrap();
+    }
+    let Outcome::Done(done) = ready(worker.run(&case, &CancelToken::new())).unwrap() else {
+        panic!("the run did not end");
+    };
+    let late = ready(worker.resolve_wait(&case.run, &sign_in, Signal::expired()));
+    assert!(
+        matches!(&late, Err(ResolveError::AlreadyResolved { signal }) if signal == &approved),
+        "{late:?}"
+    );
+    let repeat = ready(worker.resolve_wait(&case.run, &sign_in, rerun)).unwrap();
+    assert_eq!(repeat, done);
+}
+
 #[test]
 fn resolve_wait_hands_its_one_record_to_the_sinks() {
     let (worker, case, _) = paused("sinks");

@@ -5,11 +5,14 @@
 //! `Signal::approved` lets the tool run once.
 //! `Signal::rejected` records `Resolution::Rejected` and sends the denial reason back to the model.
 //! `Signal::expired` denies the call and keeps the tool unrun.
-//! `Agent::resolve_wait` records the decision without resuming until a later `Agent::run`.
+//! `resolve` records the decision from the journal alone, without an agent,
+//! until a later `Agent::run` resumes. A wrong wait or a second answer says
+//! why it resolved nothing.
 //! A `CancelToken` fired from another thread stops a tool that never returns.
 //! `Pin::stop_on_reject` ends the run `Denied` when a person rejects, and
 //! `Pin::texts` sets what the model reads for calls that returned nothing.
 //! `Gate::propose` settles a call as proposed without running it, and
+//! `Agent::run_call` runs the accepted proposal later as a run of its own.
 //! `Gate::with_arguments` runs a call with the arguments the gate resolved.
 //! A connector tool returns `ToolError::Await` to ask for a sign-in. The run
 //! journals `ToolAwaited` with the card's tags, parks, and runs the call
@@ -24,10 +27,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ecociel_agent_harness::{
-    Agent, CancelToken, Decision, Effect, Event, Gate, HookFuture, Hooks, Journal, MemJournal,
-    Outcome, Resolution, RevealPaths, Risk, Role, RunState, Seq, Signal, State, StopReason, Tag,
-    Tool, ToolCall, ToolCtx, ToolError, ToolFuture, ToolRegistry, Wait, WaitId, hook_ready,
-    tool::ToolSpec,
+    Agent, CallId, CancelToken, Decision, Effect, Event, Gate, HookFuture, Hooks, Journal,
+    MemJournal, Outcome, Resolution, ResolveError, RevealPaths, Risk, Role, RunState, Seq, Signal,
+    State, StopReason, Tag, Tool, ToolCall, ToolCtx, ToolError, ToolFuture, ToolRegistry, Wait,
+    WaitId, hook_ready, resolve, tool::ToolSpec,
 };
 
 fn main() {
@@ -36,7 +39,8 @@ fn main() {
     expired_approval();
     rejection_ends_the_run();
     proposal_and_resolved_arguments();
-    resolve_wait_then_resume();
+    accepted_proposal_runs_alone();
+    resolve_then_resume();
     cancel_a_running_tool();
     sign_in_then_rerun();
 }
@@ -234,6 +238,50 @@ fn proposal_and_resolved_arguments() {
     assert_eq!(done.state, State::Done);
 }
 
+/// A person accepted the proposal to read the balance. `run_call` runs it as
+/// its own run: no model, and the desk, which would propose it again, is not
+/// asked.
+fn accepted_proposal_runs_alone() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut tools = ToolRegistry::new();
+    tools.add(Box::new(Balance::new(hits.clone()))).unwrap();
+    let mut agent = Agent::new(
+        MemJournal::new(),
+        support::Script::new(vec![]),
+        support::Fixed,
+    )
+    .with_tools(tools)
+    .with_hook("desk", Desk);
+    let input = support::input("accepted", "Read the ops balance");
+    let call = ToolCall {
+        id: CallId::new("c1"),
+        name: "balance".into(),
+        arguments: serde_json::json!({"account": "ops-main"}),
+        invalid: None,
+    };
+    let granted = vec![Tag {
+        key: "approval_id".into(),
+        value: "prop-c1".into(),
+    }];
+    let Outcome::Done(done) =
+        support::poll(agent.run_call(&input, call, granted, &CancelToken::new())).unwrap()
+    else {
+        panic!("the accepted proposal did not finish");
+    };
+    let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
+    let Some(Event::RunEnded { output, .. }) = log.last().map(|rec| &rec.event) else {
+        panic!("the run did not end");
+    };
+    println!(
+        "accepted proposal {} output {output:?}",
+        done.state.as_str()
+    );
+    assert_eq!(
+        (done.state, output.as_deref(), hits.load(Ordering::Relaxed)),
+        (State::Done, Some("12"), 1)
+    );
+}
+
 /// Resolves the account `balance` reads, and proposes every other call
 /// for a person to accept later, so the hanging `export` never runs. A real desk creates the proposal once per
 /// run, turn and call, and returns the same id when asked again.
@@ -405,7 +453,7 @@ fn expired_approval() {
     );
 }
 
-fn resolve_wait_then_resume() {
+fn resolve_then_resume() {
     let hits = Arc::new(AtomicUsize::new(0));
     let mut agent = approval_agent(
         &hits,
@@ -422,12 +470,25 @@ fn resolve_wait_then_resume() {
     assert_eq!(parked.state, State::Suspended);
     assert_eq!(hits.load(Ordering::Relaxed), 0);
 
-    let resolved = support::poll(agent.resolve_wait(
-        &input.run,
-        parked.waits[0].id(),
-        Signal::approved(Some("ops".into())),
-    ))
-    .unwrap();
+    let approve = |wait: &WaitId, signal: Signal| {
+        support::poll(resolve(
+            agent.journal(),
+            agent.guard(),
+            agent.clock(),
+            &input.run,
+            wait,
+            signal,
+        ))
+    };
+    let wait = parked.waits[0].id().clone();
+    let resolved = approve(&wait, Signal::approved(Some("ops".into()))).unwrap();
+    let unknown = approve(&WaitId::new("nope"), Signal::approved(None));
+    let changed = approve(&wait, Signal::rejected("too late", None));
+    assert!(matches!(unknown, Err(ResolveError::NoSuchWait)));
+    assert!(matches!(
+        changed,
+        Err(ResolveError::AlreadyResolved { signal }) if signal.resolution == Resolution::Approved
+    ));
     let mid_log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     println!(
         "resolved state {} waits {} calls {}",
@@ -451,7 +512,7 @@ fn resolve_wait_then_resume() {
     );
 
     let Outcome::Done(done) = support::poll(agent.run(&input, &CancelToken::new())).unwrap() else {
-        panic!("run did not finish after resolve_wait");
+        panic!("run did not finish after resolve");
     };
     let answer = tool_message(&done, "balance");
     println!(

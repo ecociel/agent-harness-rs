@@ -3034,7 +3034,7 @@ fn rejected_approval_denies_tool_and_never_runs_it() {
 }
 
 #[test]
-fn value_signal_on_approval_returns_stale_signal_and_never_runs_tool() {
+fn value_signal_on_approval_is_refused_and_never_runs_tool() {
     let hits = Arc::new(AtomicUsize::new(0));
     let wait = Wait::Approval {
         id: WaitId::new("approve"),
