@@ -225,6 +225,7 @@ impl HookList {
                     recovery,
                     hook: Some(hook.to_owned()),
                     usage: err.usage,
+                    message: err.message.clone(),
                 });
             }
         }

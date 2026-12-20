@@ -39,52 +39,16 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         };
         match outcome {
             Ok(result) => result,
-            // Payload text is dropped: sinks only observe journaled Recorded
-            // events, and neither RunStopping nor RunEnded has a free-text
-            // field without schema churn. RunEnded.output stays None.
-            Err(_) => self.fail_panicked(child).await,
+            Err(payload) => {
+                let text = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+                let detail = text.map_or("panicked".into(), |text| format!("panicked: {text}"));
+                let state = self.stop(child, StopReason::Failed, Some(&detail)).await?;
+                Ok(Outcome::Done(state))
+            }
         }
-    }
-
-    pub(super) async fn fail_panicked(
-        &mut self,
-        child: &RunId,
-    ) -> Result<Outcome, crate::HarnessError> {
-        let mut state = self.load(child).await?;
-        let stopping = Event::RunStopping {
-            reason: StopReason::Failed,
-            hook: None,
-            detail: None,
-        };
-        if legal(state.state, &stopping) {
-            let epoch = state.epoch;
-            state = self
-                .write(
-                    state,
-                    epoch,
-                    IdemKey::new(format!("{child}:panic-stop")),
-                    stopping,
-                )
-                .await?;
-        }
-        let ended = Event::RunEnded {
-            reason: state.stop.unwrap_or(StopReason::Failed),
-            output: None,
-            detail: state.stop_detail.clone(),
-        };
-        if legal(state.state, &ended) {
-            let epoch = state.epoch;
-            state = self
-                .write(
-                    state,
-                    epoch,
-                    IdemKey::new(format!("{child}:panic-end")),
-                    ended,
-                )
-                .await?;
-        }
-        self.complete_parent(&state, false).await?;
-        Ok(Outcome::Done(state))
     }
 
     /// Resolves a user wait on `child`, records `ChildSteered`, then signals.
@@ -115,9 +79,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         Ok(state)
     }
 
-    /// Records `ChildCancelRequested` then `RunStopping` on a live child of `parent`.
+    /// Records `ChildCancelRequested`, then stops a live child of `parent`
+    /// as [`Self::stop`] does with `Cancelled`.
     ///
-    /// A terminal child returns the parent unchanged and writes nothing.
+    /// A terminal or closing child returns the parent unchanged and writes nothing.
     pub async fn cancel_child(
         &mut self,
         parent: &RunId,
@@ -154,7 +119,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 },
             )
             .await?;
-        self.cancel(child).await?;
+        self.stop(child, StopReason::Cancelled, None).await?;
         Ok(state)
     }
 
@@ -220,7 +185,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     }
 
     /// Appends `ChildCompleted` to the parent at the parent's epoch. No claim.
-    /// A seq race retries the same idem key. A terminal parent is not woken.
+    /// A seq race retries the same idem key. A completion the parent already
+    /// holds is not appended again, only woken again. A terminal parent is
+    /// not woken.
     pub(super) async fn complete_parent(
         &mut self,
         state: &RunState,
@@ -250,6 +217,21 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         ));
         for _ in 0..32 {
             let parent_state = self.load(&parent).await?;
+            let terminal = matches!(
+                parent_state.state,
+                crate::State::Done | crate::State::Stopped | crate::State::Failed
+            );
+            if let Some(known) = parent_state
+                .undelivered
+                .iter()
+                .chain(&parent_state.delivered)
+                .find(|have| have.child == state.id && have.end_seq == state.seq)
+            {
+                if !terminal {
+                    self.waker.wake(&parent, known).await;
+                }
+                return Ok(());
+            }
             let credited = parent_state
                 .children
                 .get(&state.id)
@@ -273,10 +255,6 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     event: "child_completed",
                 });
             }
-            let terminal = matches!(
-                parent_state.state,
-                crate::State::Done | crate::State::Stopped | crate::State::Failed
-            );
             let batch = [event];
             match self
                 .journal

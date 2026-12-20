@@ -173,10 +173,14 @@ pub(crate) async fn scrub_event<G: Engine>(
             Verdict::Block { reason } => slot(guard, reason).await?,
             Verdict::Accept => {}
         },
-        Event::RunStopping { detail, .. } => slot_opt(guard, detail).await?,
+        Event::ModelFailed { message, .. } => {
+            slot(guard, message).await?;
+            cap(message);
+        }
+        Event::RunStopping { detail, .. } => capped(guard, detail).await?,
         Event::RunEnded { output, detail, .. } => {
             slot_opt(guard, output).await?;
-            slot_opt(guard, detail).await?;
+            capped(guard, detail).await?;
         }
         Event::ChildSpawned { task, .. } => slot(guard, &mut task.prompt).await?,
         Event::ChildSteered { message, .. } => slot(guard, message).await?,
@@ -187,7 +191,6 @@ pub(crate) async fn scrub_event<G: Engine>(
         Event::ModelStarted { .. }
         | Event::RunClaimed { .. }
         | Event::BeforeRunPassed
-        | Event::ModelFailed { .. }
         | Event::ModelLost { .. }
         | Event::ToolStarted { .. }
         | Event::ToolLost { .. }
@@ -195,6 +198,25 @@ pub(crate) async fn scrub_event<G: Engine>(
         | Event::CompletionDelivered { .. } => {}
     }
     Ok(event)
+}
+
+/// Longest error message or stop detail the journal keeps, in characters.
+const MAX_TEXT: usize = 1000;
+
+async fn capped<G: Engine>(guard: &G, text: &mut Option<String>) -> Result<(), HarnessError> {
+    slot_opt(guard, text).await?;
+    if let Some(text) = text {
+        cap(text);
+    }
+    Ok(())
+}
+
+/// Cuts text that came from outside the run, after the guard, so a cut never
+/// splits a secret the guard would have caught. Capping twice changes nothing.
+fn cap(text: &mut String) {
+    if text.chars().count() > MAX_TEXT {
+        *text = text.chars().take(MAX_TEXT - 1).chain(['…']).collect();
+    }
 }
 
 pub(crate) async fn scrub_signal<G: Engine>(

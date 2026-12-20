@@ -242,6 +242,7 @@ mod tests {
                 recovery,
                 hook: None,
                 usage: crate::Usage::default(),
+                message: String::new(),
             };
             let s = fold(&run, &j[..13])
                 .and_then(|s| fold_one(s, &item))
@@ -300,6 +301,7 @@ mod tests {
                 },
                 hook: None,
                 usage: crate::Usage::default(),
+                message: String::new(),
             },
         };
         let s = fold_one(model, &failed).unwrap();
@@ -326,6 +328,7 @@ mod tests {
                 },
                 hook: None,
                 usage: crate::Usage::default(),
+                message: String::new(),
             },
         };
         let s = fold_one(model, &failed).unwrap();

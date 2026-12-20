@@ -74,7 +74,8 @@ pub struct RunState {
     /// Same `(child, end_seq)` already handed off. A later `ChildCompleted` does not re-enter `undelivered`.
     pub delivered: Vec<Completion>,
     pub stop: Option<StopReason>,
-    /// The `RunStopping` detail: why the run stopped, in the stopper's words.
+    /// Why the run stopped: the `RunStopping` detail, a given-up model call's
+    /// message, or a guardrail's block reason.
     pub stop_detail: Option<String>,
     pub usage: Usage,
     pub repairs: u32,
@@ -264,6 +265,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             recovery,
             class,
             usage,
+            message,
             ..
         } => {
             s.usage = s.usage.add(usage);
@@ -275,6 +277,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     s.model_override = None;
                     s.fallback_index = None;
                     s.stop = Some(StopReason::Failed);
+                    s.stop_detail = (!message.is_empty()).then(|| message.clone());
                     s.calls.clear();
                     s.waits.clear();
                     State::Closing
@@ -433,7 +436,10 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
         Event::OutputChecked { verdict, .. } => {
             s.stop = match verdict {
                 Verdict::Accept => Some(StopReason::Completed),
-                Verdict::Block { .. } => Some(StopReason::Guardrail),
+                Verdict::Block { reason } => {
+                    s.stop_detail = Some(reason.clone());
+                    Some(StopReason::Guardrail)
+                }
                 Verdict::Revise { output } => {
                     s.repairs = s.repairs.saturating_add(1);
                     let over = s.repairs > s.pin.as_ref().map_or(0, |p| p.max_repairs);
@@ -448,7 +454,13 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
         Event::RunStopping { reason, detail, .. } => {
             s.stop = Some(*reason);
             s.stop_detail = detail.clone();
-            s.waits.clear();
+            for wait in std::mem::take(&mut s.waits) {
+                if let Wait::UnknownOutcome { call, .. } = wait
+                    && let Some(c) = call_mut(&mut s.calls, &call)
+                {
+                    c.outcome = Some(ToolOutcome::Unknown);
+                }
+            }
             close_batch(&mut s);
             s.pending_model = None;
             s.retry = None;
@@ -611,7 +623,8 @@ fn close_batch(s: &mut RunState) {
             Some(ToolOutcome::Proposed { approval }) => {
                 format!("proposed for approval: {approval}")
             }
-            Some(ToolOutcome::Unknown) | None => "skipped".into(),
+            Some(ToolOutcome::Unknown) => "outcome unknown".into(),
+            None => "skipped".into(),
         };
         s.history.push(Message {
             tool_call_id: Some(c.call.id),
@@ -665,7 +678,7 @@ pub(crate) mod tests {
         let start = |call, effect| Event::ToolStarted { call: CallId::new(call), effect, key: IdemKey::new(call) };
         let resolved = |wait, signal| Event::WaitResolved { wait: WaitId::new(wait), signal };
         let failed = |recovery| Event::ModelFailed { turn: 1, class: ErrorClass::Transient, recovery, hook: None,
-            usage: Usage::default() };
+            usage: Usage::default(), message: String::new() };
         let pin = Pin { schema: 1, instructions: String::new(), model: "m".into(), max_turns: 8,
             max_repairs: 1, max_tokens: None, budget_tokens: None, temperature: None, max_child_depth: None,
             max_children: None, max_repeat_calls: None, max_model_attempts: None, fallback_models: Vec::new(),
@@ -1260,6 +1273,7 @@ pub(crate) mod tests {
                     cached: 0,
                     reasoning: 0,
                 },
+                message: String::new(),
             },
         );
         let with_usage = fold_one(model, &billed).unwrap();

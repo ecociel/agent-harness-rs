@@ -1,5 +1,5 @@
-//! Operator commands: resolve a wait, signal, cancel. And the stop a fired
-//! [`CancelToken`] journals.
+//! Operator commands: resolve a wait, signal, stop, refuse. And the stop a
+//! fired [`CancelToken`] journals.
 
 use super::*;
 
@@ -61,55 +61,49 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         self.continue_run(run, &state, cancel).await
     }
 
-    /// Requests a cancel of a run no one is driving. The next [`Self::run`]
-    /// records `RunEnded`. A driven run is cancelled through its [`CancelToken`].
-    pub async fn cancel(&mut self, run: &RunId) -> Result<RunState, crate::HarnessError> {
-        let mut state = self.load(run).await?;
-        let event = Event::RunStopping {
-            reason: StopReason::Cancelled,
-            hook: None,
-            detail: None,
-        };
-        let key = cancel_key(run);
-        for _ in 0..32 {
-            if !legal(state.state, &event) {
-                return if matches!(
-                    state.state,
-                    crate::State::Done
-                        | crate::State::Stopped
-                        | crate::State::Failed
-                        | crate::State::Closing
-                ) {
-                    Ok(state)
-                } else {
-                    Err(crate::HarnessError::IllegalTransition {
-                        from: state.state,
-                        event: event.kind().as_str(),
-                    })
-                };
-            }
-            let at = self.clock.now();
-            if !still_legal(&state, std::slice::from_ref(&event), at) {
-                return Err(crate::HarnessError::IllegalTransition {
-                    from: state.state,
-                    event: event.kind().as_str(),
-                });
-            }
-            let epoch = state.epoch;
-            match self
-                .write_step(state, Fence::new(epoch), key.clone(), event.clone())
-                .await
-            {
-                Ok(state) => return Ok(state),
-                Err(WriteError::Idempotency(_)) => return self.load(run).await,
-                Err(WriteError::Conflict(s, _) | WriteError::Cancelled(s)) => {
-                    state = *s;
-                    continue;
-                }
-                Err(WriteError::Other(err)) => return Err(err),
-            }
-        }
-        Err(crate::HarnessError::Conflict(state.seq))
+    /// Stops a run no one is driving and ends it, with `reason` and `detail`
+    /// on `RunStopping` and `RunEnded`. Legal once the run has started. A
+    /// call that started and has no result gets `ToolDone` `Unknown`, and
+    /// open waits close. A run already closing ends with its own reason, and
+    /// an ended run comes back unchanged with nothing written. A driven run
+    /// stops through its [`CancelToken`]. A run with an empty journal has
+    /// nothing to stop: [`Self::refuse`] it.
+    pub async fn stop(
+        &mut self,
+        run: &RunId,
+        reason: StopReason,
+        detail: Option<&str>,
+    ) -> Result<RunState, crate::HarnessError> {
+        self.end(run, None, reason, detail).await
+    }
+
+    /// Journals a run that ends before any model call: `RunStarted` from
+    /// `input`, then `RunStopping` and `RunEnded` with `reason` and `detail`.
+    /// A run that has already started is stopped as [`Self::stop`] does.
+    pub async fn refuse(
+        &mut self,
+        input: &Input,
+        reason: StopReason,
+        detail: Option<&str>,
+    ) -> Result<RunState, crate::HarnessError> {
+        self.end(&input.run, Some(input), reason, detail).await
+    }
+
+    async fn end(
+        &mut self,
+        run: &RunId,
+        start: Option<&Input>,
+        reason: StopReason,
+        detail: Option<&str>,
+    ) -> Result<RunState, crate::HarnessError> {
+        let state = self.load(run).await?;
+        let state = self
+            .write_derived(state, None, |state| {
+                stop_batch(state, start, reason, detail)
+            })
+            .await?;
+        self.complete_parent(&state, false).await?;
+        Ok(state)
     }
 
     /// Appends what [`cancel_batch`] derives, then ends or parks like `next`
@@ -117,26 +111,43 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     /// claim fences this, and at the journal's epoch before that.
     pub(super) async fn stop_cancelled(
         &mut self,
-        mut state: RunState,
+        state: RunState,
         epoch: Epoch,
         input: &Input,
         detail: Option<String>,
     ) -> Result<Outcome, crate::HarnessError> {
+        let state = self
+            .write_derived(state, Some(epoch), |state| {
+                Ok(cancel_batch(state, input, detail.as_deref()))
+            })
+            .await?;
+        let parked = !matches!(
+            state.state,
+            crate::State::Done | crate::State::Stopped | crate::State::Failed
+        );
+        self.complete_parent(&state, parked).await?;
+        Ok(if parked {
+            Outcome::Parked(state)
+        } else {
+            Outcome::Done(state)
+        })
+    }
+
+    /// Appends each batch `derive` makes from the folded state until it makes
+    /// none. Writes at `epoch`, or at the journal's epoch when that is lower
+    /// or `epoch` is `None`.
+    async fn write_derived(
+        &mut self,
+        mut state: RunState,
+        epoch: Option<Epoch>,
+        derive: impl Fn(&RunState) -> Result<Vec<Event>, crate::HarnessError>,
+    ) -> Result<RunState, crate::HarnessError> {
         for _ in 0..32 {
-            let batch = cancel_batch(&state, input, detail.as_deref());
+            let batch = derive(&state)?;
             if batch.is_empty() {
-                let parked = !matches!(
-                    state.state,
-                    crate::State::Done | crate::State::Stopped | crate::State::Failed
-                );
-                self.complete_parent(&state, parked).await?;
-                return Ok(if parked {
-                    Outcome::Parked(state)
-                } else {
-                    Outcome::Done(state)
-                });
+                return Ok(state);
             }
-            let fence = Fence::new(epoch.min(state.epoch));
+            let fence = Fence::new(epoch.map_or(state.epoch, |epoch| epoch.min(state.epoch)));
             let key = step_key(&state.id, fence.epoch, state.seq, batch[0].kind());
             state = match self.write_batch_step(state, fence, key, &batch).await {
                 Ok(state) => state,
@@ -147,6 +158,50 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         }
         Err(crate::HarnessError::Conflict(state.seq))
     }
+}
+
+/// The next write of a host stop, from the folded state alone. A started call
+/// without a result gets `ToolDone` `Unknown`, then the run gets
+/// `RunStopping`, then `RunEnded` as any closing run does.
+fn stop_batch(
+    state: &RunState,
+    start: Option<&Input>,
+    reason: StopReason,
+    detail: Option<&str>,
+) -> Result<Vec<Event>, crate::HarnessError> {
+    use crate::State as S;
+    let stopping = Event::RunStopping {
+        reason,
+        hook: None,
+        detail: detail.map(str::to_owned),
+    };
+    Ok(match state.state {
+        S::Done | S::Stopped | S::Failed => Vec::new(),
+        S::Closing => vec![ended(state)],
+        S::Start => match start {
+            Some(input) => vec![started(input), stopping],
+            None => {
+                return Err(crate::HarnessError::IllegalTransition {
+                    from: S::Start,
+                    event: stopping.kind().as_str(),
+                });
+            }
+        },
+        S::Compose | S::Model | S::Gate | S::Tools | S::Verify | S::Suspended => {
+            let mut batch: Vec<Event> = state
+                .calls
+                .iter()
+                .filter(|c| c.started.is_some() && c.outcome.is_none())
+                .map(|c| Event::ToolDone {
+                    call: c.call.id.clone(),
+                    outcome: ToolOutcome::Unknown,
+                    untrusted: false,
+                })
+                .collect();
+            batch.push(stopping);
+            batch
+        }
+    })
 }
 
 /// The next write of a fired token's stop, from the folded state alone, so a
