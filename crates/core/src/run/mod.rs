@@ -433,6 +433,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     turn,
                     reply,
                     usage: response.usage,
+                    finish: response.finish,
                 }
             }
             Err(err) => self

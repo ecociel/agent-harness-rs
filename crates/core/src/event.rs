@@ -339,6 +339,10 @@ impl Signal {
     }
 }
 
+fn finish_is_stop(finish: &crate::model::FinishReason) -> bool {
+    *finish == crate::model::FinishReason::Stop
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -396,6 +400,9 @@ pub enum Event {
         turn: u32,
         reply: crate::model::Message,
         usage: crate::model::Usage,
+        /// Why the provider stopped. Absent in journals written before this field.
+        #[serde(default, skip_serializing_if = "finish_is_stop")]
+        finish: crate::model::FinishReason,
     },
     ModelFailed {
         turn: u32,
@@ -551,9 +558,14 @@ mod tests {
              json!({"kind": "model_started", "turn": 1, "attempt": 0,
                 "request": {"model": "m1", "messages": [hi_json]}})),
             (Event::ModelDone { turn: 1, reply: msg(Role::Assistant, "yo"),
-                usage: Usage { input: 3, output: 1, cached: 0, reasoning: 0 } },
+                usage: Usage { input: 3, output: 1, cached: 0, reasoning: 0 },
+                finish: crate::model::FinishReason::Stop },
              json!({"kind": "model_done", "turn": 1, "reply": {"role": "assistant", "content": "yo"},
                 "usage": {"input": 3, "output": 1}})),
+            (Event::ModelDone { turn: 2, reply: msg(Role::Assistant, "no"),
+                usage: Usage::default(), finish: crate::model::FinishReason::Refusal },
+             json!({"kind": "model_done", "turn": 2, "reply": {"role": "assistant", "content": "no"},
+                "usage": {"input": 0, "output": 0}, "finish": "refusal"})),
             (Event::ModelFailed { turn: 1, class: ErrorClass::RateLimit,
                 recovery: Recovery::Retry { after: Duration::from_millis(1500) }, hook: None,
                 usage: Usage::default() },
@@ -645,6 +657,22 @@ mod tests {
             },
         );
         assert_eq!(serde_json::from_value::<Recorded>(raw).unwrap(), want);
+    }
+
+    #[test]
+    fn model_done_finish_defaults_on_old_journals() {
+        let raw = json!({"schema": SCHEMA_VERSION, "seq": 1, "at": 1_700_000_000_000u64,
+            "kind": "model_done", "turn": 1,
+            "reply": {"role": "assistant", "content": "yo"},
+            "usage": {"input": 1, "output": 1}});
+        let got = serde_json::from_value::<Recorded>(raw).unwrap();
+        assert!(matches!(
+            got.event,
+            Event::ModelDone {
+                finish: crate::model::FinishReason::Stop,
+                ..
+            }
+        ));
     }
 
     #[test]

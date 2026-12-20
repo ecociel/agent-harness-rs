@@ -83,6 +83,7 @@ fn log_events() -> Vec<Event> {
             turn: 1,
             reply: support::message(Role::Assistant, "done"),
             usage: support::tokens(2, 1),
+            finish: ecociel_agent_harness::FinishReason::Stop,
         },
         Event::OutputChecked {
             verdict: Verdict::Accept,
