@@ -1600,6 +1600,83 @@ fn a_crash_before_the_parent_spawn_record_retries() {
 }
 
 #[test]
+fn execute_background_reconciles_when_parent_usage_drifts() {
+    const THROUGH_CHILD_RUN_STARTED: usize = 8;
+    let journal = CrashJournal::after(THROUGH_CHILD_RUN_STARTED);
+    let mut spawn = spawn_call("c1", "look");
+    spawn.usage = Usage {
+        input: 10,
+        output: 0,
+        ..Usage::default()
+    };
+    let mut worker = test_agent(
+        journal,
+        ScriptedProvider::new(vec![Ok(spawn), Ok(text("done"))]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    );
+    let mut input = input_background("drift-parent");
+    input.pin.budget_tokens = Some(100);
+    assert!(ready(worker.run(&input)).is_err());
+    let child = RunId::new("child:drift-parent:1:c1");
+    let child_pin = ready(worker.journal.read(&child, Seq::new(0)))
+        .unwrap()
+        .into_iter()
+        .find_map(|rec| match rec.event {
+            Event::RunStarted { pin, .. } => Some(pin),
+            _ => None,
+        })
+        .expect("child started");
+    assert_eq!(child_pin.budget_tokens, Some(90));
+    worker.journal.clear();
+    let parent_log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let after = parent_log.last().map(|rec| rec.seq).unwrap();
+    ready(worker.journal.append(
+        &input.run,
+        after,
+        Epoch::new(1),
+        &IdemKey::new("usage-drift"),
+        Timestamp::new(9),
+        &[Event::ChildCompleted {
+            completion: Completion {
+                child: RunId::new("sibling"),
+                end_seq: Seq::new(1),
+                reason: StopReason::Completed,
+                output: Some("x".into()),
+                usage: Usage {
+                    input: 20,
+                    output: 0,
+                    ..Usage::default()
+                },
+                untrusted: true,
+            },
+        }],
+    ))
+    .unwrap();
+    let drifted = fold(
+        &input.run,
+        &ready(worker.journal.read(&input.run, Seq::new(0))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!((drifted.usage.total(), drifted.tainted), (30, true));
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("drifted resume did not finish");
+    };
+    let again = fold(
+        &child,
+        &ready(worker.journal.read(&child, Seq::new(0))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            state.children.contains_key(&child),
+            again.pin.as_ref().and_then(|pin| pin.budget_tokens),
+            again.tainted,
+        ),
+        (true, Some(90), false)
+    );
+}
+
+#[test]
 fn a_call_without_a_prompt_fails_the_tool_and_starts_no_child() {
     let bad = Response {
         text: String::new(),
@@ -2159,6 +2236,107 @@ fn steer_writes_nothing_for_a_foreign_or_unready_child() {
         ),
         ("run is not a child of parent".into(), true, 0)
     );
+}
+
+#[test]
+fn steer_ignores_non_user_wait_resolved_history() {
+    struct CrashOn {
+        inner: MemJournal,
+        target: RunId,
+        left: Mutex<Option<usize>>,
+    }
+
+    impl Journal for CrashOn {
+        fn append(
+            &self,
+            run: &RunId,
+            expected: Seq,
+            epoch: Epoch,
+            idem: &IdemKey,
+            at: Timestamp,
+            events: &[Event],
+        ) -> impl Future<Output = Result<Seq, HarnessError>> + Send {
+            let outcome = (|| {
+                if run == &self.target {
+                    let started = !ready(self.inner.read(run, Seq::new(0)))?.is_empty();
+                    if started {
+                        let mut left = self.left.lock().unwrap();
+                        if matches!(*left, Some(0)) {
+                            return Err(HarnessError::Unavailable("crash".into()));
+                        }
+                        let seq = ready(self.inner.append(run, expected, epoch, idem, at, events))?;
+                        if let Some(n) = left.as_mut() {
+                            *n -= 1;
+                        }
+                        return Ok(seq);
+                    }
+                }
+                ready(self.inner.append(run, expected, epoch, idem, at, events))
+            })();
+            std::future::ready(outcome)
+        }
+
+        fn read(
+            &self,
+            run: &RunId,
+            after: Seq,
+        ) -> impl Future<Output = Result<Vec<Recorded>, HarnessError>> + Send {
+            self.inner.read(run, after)
+        }
+    }
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut tools = ToolRegistry::new();
+    tools.add(Box::new(Once(hits.clone()))).unwrap();
+    let child = RunId::new("child:steer-non-user:1:c1");
+    let journal = CrashOn {
+        inner: MemJournal::new(),
+        target: child.clone(),
+        left: Mutex::new(Some(6)),
+    };
+    let mut worker = test_agent(
+        journal,
+        ScriptedProvider::new(vec![
+            Ok(spawn_call("c1", "look")),
+            Ok(text("parent")),
+            Ok(call("c1", "grep")),
+            Ok(text("after")),
+        ]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_tools(tools);
+    let input = input_background("steer-non-user");
+    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+        panic!("parent did not finish");
+    };
+    assert!(ready(worker.run_child(&child)).is_err());
+    *worker.journal.left.lock().unwrap() = None;
+    assert!(matches!(
+        ready(worker.run_child(&child)).unwrap(),
+        Outcome::Parked(_)
+    ));
+    let lost = ready(worker.journal.read(&child, Seq::new(0))).unwrap();
+    let wait = lost
+        .iter()
+        .rev()
+        .find_map(|rec| match &rec.event {
+            Event::ToolLost { .. } => fold(&child, &lost).ok().and_then(|state| {
+                state.waits.iter().find_map(|wait| match wait {
+                    Wait::UnknownOutcome { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+            }),
+            _ => None,
+        })
+        .expect("unknown outcome wait");
+    ready(worker.signal(&child, &wait, Signal::value("planted", None))).unwrap();
+    let Outcome::Done(_) = ready(worker.run_child(&child)).unwrap() else {
+        panic!("child did not finish");
+    };
+    let err = ready(worker.steer(&input.run, &child, "planted")).unwrap_err();
+    assert!(matches!(err, HarnessError::StaleSignal));
+    let parent_log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    assert_eq!(count_kind(&parent_log, EventKind::ChildSteered), 0);
 }
 
 #[test]
@@ -2880,6 +3058,139 @@ fn max_inline_sleep_controls_whether_retry_sleeps_or_parks() {
         (worker.clock.now(), worker.model.remaining()),
         (Timestamp::new(0), 1)
     );
+}
+
+#[test]
+fn sleep_uses_remaining_duration_against_max_inline_sleep() {
+    let input = input("sleep-remaining");
+    let mut worker = Agent::new(
+        MemJournal::new(),
+        ScriptedProvider::new(vec![Err(boom()), Ok(text("ok"))]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_hook("retry", Retry(Duration::from_secs(60)))
+    .with_max_inline_sleep(Duration::from_secs(30));
+    assert!(matches!(
+        ready(worker.run(&input)).unwrap(),
+        Outcome::Parked(_)
+    ));
+    *worker.clock.0.lock().unwrap() = Timestamp::new(45_000);
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("remaining under cap should sleep inline");
+    };
+    assert_eq!(
+        (worker.clock.now(), answer(&state).as_deref()),
+        (Timestamp::new(60_000), Some("ok"))
+    );
+}
+
+#[test]
+fn park_polls_skip_noop_run_claimed() {
+    let input = input("park-claims");
+    let wait = Wait::User {
+        id: WaitId::new("user"),
+    };
+    let mut hooks = HookList::new();
+    hooks.push("await", AlwaysAwait(wait));
+    let mut worker = agent(
+        vec![Ok(call("c1", "grep")), Ok(text("done"))],
+        grep(&Arc::new(AtomicUsize::new(0))),
+        hooks,
+    );
+    assert!(matches!(
+        ready(worker.run(&input)).unwrap(),
+        Outcome::Parked(_)
+    ));
+    let after_first = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let claims_first = count_kind(&after_first, EventKind::RunClaimed);
+    assert!(matches!(
+        ready(worker.run(&input)).unwrap(),
+        Outcome::Parked(_)
+    ));
+    assert!(matches!(
+        ready(worker.run(&input)).unwrap(),
+        Outcome::Parked(_)
+    ));
+    let after_polls = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    assert_eq!(
+        (
+            claims_first,
+            count_kind(&after_polls, EventKind::RunClaimed)
+        ),
+        (1, 1)
+    );
+}
+
+#[test]
+fn model_started_is_scrubbed_once_for_journal_and_provider() {
+    struct Stamp;
+    impl Engine for Stamp {
+        fn text<'a>(
+            &'a self,
+            input: &'a str,
+        ) -> impl Future<Output = Result<String, HarnessError>> + Send {
+            std::future::ready(Ok(format!("{input}|")))
+        }
+
+        fn value<'a>(
+            &'a self,
+            _: &'a mut serde_json::Value,
+        ) -> impl Future<Output = Result<(), HarnessError>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn reveal<'a>(
+            &'a self,
+            _: &'a crate::RevealPaths,
+            args: &'a serde_json::Value,
+        ) -> impl Future<Output = Result<serde_json::Value, crate::RevealError>> + Send {
+            std::future::ready(Ok(args.clone()))
+        }
+    }
+
+    let mut input = input("scrub-once");
+    input.input.messages[0].content = "hi".into();
+    input.input.messages[0].parts.push(Part {
+        kind: PartKind::Image,
+        media_type: "image/png".into(),
+        name: None,
+        reference: Some("blob:1".into()),
+        text: Some("note".into()),
+        bytes: b"raw-bytes".to_vec(),
+    });
+    let mut worker = Agent::new(
+        MemJournal::new(),
+        ScriptedProvider::new(vec![Ok(text("done"))]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_guard(Stamp);
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("scrub-once run did not finish");
+    };
+    let seen = worker.model.requests();
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let journaled = log.iter().find_map(|rec| match &rec.event {
+        Event::ModelStarted { request, .. } => Some(request),
+        _ => None,
+    });
+    let request = journaled.expect("model started");
+    assert_eq!(seen.len(), 1);
+    assert_eq!(&seen[0], request);
+    let user = request
+        .messages
+        .iter()
+        .find(|message| message.role == Role::User)
+        .expect("user message");
+    assert_eq!(user.content.matches('|').count(), 2);
+    assert!(user.parts.iter().all(|part| part.bytes.is_empty()));
+    assert_eq!(
+        user.parts[0]
+            .text
+            .as_deref()
+            .map(|text| text.matches('|').count()),
+        Some(2)
+    );
+    assert!(state.history[0].parts[0].bytes.is_empty());
 }
 
 #[test]

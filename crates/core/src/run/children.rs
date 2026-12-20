@@ -202,10 +202,28 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             return Ok(id);
         }
         let logged = self.journal.read(child, Seq::new(0)).await?;
+        let user_waits: std::collections::BTreeSet<WaitId> = logged
+            .iter()
+            .filter_map(|rec| match &rec.event {
+                Event::ToolGated {
+                    decision:
+                        Decision::Await {
+                            wait: Wait::User { id },
+                        },
+                    ..
+                } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
         logged
             .iter()
+            .rev()
             .find_map(|rec| match &rec.event {
-                Event::WaitResolved { wait, signal: prev } if prev == &signal => Some(wait.clone()),
+                Event::WaitResolved { wait, signal: prev }
+                    if prev == &signal && user_waits.contains(wait) =>
+                {
+                    Some(wait.clone())
+                }
                 _ => None,
             })
             .ok_or(crate::HarnessError::StaleSignal)
@@ -339,7 +357,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             effect: Effect::Idempotent,
             key: key.clone(),
         };
-        let child_pin = ChildPin {
+        let mut child_pin = ChildPin {
             pin: narrow_pin(&pin, state.usage.total(), &child_limits(&call.arguments)),
             tainted: state.tainted,
         };
@@ -354,7 +372,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             .last()
             .map(|rec| rec.seq)
             .unwrap_or(Seq::new(0));
-        let Started { child, spawned } = start_child(
+        let Started { child, spawned } = match start_child(
             &self.journal,
             &state.id,
             id,
@@ -364,7 +382,14 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             self.clock.now(),
         )
         .await
-        .map_err(WriteError::Other)?;
+        {
+            Ok(started) => started,
+            Err(crate::HarnessError::Idempotency) => self
+                .reconcile_background(&state.id, &child_run, id, turn, &task, &mut child_pin)
+                .await
+                .map_err(WriteError::Other)?,
+            Err(err) => return Err(WriteError::Other(err)),
+        };
         let fresh = self
             .journal
             .read(&child, after)
@@ -382,6 +407,50 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         };
         self.write_batch_step(state, epoch, key, &[spawned, done])
             .await
+    }
+
+    async fn reconcile_background(
+        &self,
+        parent: &RunId,
+        child: &RunId,
+        call: &CallId,
+        turn: u32,
+        task: &ChildTask,
+        child_pin: &mut ChildPin,
+    ) -> Result<Started, crate::HarnessError> {
+        let log = self.journal.read(child, Seq::new(0)).await?;
+        let Some(rec) = log.first() else {
+            return Err(crate::HarnessError::Idempotency);
+        };
+        let Event::RunStarted {
+            input,
+            pin,
+            parent: Some(link),
+            tainted,
+        } = &rec.event
+        else {
+            return Err(crate::HarnessError::Idempotency);
+        };
+        if &link.run != parent {
+            return Err(crate::HarnessError::Idempotency);
+        }
+        let prompt_ok = input
+            .messages
+            .first()
+            .is_some_and(|message| message.content == task.prompt);
+        if !prompt_ok {
+            return Err(crate::HarnessError::Idempotency);
+        }
+        child_pin.pin = pin.clone();
+        child_pin.tainted = *tainted;
+        Ok(Started {
+            child: child.clone(),
+            spawned: Event::ChildSpawned {
+                child: child.clone(),
+                key: ChildKey::new(format!("{turn}:{}", call.as_str())),
+                task: task.clone(),
+            },
+        })
     }
 
     pub(super) async fn child_cap(
