@@ -3625,18 +3625,21 @@ fn model_and_tool_observers_receive_context_and_meta() {
             turn: 1,
             attempt: 0,
             meta: want_meta.clone(),
+            deltas: Default::default(),
         },
         ModelContext {
             run: Some(RunId::new("obs-run")),
             turn: 1,
             attempt: 1,
             meta: want_meta.clone(),
+            deltas: Default::default(),
         },
         ModelContext {
             run: Some(RunId::new("obs-run")),
             turn: 2,
             attempt: 0,
             meta: want_meta,
+            deltas: Default::default(),
         },
     ];
     assert_eq!(
@@ -4088,4 +4091,335 @@ fn a_usage_race_before_model_started_exhausts_the_budget() {
         ),
         (Some(StopReason::BudgetExhausted), 10, false, 0)
     );
+}
+
+type Lines = Arc<Mutex<Vec<String>>>;
+
+/// Logs each journaled event kind into the same list as [`delta_lines`].
+struct KindLines(Lines);
+
+impl EventSink for KindLines {
+    fn emit<'a>(&'a mut self, recorded: &'a Recorded) -> crate::SinkFuture<'a> {
+        Box::pin(async move {
+            let kind = format!("{:?}", recorded.event.kind());
+            self.0.lock().unwrap().push(kind);
+            Ok(())
+        })
+    }
+}
+
+/// Logs each delta as `run:turn:attempt:text`.
+fn delta_lines(lines: &Lines) -> impl crate::DeltaSink + 'static {
+    let lines = lines.clone();
+    move |delta: crate::Delta| {
+        let crate::DeltaKind::Text(text) = delta.kind;
+        lines.lock().unwrap().push(format!(
+            "{}:{}:{}:{text}",
+            delta.run, delta.turn, delta.attempt
+        ));
+    }
+}
+
+fn streaming_agent(
+    replies: Vec<Result<Response, ModelError>>,
+    deltas: Vec<Vec<&str>>,
+    mut hooks: HookList,
+) -> TestAgent {
+    hooks.push_fallback("allow_all", AllowAll);
+    Agent::new(
+        MemJournal::new(),
+        ScriptedProvider::new(replies).with_deltas(deltas),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_hooks(hooks)
+}
+
+fn retry_now() -> HookList {
+    let mut hooks = HookList::new();
+    hooks.push("retry", Retry(Duration::ZERO));
+    hooks
+}
+
+fn journal_of<J: Journal, M, C, W, G>(worker: &Agent<J, M, C, W, G>, run: &RunId) -> Vec<Recorded> {
+    ready(worker.journal.read(run, Seq::new(0))).unwrap()
+}
+
+#[test]
+fn streamed_text_reaches_the_delta_sink_in_order_before_model_done() {
+    let input = input("stream");
+    let lines = Lines::default();
+    let mut worker = streaming_agent(
+        vec![Ok(text("Hello world"))],
+        vec![vec!["Hel", "lo ", "world"]],
+        HookList::new(),
+    )
+    .with_sink(KindLines(lines.clone()))
+    .with_delta_sink(delta_lines(&lines));
+    let Outcome::Done(_) = ready(assert_send(worker.run(&input))).unwrap() else {
+        panic!("streamed run did not finish");
+    };
+    let lines = lines.lock().unwrap().clone();
+    let at = lines
+        .iter()
+        .position(|line| line == "ModelStarted")
+        .unwrap();
+    assert_eq!(
+        lines[at..at + 5],
+        [
+            "ModelStarted",
+            "stream:1:0:Hel",
+            "stream:1:0:lo ",
+            "stream:1:0:world",
+            "ModelDone"
+        ]
+    );
+
+    let mut plain = agent(
+        vec![Ok(text("Hello world"))],
+        ToolRegistry::new(),
+        HookList::new(),
+    );
+    ready(plain.run(&input)).unwrap();
+    assert_eq!(
+        journal_of(&worker, &input.run),
+        journal_of(&plain, &input.run)
+    );
+}
+
+#[test]
+fn a_retried_attempt_streams_under_its_new_attempt_number() {
+    let input = input("retry");
+    let lines = Lines::default();
+    let mut worker = streaming_agent(
+        vec![Err(boom()), Ok(text("done"))],
+        vec![vec!["par", "tial"], vec!["do", "ne"]],
+        retry_now(),
+    )
+    .with_delta_sink(delta_lines(&lines));
+    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+        panic!("retried run did not finish");
+    };
+    assert_eq!(
+        *lines.lock().unwrap(),
+        [
+            "retry:1:0:par",
+            "retry:1:0:tial",
+            "retry:1:1:do",
+            "retry:1:1:ne"
+        ]
+    );
+}
+
+#[test]
+fn a_panicking_delta_sink_loses_the_rest_of_that_call_and_not_the_run() {
+    let input = input("panic");
+    let seen = Lines::default();
+    let sink = {
+        let seen = seen.clone();
+        move |delta: crate::Delta| {
+            let crate::DeltaKind::Text(text) = delta.kind;
+            seen.lock().unwrap().push(text.clone());
+            assert!(!text.starts_with('!'), "sink down");
+        }
+    };
+    let script = || {
+        (
+            vec![Err(boom()), Ok(text("done"))],
+            vec![vec!["!a", "b"], vec!["c"]],
+        )
+    };
+    let (replies, deltas) = script();
+    let mut worker = streaming_agent(replies, deltas, retry_now()).with_delta_sink(sink);
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("run with a panicking sink did not finish");
+    };
+    assert_eq!(answer(&state).as_deref(), Some("done"));
+    assert_eq!(*seen.lock().unwrap(), ["!a", "c"]);
+
+    let (replies, deltas) = script();
+    let mut plain = streaming_agent(replies, deltas, retry_now());
+    ready(plain.run(&input)).unwrap();
+    assert_eq!(
+        journal_of(&worker, &input.run),
+        journal_of(&plain, &input.run)
+    );
+}
+
+/// Upper-cases text. Its stream fails on a piece with `!` and ends with `END`.
+struct Shout {
+    streams: bool,
+}
+
+struct ShoutStream;
+
+impl crate::TextStream for ShoutStream {
+    fn push(&mut self, text: &str) -> Result<String, HarnessError> {
+        if text.contains('!') {
+            return Err(HarnessError::Redaction);
+        }
+        Ok(text.to_uppercase())
+    }
+
+    fn finish(&mut self) -> Result<String, HarnessError> {
+        Ok("END".into())
+    }
+}
+
+impl Engine for Shout {
+    fn text<'a>(
+        &'a self,
+        input: &'a str,
+    ) -> impl Future<Output = Result<String, HarnessError>> + Send {
+        std::future::ready(Ok(input.to_uppercase()))
+    }
+
+    fn value<'a>(
+        &'a self,
+        _: &'a mut serde_json::Value,
+    ) -> impl Future<Output = Result<(), HarnessError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn reveal<'a>(
+        &'a self,
+        _: &'a crate::RevealPaths,
+        args: &'a serde_json::Value,
+    ) -> impl Future<Output = Result<serde_json::Value, crate::RevealError>> + Send {
+        std::future::ready(Ok(args.clone()))
+    }
+
+    fn stream(&self) -> Option<Box<dyn crate::TextStream>> {
+        self.streams
+            .then(|| Box::new(ShoutStream) as Box<dyn crate::TextStream>)
+    }
+}
+
+#[test]
+fn deltas_pass_the_guard_and_a_guard_error_withholds_the_rest_of_the_call() {
+    let input = input("guard");
+    let lines = Lines::default();
+    let mut worker = streaming_agent(
+        vec![Err(boom()), Ok(text("done"))],
+        vec![vec!["a", "!b", "c"], vec!["d"]],
+        retry_now(),
+    )
+    .with_guard(Shout { streams: true })
+    .with_delta_sink(delta_lines(&lines));
+    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+        panic!("guarded run did not finish");
+    };
+    assert_eq!(
+        *lines.lock().unwrap(),
+        ["guard:1:0:A", "guard:1:1:D", "guard:1:1:END"]
+    );
+}
+
+#[test]
+fn text_goes_nowhere_after_the_call_or_without_a_sink_or_a_streaming_guard() {
+    let input = input("quiet");
+    let lines = Lines::default();
+    let mut worker = streaming_agent(vec![Ok(text("done"))], vec![vec!["done"]], HookList::new())
+        .with_delta_sink(delta_lines(&lines));
+    ready(worker.run(&input)).unwrap();
+    let ctx = worker.model.contexts().remove(0);
+    assert!(ctx.deltas.is_active());
+    ctx.deltas.text("late");
+    assert_eq!(*lines.lock().unwrap(), ["quiet:1:0:done"]);
+
+    let mut no_sink = streaming_agent(vec![Ok(text("done"))], vec![vec!["done"]], HookList::new());
+    ready(no_sink.run(&input)).unwrap();
+    assert!(!no_sink.model.contexts()[0].deltas.is_active());
+
+    let lines = Lines::default();
+    let mut no_stream =
+        streaming_agent(vec![Ok(text("done"))], vec![vec!["done"]], HookList::new())
+            .with_guard(Shout { streams: false })
+            .with_delta_sink(delta_lines(&lines));
+    ready(no_stream.run(&input)).unwrap();
+    assert!(!no_stream.model.contexts()[0].deltas.is_active());
+    assert!(lines.lock().unwrap().is_empty());
+}
+
+/// Turns `@@` into `Ada` and holds a trailing `@`, as a pseudonym reveal holds
+/// a token that may continue in the next piece.
+#[derive(Default)]
+struct RevealAt {
+    held: String,
+}
+
+impl crate::TextStream for RevealAt {
+    fn push(&mut self, text: &str) -> Result<String, HarnessError> {
+        let mut all = std::mem::take(&mut self.held) + text;
+        if all.ends_with('@') && !all.ends_with("@@") {
+            all.pop();
+            self.held.push('@');
+        }
+        Ok(all.replace("@@", "Ada"))
+    }
+
+    fn finish(&mut self) -> Result<String, HarnessError> {
+        Ok(std::mem::take(&mut self.held))
+    }
+}
+
+/// Reveals what its inner provider streams and replies.
+struct Reveal<M>(M);
+
+impl<M: ModelProvider> ModelProvider for Reveal<M> {
+    async fn complete(&self, ctx: &ModelContext, req: Request) -> Result<Response, ModelError> {
+        let inner = ModelContext {
+            deltas: ctx.deltas.wrap(RevealAt::default()),
+            ..ctx.clone()
+        };
+        let result = self.0.complete(&inner, req).await;
+        inner.deltas.close();
+        result.map(|mut reply| {
+            reply.text = reply.text.replace("@@", "Ada");
+            reply
+        })
+    }
+}
+
+#[test]
+fn a_wrapping_provider_rewrites_what_its_inner_provider_streams() {
+    let input = input("wrap");
+    let inner = || {
+        ScriptedProvider::new(vec![Ok(text("hi @@ and @"))])
+            .with_deltas(vec![vec!["hi @", "@ and @"]])
+    };
+    let lines = Lines::default();
+    let mut worker = test_agent(
+        MemJournal::new(),
+        Reveal(inner()),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_sink(KindLines(lines.clone()))
+    .with_delta_sink(delta_lines(&lines));
+    let Outcome::Done(state) = ready(assert_send(worker.run(&input))).unwrap() else {
+        panic!("wrapped run did not finish");
+    };
+    let lines = lines.lock().unwrap().clone();
+    let at = lines
+        .iter()
+        .position(|line| line == "ModelStarted")
+        .unwrap();
+    assert_eq!(
+        lines[at..at + 5],
+        [
+            "ModelStarted",
+            "wrap:1:0:hi ",
+            "wrap:1:0:Ada and ",
+            "wrap:1:0:@",
+            "ModelDone"
+        ]
+    );
+    assert_eq!(answer(&state).as_deref(), Some("hi Ada and @"));
+
+    let mut quiet = test_agent(
+        MemJournal::new(),
+        Reveal(inner()),
+        Manual(Mutex::new(Timestamp::new(0))),
+    );
+    ready(quiet.run(&input)).unwrap();
+    assert!(!quiet.model.0.contexts()[0].deltas.is_active());
 }

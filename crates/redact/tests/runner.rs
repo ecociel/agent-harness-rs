@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex};
 use ecociel_agent_core::testing::ScriptedProvider;
 use ecociel_agent_core::tool::ToolSpec;
 use ecociel_agent_core::{
-    Agent, CallId, Clock, Effect, Engine, Epoch, Event, FinishReason, Gate, HarnessError,
-    HookFuture, HookList, Hooks, IdemKey, Input, Journal, MemJournal, Message, ModelContext,
-    ModelError, ModelObserve, NoopWaker, Outcome, Part, PartKind, Pin, Recorded, Request, Response,
-    RevealPaths, Risk, Role, RunId, RunInput, RunState, Seq, Signal, StopReason, Timestamp, Tool,
-    ToolCall, ToolCallMeta, ToolError, ToolObserve, ToolRegistry, Usage, Wait, WaitId, WrapModel,
-    WrapTool, hook_ready,
+    Agent, CallId, Clock, Delta, DeltaKind, Effect, Engine, Epoch, Event, FinishReason, Gate,
+    HarnessError, HookFuture, HookList, Hooks, IdemKey, Input, Journal, MemJournal, Message,
+    ModelContext, ModelError, ModelObserve, NoopWaker, Outcome, Part, PartKind, Pin, Recorded,
+    Request, Response, RevealPaths, Risk, Role, RunId, RunInput, RunState, Seq, Signal, StopReason,
+    Timestamp, Tool, ToolCall, ToolCallMeta, ToolError, ToolObserve, ToolRegistry, Usage, Wait,
+    WaitId, WrapModel, WrapTool, hook_ready,
 };
 use ecociel_agent_redact::{MemVault, Pseudonymizer, Rules, TenantKey, Token, Vault, VaultError};
 
@@ -683,4 +683,50 @@ fn rules_scrubs_multimodal_message_and_rejects_unreferenced_part() {
         Err(HarnessError::Redaction)
     ));
     assert_eq!(worker.model().requests().len(), 0);
+}
+
+#[test]
+fn a_secret_split_across_deltas_never_reaches_the_sink_in_clear_text() {
+    let prefix = "note ".repeat(200);
+    let reply = format!("{prefix}{SECRET} done");
+    let mut chunks = vec![prefix.as_str()];
+    chunks.extend(
+        SECRET
+            .as_bytes()
+            .chunks(3)
+            .map(|piece| std::str::from_utf8(piece).unwrap()),
+    );
+    chunks.push(" done");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let seen = seen.clone();
+        move |delta: Delta| {
+            let DeltaKind::Text(text) = delta.kind else {
+                panic!("want text");
+            };
+            seen.lock().unwrap().push(text);
+        }
+    };
+    let input = input("stream-rules");
+    let mut worker = Agent::new(
+        MemJournal::new(),
+        ScriptedProvider::new(vec![Ok(text(&reply))]).with_deltas(vec![chunks]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_guard(Rules::new())
+    .with_delta_sink(sink);
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("run did not finish");
+    };
+
+    let seen = seen.lock().unwrap();
+    assert!(seen.len() > 1, "nothing was released before the call ended");
+    let mut shown = String::new();
+    for delta in seen.iter() {
+        shown.push_str(delta);
+        assert!(!leaked(&shown), "{shown}");
+    }
+    let journaled = &state.history.last().unwrap().content;
+    assert_eq!(&shown, journaled);
+    assert_eq!(shown, Rules::new().redact(&reply).unwrap().text);
 }

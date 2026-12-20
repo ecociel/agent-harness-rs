@@ -724,6 +724,7 @@ fn sliding_compactor_custom_prompt_keep_and_prefix_runs_end_to_end() {
             turn: 1,
             attempt: 0,
             meta: input.pin.meta,
+            deltas: Default::default(),
         }]
     );
 }

@@ -228,6 +228,18 @@ impl ModelProvider for Script {
     }
 }
 
+/// Streams `chunks` through `ModelContext::deltas`, then replies with all of them.
+pub struct Streamed(pub Vec<&'static str>);
+
+impl ModelProvider for Streamed {
+    async fn complete(&self, ctx: &ModelContext, _req: Request) -> Result<Response, ModelError> {
+        for chunk in &self.0 {
+            ctx.deltas.text(chunk);
+        }
+        Ok(reply(&self.0.concat()))
+    }
+}
+
 pub fn bare_agent<M>(
     model: M,
     tools: ToolRegistry,

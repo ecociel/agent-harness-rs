@@ -1,7 +1,7 @@
 # Examples
 
 All 15 examples compile against the root facade crate and run with no API key.
-`examples/support` holds shared clocks, poll helpers, a parking executor, and scripted models.
+`examples/support` holds shared clocks, poll helpers, a parking executor, and scripted models, one of which streams its reply.
 
 ## Core with no default features
 
@@ -25,7 +25,7 @@ Run these examples with `--no-default-features --features policies`.
 
 Run these examples with `--no-default-features --features redact`.
 
-- [`redaction`](redaction.rs) runs universal `Rules`, opt-in Swiss rules, fuzzy `Finders`, streaming `Ring`, and `Agent::with_guard`. `cargo run --no-default-features --features redact --example redaction`
+- [`redaction`](redaction.rs) runs universal `Rules`, opt-in Swiss rules, fuzzy `Finders`, and `Agent::with_guard`, and streams redacted reply text to `Agent::with_delta_sink`. `cargo run --no-default-features --features redact --example redaction`
 - [`pseudonym`](pseudonym.rs) mints stable PII tokens with `Pseudonymizer` and `MemVault`, reveals text, and reveals declared `RevealPaths` to a tool. `cargo run --no-default-features --features redact --example pseudonym`
 
 ## Integrations, testing, and eval

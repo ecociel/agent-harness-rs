@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod compact;
+mod delta;
 mod error;
 mod event;
 mod fold;
@@ -22,6 +23,7 @@ mod wake;
 mod wrap;
 
 pub use compact::{CompactionPlan, Compactor, NoCompact};
+pub use delta::{Delta, DeltaKind, DeltaSink, Deltas};
 pub use error::{HarnessError, RevealError};
 pub use event::{
     ChildTask, Completion, Decision, Event, HistoryEdit, ParentRef, Pin, Recorded, Recovery,
@@ -43,7 +45,7 @@ pub use model::{
 };
 pub use next::{Step, next};
 pub use run::{Agent, Clock, Input, Outcome, START_BACKGROUND};
-pub use scrub::{Engine, NoopEngine};
+pub use scrub::{Engine, NoopEngine, TextStream};
 pub use sink::{EventSink, SinkFuture, observe};
 pub use state::{EDGES, EventKind, State, legal};
 #[cfg(any(test, feature = "testing"))]

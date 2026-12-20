@@ -23,10 +23,13 @@
 //! with no claim.
 //!
 //! [`crate::Engine`] redacts payloads before append and before the model call.
+//! With a delta sink set, text a provider streams passes through the guard's
+//! [`crate::TextStream`] to the sink while the call runs.
 
 use std::borrow::Cow;
 use std::future::Future;
 use std::pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
@@ -36,11 +39,11 @@ use crate::scrub::{self, Engine, NoopEngine};
 use crate::tool::{Effect, Risk, ToolSpec};
 use crate::wake::{NoopWaker, Waker};
 use crate::{
-    CallId, ChildTask, CompactionPlan, Completion, Decision, Epoch, Event, EventKind, EventSink,
-    HookList, Hooks, IdemKey, Journal, Message, ModelContext, ModelProvider, NoCompact, Pin,
-    Recorded, Request, Role, RunId, RunInput, RunMeta, RunState, Seq, Signal, Started, Step,
-    StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Verdict, Wait, WaitId, fold,
-    fold_one, legal, next, observe, start_child,
+    CallId, ChildTask, CompactionPlan, Completion, Decision, DeltaSink, Deltas, Epoch, Event,
+    EventKind, EventSink, HookList, Hooks, IdemKey, Journal, Message, ModelContext, ModelProvider,
+    NoCompact, Pin, Recorded, Request, Role, RunId, RunInput, RunMeta, RunState, Seq, Signal,
+    Started, Step, StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Verdict, Wait,
+    WaitId, fold, fold_one, legal, next, observe, start_child,
 };
 
 /// Builtin that starts a durable child. Enabled when `Pin.tools` has this key.
@@ -77,6 +80,7 @@ pub struct Agent<J, M, C, W = NoopWaker, G = NoopEngine> {
     clock: C,
     waker: W,
     sinks: Vec<Box<dyn EventSink>>,
+    delta_sink: Option<Arc<dyn DeltaSink>>,
     guard: G,
     compactor: Box<dyn crate::Compactor>,
     max_inline_sleep: Duration,
@@ -92,6 +96,7 @@ impl<J, M, C> Agent<J, M, C, NoopWaker, NoopEngine> {
             clock,
             waker: NoopWaker,
             sinks: Vec::new(),
+            delta_sink: None,
             guard: NoopEngine,
             compactor: Box::new(NoCompact),
             max_inline_sleep: Duration::from_secs(30),
@@ -149,6 +154,7 @@ impl<J, M, C, W, G> Agent<J, M, C, W, G> {
             clock: self.clock,
             waker,
             sinks: self.sinks,
+            delta_sink: self.delta_sink,
             guard: self.guard,
             compactor: self.compactor,
             max_inline_sleep: self.max_inline_sleep,
@@ -164,6 +170,7 @@ impl<J, M, C, W, G> Agent<J, M, C, W, G> {
             clock: self.clock,
             waker: self.waker,
             sinks: self.sinks,
+            delta_sink: self.delta_sink,
             guard,
             compactor: self.compactor,
             max_inline_sleep: self.max_inline_sleep,
@@ -177,6 +184,12 @@ impl<J, M, C, W, G> Agent<J, M, C, W, G> {
 
     pub fn with_sink(mut self, sink: impl EventSink + 'static) -> Self {
         self.sinks.push(Box::new(sink));
+        self
+    }
+
+    /// Streams reply text to `sink` while each model call runs. See [`crate::Delta`].
+    pub fn with_delta_sink(mut self, sink: impl DeltaSink + 'static) -> Self {
+        self.delta_sink = Some(Arc::new(sink));
         self
     }
 
@@ -427,8 +440,11 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             request: request.clone(),
         };
         let state = self.record_step(state, epoch, started).await?;
-        let ctx = model_context(&state, turn, attempt);
-        let event = match self.model.complete(&ctx, request).await {
+        let mut ctx = model_context(&state, turn, attempt);
+        ctx.deltas = self.deltas(&state, turn, attempt);
+        let result = self.model.complete(&ctx, request).await;
+        ctx.deltas.close();
+        let event = match result {
             Ok(response) => {
                 let mut reply = response.message();
                 self.hooks.after_model(&state, &mut reply).await;
@@ -504,6 +520,16 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         .await
     }
 
+    fn deltas(&self, state: &RunState, turn: u32, attempt: u32) -> Deltas {
+        let Some(sink) = &self.delta_sink else {
+            return Deltas::default();
+        };
+        let Some(stream) = self.guard.stream() else {
+            return Deltas::default();
+        };
+        Deltas::open(sink.clone(), stream, state.id.clone(), turn, attempt)
+    }
+
     fn request(&self, state: &RunState, model: &str) -> Request {
         let mut messages = Vec::new();
         if let Some(pin) = state
@@ -542,6 +568,7 @@ fn model_context(state: &RunState, turn: u32, attempt: u32) -> ModelContext {
             .as_ref()
             .map(|pin| pin.meta.clone())
             .unwrap_or_default(),
+        deltas: Deltas::default(),
     }
 }
 

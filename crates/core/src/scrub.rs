@@ -36,6 +36,25 @@ pub trait Engine: Send + Sync {
         }
         Ok(())
     }
+
+    /// A redactor for one streamed reply, used for [`crate::Delta`]s.
+    ///
+    /// `None`, the default, withholds deltas. The host still sees the redacted
+    /// reply in `ModelDone`.
+    fn stream(&self) -> Option<Box<dyn TextStream>> {
+        None
+    }
+}
+
+/// Rewrites one text that arrives in pieces: a guard's redaction, or a
+/// wrapping provider's rewrite through [`crate::Deltas::wrap`].
+///
+/// `push` returns the text that is ready now and may hold back a tail that
+/// could still become part of a match. `finish` returns the held tail. For a
+/// guard, all output joined must equal [`Engine::text`] on the whole input.
+pub trait TextStream: Send {
+    fn push(&mut self, text: &str) -> Result<String, HarnessError>;
+    fn finish(&mut self) -> Result<String, HarnessError>;
 }
 
 /// Pass-through guard that performs no redaction and accepts unreferenced parts.
@@ -74,6 +93,22 @@ impl Engine for NoopEngine {
 
     fn check_part(&self, _part: &crate::Part) -> Result<(), HarnessError> {
         Ok(())
+    }
+
+    fn stream(&self) -> Option<Box<dyn TextStream>> {
+        Some(Box::new(PassThrough))
+    }
+}
+
+pub(crate) struct PassThrough;
+
+impl TextStream for PassThrough {
+    fn push(&mut self, text: &str) -> Result<String, HarnessError> {
+        Ok(text.to_owned())
+    }
+
+    fn finish(&mut self) -> Result<String, HarnessError> {
+        Ok(String::new())
     }
 }
 

@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{CallId, RunId, RunMeta};
+use crate::{CallId, Deltas, RunId, RunMeta};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -225,16 +225,22 @@ pub struct ModelError {
     pub message: String,
 }
 
-/// Per-call attribution metadata passed alongside a model [`Request`].
+/// Per-call context passed alongside a model [`Request`]: attribution, and
+/// the [`Deltas`] handle a streaming provider pushes reply text into.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelContext {
     pub run: Option<RunId>,
     pub turn: u32,
     pub attempt: u32,
     pub meta: RunMeta,
+    pub deltas: Deltas,
 }
 
 /// A language-model backend. Implementors may write `async fn complete`.
+///
+/// A provider that streams calls `ctx.deltas.text` with each piece of reply
+/// text as it arrives, and still returns the whole reply. One that does not
+/// stream ignores `ctx.deltas`.
 pub trait ModelProvider: Send + Sync {
     fn complete(
         &self,
@@ -502,5 +508,43 @@ mod tests {
             panic!("want a ready error");
         };
         assert_eq!(err.to_string(), "rate_limit: slow down on m");
+    }
+
+    #[test]
+    fn a_provider_streams_into_a_handle_from_fn() {
+        struct Streams;
+        impl ModelProvider for Streams {
+            async fn complete(
+                &self,
+                ctx: &ModelContext,
+                _req: Request,
+            ) -> Result<Response, ModelError> {
+                for piece in ["Hel", "lo"] {
+                    ctx.deltas.text(piece);
+                }
+                Err(ModelError {
+                    class: ErrorClass::Transient,
+                    retry_after: None,
+                    usage: Usage::default(),
+                    message: "cut".into(),
+                })
+            }
+        }
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ctx = ModelContext {
+            deltas: Deltas::from_fn({
+                let seen = seen.clone();
+                move |text| seen.lock().unwrap().push(text.to_owned())
+            }),
+            ..ModelContext::default()
+        };
+        assert!(ctx.deltas.is_active());
+        assert!(!ModelContext::default().deltas.is_active());
+        let req = serde_json::from_value(json!({"model": "m", "messages": []})).unwrap();
+        let fut = std::pin::pin!(Streams.complete(&ctx, req));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(fut.poll(&mut cx).is_ready());
+        assert_eq!(*seen.lock().unwrap(), ["Hel", "lo"]);
     }
 }
