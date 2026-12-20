@@ -36,11 +36,11 @@ use crate::scrub::{self, Engine, NoopEngine};
 use crate::tool::{Effect, Risk, ToolSpec};
 use crate::wake::{NoopWaker, Waker};
 use crate::{
-    CallId, ChildTask, CompactionPlan, Completion, Decision, Epoch, Event, EventKind, EventSink,
-    HookList, Hooks, IdemKey, Journal, Message, ModelContext, ModelProvider, NoCompact, Pin,
-    Recorded, Request, Role, RunId, RunInput, RunMeta, RunState, Seq, Signal, Started, Step,
-    StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Verdict, Wait, WaitId, child_id,
-    fold, fold_one, legal, next, observe, start_child,
+    CallId, ChildTask, CompactionPlan, Completion, Decision, Epoch, ErrorClass, Event, EventKind,
+    EventSink, HookList, Hooks, IdemKey, Journal, Message, ModelContext, ModelProvider, NoCompact,
+    Pin, Recorded, Recovery, Request, Role, RunId, RunInput, RunMeta, RunState, Seq, Signal,
+    Started, Step, StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Usage, Verdict,
+    Wait, WaitId, child_id, fold, fold_one, legal, next, observe, start_child,
 };
 
 /// Builtin that starts a durable child. Enabled when `Pin.tools` has this key.
@@ -464,20 +464,54 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         {
             return Err(WriteError::Other(self.fail_redaction(state, epoch).await));
         }
-        let ctx = model_context(&state, target_turn, 0);
-        let response = match self.compactor.summarize(&ctx, plan.request).await {
-            Ok(response) => response,
-            Err(_) => {
-                return self
-                    .record_step(
-                        state,
-                        epoch,
-                        Event::RunStopping {
-                            reason: StopReason::Failed,
-                            hook: None,
-                        },
+        let max_attempts = state
+            .pin
+            .as_ref()
+            .and_then(|pin| pin.max_model_attempts)
+            .unwrap_or(3);
+        let mut billed = Usage::default();
+        let mut attempts = 0u32;
+        let mut model_override = state.model_override.clone();
+        let mut fallback_index = state.fallback_index;
+        let response = loop {
+            let ctx = model_context(&state, target_turn, attempts);
+            match self.compactor.summarize(&ctx, plan.request.clone()).await {
+                Ok(mut response) => {
+                    response.usage = billed.add(&response.usage);
+                    break response;
+                }
+                Err(err) => {
+                    billed = billed.add(&err.usage);
+                    attempts = attempts.saturating_add(1);
+                    let recovery = compact_recovery(
+                        &self.hooks,
+                        &state,
+                        &err,
+                        attempts,
+                        max_attempts,
+                        model_override.clone(),
+                        fallback_index,
                     )
                     .await;
+                    match recovery {
+                        Recovery::Retry { after } if attempts < max_attempts => {
+                            if !after.is_zero() {
+                                let now = self.clock.now();
+                                let ms = u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
+                                let until = Timestamp::new(now.as_millis().saturating_add(ms));
+                                self.clock.sleep_until(until).await;
+                            }
+                        }
+                        Recovery::Fallback { model, at } => {
+                            plan.request.model = model.clone();
+                            model_override = Some(model);
+                            fallback_index = at;
+                        }
+                        Recovery::Retry { .. } | Recovery::GiveUp => {
+                            return self.fail_compact(state, epoch, billed).await;
+                        }
+                    }
+                }
             }
         };
         let insert = self.compactor.finish(&response);
@@ -499,6 +533,34 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             },
         )
         .await
+    }
+
+    async fn fail_compact(
+        &mut self,
+        state: RunState,
+        epoch: Epoch,
+        usage: Usage,
+    ) -> Result<RunState, WriteError> {
+        let stopping = Event::RunStopping {
+            reason: StopReason::Failed,
+            hook: None,
+        };
+        let key = step_key(&state.id, epoch, state.seq, EventKind::RunStopping);
+        if usage == Usage::default() {
+            return self.write_step(state, epoch, key, stopping).await;
+        }
+        let credit = Event::HistoryEdited {
+            hook: "compact_usage".into(),
+            edit: crate::HistoryEdit {
+                from: 0,
+                to: 0,
+                insert: Vec::new(),
+                source: Some("compact".into()),
+                usage,
+            },
+        };
+        self.write_batch_step(state, epoch, key, &[credit, stopping])
+            .await
     }
 
     fn request(&self, state: &RunState, model: &str) -> Request {
@@ -540,6 +602,37 @@ fn model_context(state: &RunState, turn: u32, attempt: u32) -> ModelContext {
             .map(|pin| pin.meta.clone())
             .unwrap_or_default(),
     }
+}
+
+async fn compact_recovery(
+    hooks: &HookList,
+    state: &RunState,
+    err: &crate::ModelError,
+    attempts: u32,
+    max_attempts: u32,
+    model_override: Option<String>,
+    fallback_index: Option<u32>,
+) -> Recovery {
+    let mut probe = state.clone();
+    probe.model_attempts = attempts;
+    probe.model_override = model_override;
+    probe.fallback_index = fallback_index;
+    probe.compact_now = false;
+    probe.block_through = Some(u32::MAX);
+    match hooks.recover(&probe, err).await {
+        Some(Event::ModelFailed { recovery, .. }) => recovery,
+        _ if compact_retryable(err.class) && attempts < max_attempts => Recovery::Retry {
+            after: err.retry_after.unwrap_or(Duration::ZERO),
+        },
+        _ => Recovery::GiveUp,
+    }
+}
+
+fn compact_retryable(class: ErrorClass) -> bool {
+    matches!(
+        class,
+        ErrorClass::Transient | ErrorClass::RateLimit | ErrorClass::Unknown
+    )
 }
 
 fn due_timer(state: &RunState, now: Timestamp) -> Option<WaitId> {
