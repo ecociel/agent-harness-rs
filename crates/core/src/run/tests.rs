@@ -1111,6 +1111,92 @@ fn a_call_with_unreadable_arguments_fails_unrun_and_the_model_reads_why() {
     assert_eq!(fold(&input.run, &log).unwrap().history, state.history);
 }
 
+fn unreadable_batch() -> Vec<Result<Response, ModelError>> {
+    let bad = |id: &str| ToolCall {
+        id: CallId::new(id),
+        name: "grep".into(),
+        arguments: serde_json::json!("{\"q\": "),
+        invalid: Some(format!("{id}: invalid JSON in tool arguments")),
+    };
+    let mut batch = call("c1", "grep");
+    batch.tool_calls = vec![bad("c1"), bad("c2")];
+    vec![Ok(batch), Ok(text("after"))]
+}
+
+#[test]
+fn a_reply_whose_every_call_is_unreadable_goes_back_to_the_model() {
+    let input = input("run-all-invalid");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let gated = Arc::new(Mutex::new(Vec::new()));
+    let mut hooks = HookList::new();
+    hooks.push("seen", SeenByGate(gated.clone()));
+    let mut worker = agent(unreadable_batch(), grep(&hits), hooks);
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
+        panic!("run did not finish");
+    };
+    assert_eq!(
+        (state.state, state.stop, answer(&state).as_deref()),
+        (State::Done, Some(StopReason::Completed), Some("after"))
+    );
+    assert_eq!(hits.load(Ordering::Relaxed), 0);
+    assert!(gated.lock().unwrap().is_empty());
+    let sent = worker.model.requests();
+    let read: Vec<_> = sent[1]
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .map(|m| (m.tool_call_id.clone().unwrap(), m.content.clone()))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (
+                CallId::new("c1"),
+                "c1: invalid JSON in tool arguments".into()
+            ),
+            (
+                CallId::new("c2"),
+                "c2: invalid JSON in tool arguments".into()
+            ),
+        ]
+    );
+    let log = journal_of(&worker, &input.run);
+    assert_eq!(sent_requests(&log, &input.run), sent);
+    assert_eq!(fold(&input.run, &log).unwrap().history, state.history);
+
+    for k in 0..log.len() {
+        let mut worker = test_agent(
+            CrashJournal::after(k),
+            ScriptedProvider::new(unreadable_batch()),
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_tools(grep(&hits));
+        let mut sent = Vec::new();
+        let end = match ready(worker.run(&input, &CancelToken::new())) {
+            Err(HarnessError::Unavailable(_)) => {
+                let crashed = journal_of(&worker, &input.run);
+                sent.extend(worker.model.requests());
+                worker.journal.clear();
+                worker.model =
+                    ScriptedProvider::new(unreadable_batch()[model_skip(&crashed)..].to_vec());
+                ready(worker.run(&input, &CancelToken::new()))
+            }
+            first => first,
+        };
+        let Ok(Outcome::Done(end)) = end else {
+            panic!("k={k}: {end:?}");
+        };
+        sent.extend(worker.model.requests());
+        assert_eq!(end.history, state.history, "k={k}");
+        assert_eq!(
+            sent_requests(&journal_of(&worker, &input.run), &input.run),
+            sent,
+            "k={k}"
+        );
+    }
+    assert_eq!(hits.load(Ordering::Relaxed), 0);
+}
+
 #[test]
 fn a_killed_run_resumes_to_the_same_history_without_calling_once_twice() {
     let input = input("run-5");
