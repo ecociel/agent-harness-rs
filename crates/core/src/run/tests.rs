@@ -4897,5 +4897,30 @@ fn a_float_in_exponent_form_rebuilds_after_jsonb() {
     assert_eq!(args["small"].as_f64(), Some(1e-7));
 }
 
+/// A [`MemJournal`] that a second worker in the test can append to.
+struct Shared(Arc<MemJournal>);
+
+impl Journal for Shared {
+    fn append(
+        &self,
+        run: &RunId,
+        expected: Seq,
+        epoch: Epoch,
+        idem: &IdemKey,
+        at: Timestamp,
+        events: &[Event],
+    ) -> impl Future<Output = Result<Seq, HarnessError>> + Send {
+        self.0.append(run, expected, epoch, idem, at, events)
+    }
+
+    fn read(
+        &self,
+        run: &RunId,
+        after: Seq,
+    ) -> impl Future<Output = Result<Vec<Recorded>, HarnessError>> + Send {
+        self.0.read(run, after)
+    }
+}
+
 mod cancel;
 mod stop;

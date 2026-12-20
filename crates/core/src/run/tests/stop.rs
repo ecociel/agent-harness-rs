@@ -1,4 +1,5 @@
-use std::task::Context;
+use std::sync::atomic::AtomicBool;
+use std::task::{Context, Poll};
 
 use super::*;
 use crate::{CompactionPlan, Engine};
@@ -30,8 +31,8 @@ impl Engine for Mask {
     }
 }
 
-/// A tool that never returns.
-struct Stuck(ToolSpec);
+/// A tool that returns only once its flag is set.
+struct Stuck(ToolSpec, Arc<AtomicBool>);
 
 impl Tool for Stuck {
     fn spec(&self) -> &ToolSpec {
@@ -44,22 +45,32 @@ impl Tool for Stuck {
         _: &'a IdemKey,
         _: &'a serde_json::Value,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
-        Box::pin(std::future::pending())
+        Box::pin(std::future::poll_fn(|_| {
+            if self.1.load(Ordering::SeqCst) {
+                Poll::Ready(Ok("done".into()))
+            } else {
+                Poll::Pending
+            }
+        }))
     }
 }
 
 fn stuck(effect: Effect) -> ToolRegistry {
+    held(effect, &Arc::new(AtomicBool::new(false)))
+}
+
+fn held(effect: Effect, release: &Arc<AtomicBool>) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     let spec = ToolSpec {
         name: "stuck".into(),
-        description: "never returns".into(),
+        description: "returns once released".into(),
         parameters: None,
         risk: Risk::Write,
         effect,
         reveal: crate::RevealPaths::default(),
         untrusted: false,
     };
-    tools.add(Box::new(Stuck(spec))).unwrap();
+    tools.add(Box::new(Stuck(spec, release.clone()))).unwrap();
     tools
 }
 
@@ -296,6 +307,60 @@ fn stop_settles_the_calls_a_dead_worker_left_open_as_unknown() {
         (state.state, state.waits.len(), tool_replies(&state)),
         (State::Failed, 0, vec![("c1", "outcome unknown")])
     );
+}
+
+#[test]
+fn a_worker_still_driving_a_stopped_run_ends_with_the_stop() {
+    for effect in [Effect::Read, Effect::Once] {
+        let input = input("stopped-under-a-worker");
+        let journal = Arc::new(MemJournal::new());
+        let release = Arc::new(AtomicBool::new(false));
+        let clock = || Manual(Mutex::new(Timestamp::new(0)));
+        let mut worker = test_agent(
+            Shared(journal.clone()),
+            ScriptedProvider::new(vec![Ok(call("c1", "stuck")), Ok(text("after"))]),
+            clock(),
+        )
+        .with_tools(held(effect, &release));
+        let mut host = test_agent(
+            Shared(journal.clone()),
+            ScriptedProvider::new(vec![]),
+            clock(),
+        );
+        let token = CancelToken::new();
+        let mut run = Box::pin(worker.run(&input, &token));
+        let waker = std::task::Waker::noop();
+        assert!(
+            run.as_mut()
+                .poll(&mut Context::from_waker(waker))
+                .is_pending()
+        );
+
+        let detail = "abandoned after 3 takeovers";
+        let stopped = ready(host.stop(&input.run, StopReason::Failed, Some(detail))).unwrap();
+        let log = ready(journal.read(&input.run, Seq::new(0))).unwrap();
+        release.store(true, Ordering::SeqCst);
+        let Poll::Ready(driven) = run.as_mut().poll(&mut Context::from_waker(waker)) else {
+            panic!("{effect:?}: the worker did not finish once its tool returned");
+        };
+
+        let [stopping, ended] = ending(StopReason::Failed, detail);
+        let tail: Vec<Event> = log[log.len() - 3..]
+            .iter()
+            .map(|r| r.event.clone())
+            .collect();
+        assert_eq!(tail, [unknown("c1"), stopping, ended], "{effect:?}");
+        assert_eq!(
+            ready(journal.read(&input.run, Seq::new(0))).unwrap(),
+            log,
+            "{effect:?}: the worker wrote after the stop"
+        );
+        assert_eq!(fold(&input.run, &log).unwrap(), stopped, "{effect:?}");
+        assert!(
+            matches!(driven, Ok(Outcome::Done(ref state)) if *state == stopped),
+            "{effect:?}: {driven:?}"
+        );
+    }
 }
 
 #[test]
