@@ -557,16 +557,26 @@ fn an_approval_granted_before_taint_is_refused_at_execution() {
     let refused = log.iter().any(|rec| {
         matches!(
             &rec.event,
-            Event::ToolDone {
+            Event::ToolGated {
                 call,
-                outcome: ToolOutcome::Failed { message },
+                decision: Decision::Deny { reason },
                 ..
-            } if call.as_str() == "c2" && message == "tainted run"
+            } if call.as_str() == "c2" && reason == "tainted run"
         )
     });
     let started = log
         .iter()
         .any(|rec| matches!(&rec.event, Event::ToolStarted { call, .. } if call.as_str() == "c2"));
+    let failed_done = log.iter().any(|rec| {
+        matches!(
+            &rec.event,
+            Event::ToolDone {
+                call,
+                outcome: ToolOutcome::Failed { .. },
+                ..
+            } if call.as_str() == "c2"
+        )
+    });
     assert_eq!(
         (
             state.tainted,
@@ -574,9 +584,48 @@ fn an_approval_granted_before_taint_is_refused_at_execution() {
             shell_hits.load(Ordering::Relaxed),
             refused,
             started,
+            failed_done,
         ),
-        (true, 1, 0, true, false)
+        (true, 1, 0, true, false, false)
     );
+}
+
+#[test]
+fn model_finish_refusal_and_length_stop_the_run() {
+    for (finish, stop) in [
+        (FinishReason::Refusal, StopReason::Refused),
+        (FinishReason::ContentFilter, StopReason::Refused),
+        (FinishReason::Length, StopReason::Truncated),
+    ] {
+        let run = format!("finish-{finish:?}");
+        let mut worker = test_agent(
+            MemJournal::new(),
+            ScriptedProvider::new(vec![Ok(Response {
+                text: "cut".into(),
+                tool_calls: vec![],
+                finish,
+                usage: Usage::default(),
+                opaque: None,
+                source: None,
+            })]),
+            Manual(Mutex::new(Timestamp::new(0))),
+        );
+        let Outcome::Done(state) = ready(worker.run(&input(&run))).unwrap() else {
+            panic!("{finish:?} run did not finish");
+        };
+        let log = ready(worker.journal.read(&RunId::new(&run), Seq::new(0))).unwrap();
+        let recorded = log.iter().any(|rec| {
+            matches!(
+                &rec.event,
+                Event::ModelDone { finish: got, .. } if *got == finish
+            )
+        });
+        assert_eq!(
+            (state.state, state.stop, recorded),
+            (State::Stopped, Some(stop), true),
+            "{finish:?}"
+        );
+    }
 }
 
 #[test]
@@ -4000,10 +4049,10 @@ fn a_taint_race_before_tool_started_does_not_start_the_tool() {
     let refused = log.iter().any(|rec| {
         matches!(
             &rec.event,
-            Event::ToolDone {
-                outcome: ToolOutcome::Failed { message },
+            Event::ToolGated {
+                decision: Decision::Deny { reason },
                 ..
-            } if message == "tainted run"
+            } if reason == "tainted run"
         )
     });
     assert_eq!(
