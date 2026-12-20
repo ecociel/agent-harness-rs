@@ -150,12 +150,35 @@ pub struct Tag {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Wait {
-    Approval { id: WaitId, call: CallId },
-    Connector { id: WaitId, call: CallId },
-    User { id: WaitId },
-    Timer { id: WaitId, until: Timestamp },
-    UnknownOutcome { id: WaitId, call: CallId },
-    Child { id: WaitId, child: RunId },
+    Approval {
+        id: WaitId,
+        call: CallId,
+    },
+    Connector {
+        id: WaitId,
+        call: CallId,
+    },
+    User {
+        id: WaitId,
+    },
+    Timer {
+        id: WaitId,
+        until: Timestamp,
+        #[serde(default = "empty_call")]
+        call: CallId,
+    },
+    UnknownOutcome {
+        id: WaitId,
+        call: CallId,
+    },
+    Child {
+        id: WaitId,
+        child: RunId,
+    },
+}
+
+fn empty_call() -> CallId {
+    CallId::new("")
 }
 
 impl Wait {
@@ -599,6 +622,7 @@ mod tests {
         let timer = Wait::Timer {
             id: WaitId::new("t1"),
             until: Timestamp::new(5),
+            call: CallId::new("c1"),
         };
         assert_eq!(approval.id(), &WaitId::new("w1"));
         assert_eq!(timer.id(), &WaitId::new("t1"));

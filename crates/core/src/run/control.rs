@@ -11,6 +11,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         signal: Signal,
     ) -> Result<RunState, crate::HarnessError> {
         let state = self.load(run).await?;
+        if state.state == crate::State::Start {
+            return Err(crate::HarnessError::NoSuchRun);
+        }
         let signal = scrub::scrub_signal(&self.guard, signal).await?;
         let event = Event::WaitResolved {
             wait: wait.clone(),
@@ -62,6 +65,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     /// Requests a cancel. The next [`Self::run`] records `RunEnded`.
     pub async fn cancel(&mut self, run: &RunId) -> Result<RunState, crate::HarnessError> {
         let mut state = self.load(run).await?;
+        if state.state == crate::State::Start {
+            return Err(crate::HarnessError::NoSuchRun);
+        }
         let event = Event::RunStopping {
             reason: StopReason::Cancelled,
             hook: None,
