@@ -531,7 +531,7 @@ mod tests {
             .into_iter()
             .zip(1u64..)
             .map(|(mut ev, seq)| {
-                ev["schema"] = json!(1);
+                ev["schema"] = json!(ecociel_agent_core::SCHEMA_VERSION);
                 ev["seq"] = json!(seq);
                 ev["at"] = json!(0);
                 serde_json::from_value(ev).unwrap()

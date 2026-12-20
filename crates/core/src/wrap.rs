@@ -116,7 +116,17 @@ where
         key: &'a IdemKey,
         args: &'a Value,
     ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
-        self.inner.call(call, key, args)
+        Box::pin(async move {
+            let meta = ToolCallMeta {
+                name: &self.inner.spec().name,
+                call,
+                key,
+            };
+            self.observe.before(meta, args).await;
+            let result = self.inner.call(call, key, args).await;
+            self.observe.after(meta, &result).await;
+            result
+        })
     }
 
     fn execute<'a>(
@@ -248,5 +258,61 @@ mod tests {
             *log.0.lock().unwrap(),
             ["before:r1:m", "complete:turn=2", "after:attempt=1"]
         );
+    }
+
+    struct Leaf<'a> {
+        spec: crate::tool::ToolSpec,
+        log: &'a Log,
+    }
+
+    impl Tool for Leaf<'_> {
+        fn spec(&self) -> &crate::tool::ToolSpec {
+            &self.spec
+        }
+
+        fn call<'a>(
+            &'a self,
+            _: &'a CallId,
+            _: &'a IdemKey,
+            _: &'a Value,
+        ) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+            self.log.push("leaf");
+            Box::pin(std::future::ready(Ok("ok".into())))
+        }
+    }
+
+    struct ToolLog<'a>(&'a Log);
+
+    impl ToolObserve for ToolLog<'_> {
+        async fn before(&self, meta: ToolCallMeta<'_>, _: &Value) {
+            self.0.push(format!("before:{}", meta.name));
+        }
+
+        async fn after(&self, _: ToolCallMeta<'_>, result: &Result<String, ToolError>) {
+            self.0.push(format!("after:{}", result.as_ref().unwrap()));
+        }
+    }
+
+    #[test]
+    fn wrap_tool_call_runs_the_observer() {
+        let log = Log(Mutex::new(Vec::new()));
+        let leaf = Leaf {
+            spec: crate::tool::ToolSpec {
+                name: "ping".into(),
+                description: "p".into(),
+                parameters: None,
+                risk: crate::Risk::Read,
+                effect: crate::Effect::Read,
+                reveal: crate::RevealPaths::default(),
+                untrusted: false,
+            },
+            log: &log,
+        };
+        let wrapped = WrapTool::new(leaf, ToolLog(&log));
+        let call = CallId::new("c1");
+        let key = IdemKey::new("k1");
+        let args = serde_json::json!({});
+        assert_eq!(block(wrapped.call(&call, &key, &args)).unwrap(), "ok");
+        assert_eq!(*log.0.lock().unwrap(), ["before:ping", "leaf", "after:ok"]);
     }
 }

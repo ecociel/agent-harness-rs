@@ -682,6 +682,90 @@ fn a_recover_hook_beats_the_default() {
 }
 
 #[test]
+fn compact_retries_transient_summarize_errors_and_credits_usage() {
+    let mut input = long_chat("compact-retry", 8);
+    input.pin.max_model_attempts = Some(3);
+    let fail_usage = Usage {
+        input: 5,
+        output: 0,
+        ..Usage::default()
+    };
+    let ok_usage = Usage {
+        input: 2,
+        output: 1,
+        ..Usage::default()
+    };
+    let mut worker = agent(vec![Ok(text("done"))], ToolRegistry::new(), HookList::new())
+        .with_compactor(SlidingCompactor::new(ScriptedProvider::new(vec![
+            Err(ModelError {
+                class: ErrorClass::Transient,
+                retry_after: None,
+                usage: fail_usage,
+                message: "blip".into(),
+            }),
+            Ok(Response {
+                text: "gist".into(),
+                tool_calls: Vec::new(),
+                finish: FinishReason::Stop,
+                usage: ok_usage,
+                opaque: None,
+                source: None,
+            }),
+        ])));
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("compact retry run did not finish");
+    };
+    let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
+    let edit = compact_edit(&log);
+    assert_eq!(
+        (state.stop, state.usage.total(), edit.usage.total()),
+        (Some(StopReason::Completed), 8, 8)
+    );
+    assert!(
+        state.history[0]
+            .content
+            .starts_with("[Summary of the earlier conversation]")
+    );
+}
+
+#[test]
+fn compact_give_up_credits_summarize_usage_then_fails() {
+    let mut input = long_chat("compact-giveup", 8);
+    input.pin.max_model_attempts = Some(1);
+    let fail_usage = Usage {
+        input: 7,
+        output: 1,
+        ..Usage::default()
+    };
+    let mut worker = agent(
+        vec![Ok(text("never"))],
+        ToolRegistry::new(),
+        HookList::new(),
+    )
+    .with_compactor(SlidingCompactor::new(ScriptedProvider::new(vec![Err(
+        ModelError {
+            class: ErrorClass::Transient,
+            retry_after: None,
+            usage: fail_usage,
+            message: "down".into(),
+        },
+    )])));
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("compact give-up run did not finish");
+    };
+    let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
+    assert_eq!(
+        (state.stop, state.usage.total(), worker.model().remaining()),
+        (Some(StopReason::Failed), 8, 1)
+    );
+    assert!(log.iter().any(|rec| matches!(
+        &rec.event,
+        Event::HistoryEdited { hook, edit }
+            if hook == "compact_usage" && edit.usage.total() == 8
+    )));
+}
+
+#[test]
 fn sliding_compactor_custom_prompt_keep_and_prefix_runs_end_to_end() {
     let (n, seen, contexts) = (
         Arc::new(AtomicUsize::new(0)),
