@@ -23,6 +23,8 @@ This workspace includes no database driver, no HTTP client, and no async runtime
 - `RunMeta` pins `owner`, `tenant`, and `tags` on `Pin`, passes them to `ModelContext`, and inherits them into child runs.
 - `ResponseFormat` pins a JSON Schema on `Pin` and forwards it on every `Request`.
 - `Event::ModelDone` journals the provider's `FinishReason`. A `Length` reply ends the run `Truncated` and runs none of its tool calls. A `Refusal` or `ContentFilter` reply ends it `Refused`.
+- A streaming provider pushes reply text with `ctx.deltas.text` while `complete` runs. `Agent::with_delta_sink` hands each piece to the host as a `Delta` with run, turn, and attempt, before `ModelDone` is written. Deltas are not journaled.
+- The guard's `Engine::stream` redacts deltas. `NoopEngine` passes them through, `Rules` holds back a secret split across pieces, and an `Engine` without a stream withholds them.
 - `Event::CompletionDelivered` appends finished child output into a resumed parent's history.
 - Consecutive `Effect::Read` tool calls run concurrently and record `ToolStarted` and `ToolDone` in batch order.
 
@@ -30,7 +32,7 @@ This workspace includes no database driver, no HTTP client, and no async runtime
 
 | Crate | Purpose | Dependencies beyond workspace crates |
 |---|---|---|
-| `ecociel-agent-core` | Pure state machine, `Agent`, `resolve_wait`, async `Hooks`, typed `Resolution` and `Signal`, `RunMeta`, `ResponseFormat`, `CompletionDelivered`, parallel `Effect::Read` batches, IO traits, `MemJournal`, `NoopEngine`, `NoCompact`, and `conformance` | `serde`, `serde_json`, `thiserror` |
+| `ecociel-agent-core` | Pure state machine, `Agent`, `resolve_wait`, streamed `Delta`s, async `Hooks`, typed `Resolution` and `Signal`, `RunMeta`, `ResponseFormat`, `CompletionDelivered`, parallel `Effect::Read` batches, IO traits, `MemJournal`, `NoopEngine`, `NoCompact`, and `conformance` | `serde`, `serde_json`, `thiserror` |
 | `ecociel-agent-policies` | `DefaultRecover`, `SlidingCompactor`, `AllowRegistered`, `DenyTainted`, `RequireApproval`, `ValidateToolArgs`, `ValidateOutputSchema`, `validate_json`, and `default_hooks` | `serde_json` |
 | `ecociel-agent-redact` | Universal and Swiss `Rules`, fuzzy `Finders`, `Pseudonymizer`, streaming `Ring`, `Vault`, and `reveal_text` | `aho-corasick`, `hmac`, `regex`, `serde_json`, `sha2`, `thiserror` |
 | `ecociel-agent-anthropic` | `Anthropic` Messages API provider over a host `Transport` | `base64`, `serde_json` |

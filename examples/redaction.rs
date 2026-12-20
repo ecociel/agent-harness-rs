@@ -1,17 +1,22 @@
-//! Universal rules, opt-in Swiss rules, fuzzy finders, streaming ring, and runner guard.
+//! Universal rules, opt-in Swiss rules, fuzzy finders, runner guard, and streamed deltas.
 //!
 //! `Rules::new` redacts universal credentials and PII while leaving regional formats untouched.
 //! `with_swiss` enables Swiss AHV numbers, Swiss phone numbers, and German `passwort`.
-//! `Finders` matches caller terms with typo tolerance, and `Ring` redacts across streaming chunk boundaries.
+//! `Finders` matches caller terms with typo tolerance.
 //! Wiring `Rules` into `Agent::with_guard` keeps raw secrets out of the journal.
+//! The same guard redacts the reply text a `DeltaSink` receives while the model streams,
+//! with a `Ring` that holds back a secret split across chunks.
 //!
 //! Run `cargo run --no-default-features --features redact --example redaction`.
 
 #[path = "support/mod.rs"]
 mod support;
 
+use std::sync::{Arc, Mutex};
+
 use ecociel_agent_harness::{
-    Agent, Event, Finders, Journal, MemJournal, Outcome, Piece, Recorded, Ring, Rules, Seq, Term,
+    Agent, Delta, DeltaKind, Event, Finders, Journal, MemJournal, Outcome, Recorded, Rules, Seq,
+    Term,
 };
 
 fn main() {
@@ -43,25 +48,20 @@ fn main() {
     println!("fuzzy {}", fuzzy.text);
     assert_eq!(fuzzy.text, "[redacted:person] signed");
 
-    let mut ring = Ring::new().with_swiss();
-    let chunks = ["ahv 756.12", "34.5678.97 and ad", "a@b.ch"];
-    let mut streamed = String::new();
-    for chunk in chunks {
-        let part = render(&ring.push(chunk).unwrap());
-        assert!(!part.contains("756.1234"));
-        assert!(!part.contains("ada@"));
-        streamed.push_str(&part);
-    }
-    streamed.push_str(&render(&ring.finish().unwrap()));
-    println!("streamed {streamed}");
-    assert_eq!(streamed, "ahv [redacted:ahv] and [redacted:email]");
-
+    let streamed = Arc::new(Mutex::new(String::new()));
+    let shown = streamed.clone();
     let mut agent = Agent::new(
         MemJournal::new(),
-        support::Queue::new(vec![support::reply("done")]),
+        support::Streamed(vec!["ahv 756.12", "34.5678.97 and ad", "a@b.ch"]),
         support::Fixed,
     )
-    .with_guard(Rules::with_finders(finders).with_swiss());
+    .with_guard(Rules::with_finders(finders).with_swiss())
+    .with_delta_sink(move |delta: Delta| {
+        if let DeltaKind::Text(text) = delta.kind {
+            assert!(!text.contains("756.1234") && !text.contains("ada@"));
+            shown.lock().unwrap().push_str(&text);
+        }
+    });
 
     let input = support::input("redact", "Ada Lovlace wrote ada@b.ch, ahv 756.1234.5678.97");
     let Outcome::Done(_) = support::poll(agent.run(&input)).unwrap() else {
@@ -77,16 +77,10 @@ fn main() {
     assert!(!text.contains("Ada"));
     assert!(!text.contains("ada@"));
     assert!(!text.contains("756.1234"));
-}
 
-fn render(pieces: &[Piece]) -> String {
-    pieces
-        .iter()
-        .map(|piece| match piece {
-            Piece::Text(text) => text.clone(),
-            Piece::Match { class, .. } => format!("[redacted:{class}]"),
-        })
-        .collect()
+    let streamed = streamed.lock().unwrap();
+    println!("streamed {streamed}");
+    assert_eq!(*streamed, "ahv [redacted:ahv] and [redacted:email]");
 }
 
 fn started(log: &[Recorded]) -> &str {

@@ -2,10 +2,10 @@
 
 use std::future::Future;
 
-use ecociel_agent_core::{Engine, HarnessError, RevealError, RevealPaths};
+use ecociel_agent_core::{Engine, HarnessError, RevealError, RevealPaths, TextStream};
 use serde_json::Value;
 
-use crate::{Finders, Pseudonymizer, RedactError, Redacted, RuleSet, Vault, reveal};
+use crate::{Finders, Piece, Pseudonymizer, RedactError, Redacted, Ring, RuleSet, Vault, reveal};
 
 #[derive(Clone, Default)]
 pub struct Rules {
@@ -72,6 +72,39 @@ impl Engine for Rules {
     async fn reveal(&self, paths: &RevealPaths, args: &Value) -> Result<Value, RevealError> {
         reveal::reveal_rules(paths, args).await
     }
+
+    fn stream(&self) -> Option<Box<dyn TextStream>> {
+        let ring = match &self.finders {
+            Some(finders) => Ring::with_finders(finders.clone()),
+            None => Ring::new(),
+        };
+        Some(Box::new(ring.with_rules(self.rules)))
+    }
+}
+
+/// Renders each match as `[redacted:<name>]`, as [`Rules::redact`] does.
+impl TextStream for Ring {
+    fn push(&mut self, text: &str) -> Result<String, HarnessError> {
+        Ring::push(self, text)
+            .map(render)
+            .map_err(|_| HarnessError::Redaction)
+    }
+
+    fn finish(&mut self) -> Result<String, HarnessError> {
+        Ring::finish(self)
+            .map(render)
+            .map_err(|_| HarnessError::Redaction)
+    }
+}
+
+fn render(pieces: Vec<Piece>) -> String {
+    pieces
+        .into_iter()
+        .map(|piece| match piece {
+            Piece::Text(text) => text,
+            Piece::Match { class, .. } => format!("[redacted:{class}]"),
+        })
+        .collect()
 }
 
 impl<V: Vault> Engine for Pseudonymizer<V> {

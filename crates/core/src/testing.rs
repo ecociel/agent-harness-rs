@@ -10,6 +10,7 @@ use crate::{ModelContext, ModelError, ModelProvider, Request, Response};
 /// request and context it receives. Longshift Phase 4 integration tests use this type.
 pub struct ScriptedProvider {
     replies: Mutex<Vec<Result<Response, ModelError>>>,
+    deltas: Mutex<Vec<Vec<String>>>,
     requests: Mutex<Vec<Request>>,
     contexts: Mutex<Vec<ModelContext>>,
 }
@@ -19,9 +20,20 @@ impl ScriptedProvider {
     pub fn new(replies: Vec<Result<Response, ModelError>>) -> Self {
         Self {
             replies: Mutex::new(replies),
+            deltas: Mutex::new(Vec::new()),
             requests: Mutex::new(Vec::new()),
             contexts: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Streams `deltas[i]` through [`ModelContext::deltas`] during call `i`,
+    /// before that call returns its reply or error.
+    pub fn with_deltas(self, deltas: Vec<Vec<&str>>) -> Self {
+        *self.deltas.lock().unwrap() = deltas
+            .into_iter()
+            .map(|call| call.into_iter().map(str::to_owned).collect())
+            .collect();
+        self
     }
 
     /// Every request passed to [`ModelProvider::complete`], in order.
@@ -51,6 +63,12 @@ impl ModelProvider for ScriptedProvider {
         let mut replies = self.replies.lock().unwrap();
         assert!(!replies.is_empty(), "scripted provider has no replies left");
         let next = replies.remove(0);
+        let mut deltas = self.deltas.lock().unwrap();
+        if !deltas.is_empty() {
+            for text in deltas.remove(0) {
+                ctx.deltas.text(&text);
+            }
+        }
         std::future::ready(next)
     }
 }

@@ -250,6 +250,7 @@ mod tests {
             turn: 2,
             attempt: 1,
             meta: RunMeta::default(),
+            deltas: Default::default(),
         };
         let reply = block(wrapped.complete(&ctx, req)).unwrap();
         assert_eq!(reply.text, "m");
