@@ -53,9 +53,10 @@ pub enum PartKind {
 /// Non-text input attached to a user message.
 ///
 /// The journal keeps a `reference` (host id or URL), never inline bytes.
-/// `bytes` is live-only: `#[serde(skip)]`, cleared on scrub, and filled by a
-/// host resolver just before a provider call. Scrub fails closed when a part
-/// has no reference, because binary payloads cannot be redacted.
+/// `bytes` is live-only: `#[serde(skip)]`, cleared on the pre-journal scrub, and
+/// filled by a host resolver from `reference` just before a provider call. Scrub
+/// fails closed when a part has no reference, because binary payloads cannot be
+/// redacted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Part {
     pub kind: PartKind,

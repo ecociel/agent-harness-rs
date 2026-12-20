@@ -21,8 +21,6 @@
 //! conflict reloads. A child that ends, or parks on an approval or unknown
 //! outcome, appends `ChildCompleted` to its parent at the parent's epoch,
 //! with no claim.
-//!
-//! [`crate::Engine`] redacts payloads before append and before the model call.
 
 use std::borrow::Cow;
 use std::future::Future;
@@ -36,11 +34,11 @@ use crate::scrub::{self, Engine, NoopEngine};
 use crate::tool::{Effect, Risk, ToolSpec};
 use crate::wake::{NoopWaker, Waker};
 use crate::{
-    CallId, ChildTask, CompactionPlan, Completion, Decision, Epoch, ErrorClass, Event, EventKind,
-    EventSink, HookList, Hooks, IdemKey, Journal, Message, ModelContext, ModelProvider, NoCompact,
-    Pin, Recorded, Recovery, Request, Role, RunId, RunInput, RunMeta, RunState, Seq, Signal,
-    Started, Step, StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Usage, Verdict,
-    Wait, WaitId, child_id, fold, fold_one, legal, next, observe, start_child,
+    CallId, ChildKey, ChildTask, CompactionPlan, Completion, Decision, Epoch, ErrorClass, Event,
+    EventKind, EventSink, HookList, Hooks, IdemKey, Journal, Message, ModelContext, ModelProvider,
+    NoCompact, Pin, Recorded, Recovery, Request, Role, RunId, RunInput, RunMeta, RunState, Seq,
+    Signal, Started, Step, StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Usage,
+    Verdict, Wait, WaitId, child_id, fold, fold_one, legal, next, observe, start_child,
 };
 
 /// Builtin that starts a durable child. Enabled when `Pin.tools` has this key.
@@ -203,8 +201,13 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             if state.epoch > epoch {
                 epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
             }
+            let now = self.clock.now();
+            let step = next(&state, now);
             let claim = Event::RunClaimed { epoch };
-            if state.epoch < epoch && legal(state.state, &claim) {
+            let needs_claim = state.epoch < epoch
+                && legal(state.state, &claim)
+                && !matches!(&step, Step::Park | Step::Sleep { .. });
+            if needs_claim {
                 match self.record_step(state, epoch, claim).await {
                     Ok(next_state) => {
                         state = next_state;
@@ -218,13 +221,13 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     Err(err) => return Err(err.into_harness()),
                 }
             }
-            match next(&state, self.clock.now()) {
+            match step {
                 Step::End => {
                     self.complete_parent(&state, false).await?;
                     return Ok(Outcome::Done(state));
                 }
                 Step::Park => {
-                    if let Some(wait) = due_timer(&state, self.clock.now()) {
+                    if let Some(wait) = due_timer(&state, now) {
                         let key = wait_key(&state.id, state.turn, &wait);
                         let event = Event::WaitResolved {
                             wait,
@@ -252,11 +255,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     return Ok(Outcome::Parked(state));
                 }
                 Step::Sleep { until } => {
-                    if state
-                        .retry
-                        .as_ref()
-                        .is_some_and(|retry| retry.after > self.max_inline_sleep)
-                    {
+                    let remaining =
+                        Duration::from_millis(until.as_millis().saturating_sub(now.as_millis()));
+                    if remaining > self.max_inline_sleep {
                         return Ok(Outcome::Parked(state));
                     }
                     self.clock.sleep_until(until).await;
@@ -423,7 +424,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             attempt,
             request: request.clone(),
         };
-        let state = self.record_step(state, epoch, started).await?;
+        let key = step_key(&state.id, epoch, state.seq, EventKind::ModelStarted);
+        let state = self
+            .append_plain_step(state, epoch, key, &[started])
+            .await?;
         let ctx = model_context(&state, turn, attempt);
         let event = match self.model.complete(&ctx, request).await {
             Ok(response) => {
