@@ -102,7 +102,10 @@ pub async fn conformance<J: LineageReader>(make: impl Fn() -> J) {
     let stale_idem = append(&j, &run, 0, 0, "a", at, &events).await;
     assert!(matches!(stale_idem, Err(HarnessError::Fenced(e)) if e == Epoch::new(1)));
     let replay = append(&j, &run, 0, 9, "a", at, &events).await.unwrap();
-    assert_eq!(replay, seq, "same key and events, higher epoch still replays");
+    assert_eq!(
+        replay, seq,
+        "same key and events, higher epoch still replays"
+    );
     let read = async |after| j.read(&run, Seq::new(after)).await.unwrap();
     assert_eq!(read(0).await.len(), events.len());
 
