@@ -12,8 +12,9 @@ mod support;
 use std::time::Duration;
 
 use ecociel_agent_harness::{
-    Agent, Clock, ErrorClass, Event, HookFuture, Hooks, Journal, MemJournal, ModelError, Outcome,
-    Recovery, Role, RunState, Seq, State, StopReason, default_hooks, hook_ready,
+    Agent, CancelToken, Clock, ErrorClass, Event, HookFuture, Hooks, Journal, MemJournal,
+    ModelError, Outcome, Recovery, Role, RunState, Seq, State, StopReason, default_hooks,
+    hook_ready,
 };
 
 fn main() {
@@ -38,7 +39,7 @@ fn transient_backoff_retry() {
     .with_hooks(default_hooks());
 
     let input = support::input("recover-transient", "hi");
-    let Outcome::Done(done) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Done(done) = support::poll(agent.run(&input, &CancelToken::new())).unwrap() else {
         panic!("transient run did not finish");
     };
     let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
@@ -81,7 +82,8 @@ fn rate_limit_parks_past_inline_cap() {
     .with_max_inline_sleep(Duration::from_secs(5));
 
     let input = support::input("recover-park", "hi");
-    let Outcome::Parked(parked) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Parked(parked) = support::poll(agent.run(&input, &CancelToken::new())).unwrap()
+    else {
         panic!("rate-limited run did not park");
     };
     let retry_secs = parked.retry.as_ref().unwrap().after.as_secs();
@@ -96,7 +98,7 @@ fn rate_limit_parks_past_inline_cap() {
     assert_eq!(agent.clock().now().as_millis(), 0);
 
     agent.clock().advance(60_000);
-    let Outcome::Done(done) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Done(done) = support::poll(agent.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parked run did not finish after clock advance");
     };
     println!("scenario2 resumed answer {}", answer(&done));
@@ -124,7 +126,9 @@ fn fallback_model_and_primary_override() {
     )
     .with_hooks(default_hooks());
 
-    let Outcome::Done(done) = support::poll(fallback_agent.run(&fallback_input)).unwrap() else {
+    let Outcome::Done(done) =
+        support::poll(fallback_agent.run(&fallback_input, &CancelToken::new())).unwrap()
+    else {
         panic!("fallback run did not finish");
     };
     let requests = fallback_agent.model().requests();
@@ -169,7 +173,9 @@ fn fallback_model_and_primary_override() {
     .with_hooks(default_hooks())
     .with_hook("fail_fast", StopRateLimit);
 
-    let Outcome::Done(stopped) = support::poll(override_agent.run(&override_input)).unwrap() else {
+    let Outcome::Done(stopped) =
+        support::poll(override_agent.run(&override_input, &CancelToken::new())).unwrap()
+    else {
         panic!("override run did not finish");
     };
     let override_log = support::poll(

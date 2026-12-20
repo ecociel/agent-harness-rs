@@ -188,6 +188,7 @@ impl HookList {
                 return Some(Event::RunStopping {
                     reason,
                     hook: Some(hook.to_owned()),
+                    detail: None,
                 });
             }
         }

@@ -12,9 +12,10 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use ecociel_agent_harness::{
-    Agent, CallId, Effect, Event, Gate, HookFuture, Hooks, IdemKey, Journal, MemJournal, MemVault,
-    Outcome, Pseudonymizer, Recorded, RevealPaths, Risk, RunState, Seq, TenantKey, Token, Tool,
-    ToolCall, ToolError, ToolRegistry, Vault, hook_ready, reveal_text, tool::ToolSpec,
+    Agent, CallId, CancelToken, Effect, Event, Gate, HookFuture, Hooks, IdemKey, Journal,
+    MemJournal, MemVault, Outcome, Pseudonymizer, Recorded, RevealPaths, Risk, RunState, Seq,
+    TenantKey, Token, Tool, ToolCall, ToolError, ToolRegistry, Vault, hook_ready, reveal_text,
+    tool::ToolSpec,
 };
 use serde_json::Value;
 
@@ -61,7 +62,7 @@ fn main() {
     .with_guard(Pseudonymizer::new(MemVault::new(), TenantKey::new([7; 32])));
 
     let input = support::input("pseudo", "mail ada@b.ch");
-    let Outcome::Done(_) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Done(_) = support::poll(agent.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
 

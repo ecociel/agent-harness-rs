@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ecociel_agent_harness::{
-    CallId, Clock, Effect, ErrorClass, Event, Gate, HookFuture, Hooks, IdemKey, Journal,
-    MemJournal, Outcome, Recorded, Recovery, RevealPaths, Risk, Role, RunId, RunState,
+    CallId, CancelToken, Clock, Effect, ErrorClass, Event, Gate, HookFuture, Hooks, IdemKey,
+    Journal, MemJournal, Outcome, Recorded, Recovery, RevealPaths, Risk, Role, RunId, RunState,
     START_BACKGROUND, Seq, Signal, State, Tool, ToolCall, ToolError, ToolRegistry, Verdict, Wait,
     WaitId, child_id, default_agent, fold, fold_one, hook_ready, tool::ToolSpec,
     unfinished_children,
@@ -87,7 +87,8 @@ fn run() {
     .with_tools(tools)
     .with_hook("approve", Approve);
 
-    let Outcome::Parked(parked) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Parked(parked) = support::poll(agent.run(&input, &CancelToken::new())).unwrap()
+    else {
         panic!("run did not park");
     };
     let slept_ms = agent.clock().now().as_millis();
@@ -101,6 +102,7 @@ fn run() {
         &input.run,
         parked.waits[0].id(),
         Signal::approved(Some("demo".into())),
+        &CancelToken::new(),
     ))
     .unwrap();
     let child = child_id(&input.run, &CallId::new("c1"), 1);
@@ -142,7 +144,9 @@ fn run() {
         } if name == "default_recover"
     )));
 
-    let Outcome::Done(child_state) = support::poll(agent.run_child(&child)).unwrap() else {
+    let Outcome::Done(child_state) =
+        support::poll(agent.run_child(&child, &CancelToken::new())).unwrap()
+    else {
         panic!("child did not finish");
     };
     let parent_log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();

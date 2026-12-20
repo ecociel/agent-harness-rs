@@ -74,6 +74,8 @@ pub struct RunState {
     /// Same `(child, end_seq)` already handed off. A later `ChildCompleted` does not re-enter `undelivered`.
     pub delivered: Vec<Completion>,
     pub stop: Option<StopReason>,
+    /// The `RunStopping` detail: why the run stopped, in the stopper's words.
+    pub stop_detail: Option<String>,
     pub usage: Usage,
     pub repairs: u32,
     pub repeat: Option<RepeatStreak>,
@@ -114,6 +116,7 @@ impl RunState {
             undelivered: Vec::new(),
             delivered: Vec::new(),
             stop: None,
+            stop_detail: None,
             usage: Usage::default(),
             repairs: 0,
             repeat: None,
@@ -466,10 +469,11 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             };
             s.stop.map_or(State::Compose, |_| State::Closing)
         }
-        Event::RunStopping { reason, .. } => {
+        Event::RunStopping { reason, detail, .. } => {
             s.stop = Some(*reason);
+            s.stop_detail = detail.clone();
             s.waits.clear();
-            s.calls.clear();
+            close_batch(&mut s);
             s.pending_model = None;
             s.retry = None;
             s.model_override = None;
@@ -722,7 +726,7 @@ pub(crate) mod tests {
             (resolved("user", Signal::value("go", None)), S::Compose),
             (model(0), S::Model),
             (failed(Recovery::GiveUp), S::Closing),
-            (Event::RunEnded { reason: StopReason::Failed, output: None }, S::Failed),
+            (Event::RunEnded { reason: StopReason::Failed, output: None, detail: None }, S::Failed),
         ];
         script.into_iter().zip(1..).map(|((event, state), seq)| (rec(seq, event), state)).unzip()
     }
@@ -1645,6 +1649,7 @@ pub(crate) mod tests {
                 Event::RunEnded {
                     reason: StopReason::Failed,
                     output: None,
+                    detail: None,
                 },
             ),
         )

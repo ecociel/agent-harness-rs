@@ -19,11 +19,11 @@ use std::task::Poll;
 use std::time::Instant;
 
 use ecociel_agent_harness::{
-    Agent, CallId, Effect, Engine, Event, EventKind, EventSink, FinishReason, Gate, HarnessError,
-    HookFuture, Hooks, IdemKey, Journal, MemJournal, ModelContext, ModelError, ModelObserve,
-    Outcome, Recorded, Request, Response, RevealError, RevealPaths, Risk, Role, RunId, RunMeta,
-    RunState, Seq, SinkFuture, Tool, ToolCall, ToolCallMeta, ToolError, ToolObserve, ToolOutcome,
-    ToolRegistry, Usage, WrapModel, WrapTool, hook_ready, tool::ToolSpec,
+    Agent, CallId, CancelToken, Effect, Engine, Event, EventKind, EventSink, FinishReason, Gate,
+    HarnessError, HookFuture, Hooks, IdemKey, Journal, MemJournal, ModelContext, ModelError,
+    ModelObserve, Outcome, Recorded, Request, Response, RevealError, RevealPaths, Risk, Role,
+    RunId, RunMeta, RunState, Seq, SinkFuture, Tool, ToolCall, ToolCallMeta, ToolError,
+    ToolObserve, ToolOutcome, ToolRegistry, Usage, WrapModel, WrapTool, hook_ready, tool::ToolSpec,
 };
 use serde_json::{Value, json};
 
@@ -120,7 +120,8 @@ fn main() {
     let mut input = support::input("observe", "notify ada@b.ch");
     input.pin.meta = expected_meta.clone();
 
-    let Outcome::Done(done) = support::block_on(agent.run(&input)).unwrap() else {
+    let Outcome::Done(done) = support::block_on(agent.run(&input, &CancelToken::new())).unwrap()
+    else {
         panic!("run did not finish");
     };
 

@@ -7,9 +7,9 @@
 //! Run `cargo run --example one_turn`.
 
 use ecociel_agent_harness::{
-    Clock, FinishReason, Input, Journal, MemJournal, Message, ModelContext, ModelError,
-    ModelProvider, Outcome, Pin, Request, Response, Role, RunId, RunInput, Seq, Step, Timestamp,
-    Usage, default_agent, fold, next,
+    CancelToken, Clock, FinishReason, Input, Journal, MemJournal, Message, ModelContext,
+    ModelError, ModelProvider, Outcome, Pin, Request, Response, Role, RunId, RunInput, Seq, Step,
+    Timestamp, Usage, default_agent, fold, next,
 };
 
 struct Reply;
@@ -93,7 +93,7 @@ fn poll<F: std::future::Future>(fut: F) -> F::Output {
 fn main() {
     let mut agent = default_agent(MemJournal::new(), Reply, Now);
     let run = RunId::new("demo");
-    let outcome = poll(agent.run(&input(&run))).unwrap();
+    let outcome = poll(agent.run(&input(&run), &CancelToken::new())).unwrap();
     let Outcome::Done(done) = outcome else {
         panic!("run did not finish");
     };

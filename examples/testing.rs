@@ -9,7 +9,8 @@
 mod support;
 
 use ecociel_agent_harness::{
-    HookList, Journal, MemJournal, Outcome, ScriptedProvider, Seq, ToolRegistry, conformance,
+    CancelToken, HookList, Journal, MemJournal, Outcome, ScriptedProvider, Seq, ToolRegistry,
+    conformance,
 };
 
 fn main() {
@@ -19,7 +20,7 @@ fn main() {
         HookList::new(),
     );
     let input = support::input("scripted", "hi");
-    let Outcome::Done(_) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Done(_) = support::poll(agent.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     let requests = agent.model().requests();

@@ -6,6 +6,7 @@
 //! `Signal::rejected` records `Resolution::Rejected` and sends the denial reason back to the model.
 //! `Signal::expired` denies the call and keeps the tool unrun.
 //! `Agent::resolve_wait` records the decision without resuming until a later `Agent::run`.
+//! A `CancelToken` fired from another thread stops a tool that never returns.
 //!
 //! Run `cargo run --no-default-features --example tool_approval`.
 
@@ -16,9 +17,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ecociel_agent_harness::{
-    Agent, CallId, Effect, Event, Gate, HookFuture, Hooks, IdemKey, Journal, MemJournal, Outcome,
-    Resolution, RevealPaths, Risk, Role, RunState, Seq, Signal, State, Tool, ToolCall, ToolError,
-    ToolRegistry, Wait, WaitId, hook_ready, tool::ToolSpec,
+    Agent, CallId, CancelToken, Effect, Event, Gate, HookFuture, Hooks, IdemKey, Journal,
+    MemJournal, Outcome, Resolution, RevealPaths, Risk, Role, RunState, Seq, Signal, State, Tool,
+    ToolCall, ToolError, ToolRegistry, Wait, WaitId, hook_ready, tool::ToolSpec,
 };
 
 fn main() {
@@ -26,6 +27,7 @@ fn main() {
     rejected_approval();
     expired_approval();
     resolve_wait_then_resume();
+    cancel_a_running_tool();
 }
 
 fn granted_approval() {
@@ -38,7 +40,8 @@ fn granted_approval() {
         ],
     );
     let input = support::input("approve-grant", "hi");
-    let Outcome::Parked(parked) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Parked(parked) = support::poll(agent.run(&input, &CancelToken::new())).unwrap()
+    else {
         panic!("run did not park");
     };
     println!(
@@ -53,6 +56,7 @@ fn granted_approval() {
         &input.run,
         parked.waits[0].id(),
         Signal::approved(Some("demo".into())),
+        &CancelToken::new(),
     ))
     .unwrap();
     let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
@@ -84,7 +88,8 @@ fn rejected_approval() {
         ],
     );
     let input = support::input("approve-reject", "hi");
-    let Outcome::Parked(parked) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Parked(parked) = support::poll(agent.run(&input, &CancelToken::new())).unwrap()
+    else {
         panic!("run did not park");
     };
     assert_eq!(parked.state, State::Suspended);
@@ -94,6 +99,7 @@ fn rejected_approval() {
         &input.run,
         parked.waits[0].id(),
         Signal::rejected("not authorized", Some("cfo".into())),
+        &CancelToken::new(),
     ))
     .unwrap();
     let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
@@ -139,14 +145,20 @@ fn expired_approval() {
         ],
     );
     let input = support::input("approve-expired", "hi");
-    let Outcome::Parked(parked) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Parked(parked) = support::poll(agent.run(&input, &CancelToken::new())).unwrap()
+    else {
         panic!("run did not park");
     };
     assert_eq!(parked.state, State::Suspended);
     assert_eq!(hits.load(Ordering::Relaxed), 0);
 
-    let done =
-        support::poll(agent.signal(&input.run, parked.waits[0].id(), Signal::expired())).unwrap();
+    let done = support::poll(agent.signal(
+        &input.run,
+        parked.waits[0].id(),
+        Signal::expired(),
+        &CancelToken::new(),
+    ))
+    .unwrap();
     let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
     let answer = tool_message(&done, "balance");
     println!(
@@ -179,7 +191,8 @@ fn resolve_wait_then_resume() {
         ],
     );
     let input = support::input("approve-resolve-only", "hi");
-    let Outcome::Parked(parked) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Parked(parked) = support::poll(agent.run(&input, &CancelToken::new())).unwrap()
+    else {
         panic!("run did not park");
     };
     assert_eq!(parked.state, State::Suspended);
@@ -213,7 +226,7 @@ fn resolve_wait_then_resume() {
             .all(|rec| !matches!(rec.event, Event::ToolStarted { .. }))
     );
 
-    let Outcome::Done(done) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Done(done) = support::poll(agent.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish after resolve_wait");
     };
     let answer = tool_message(&done, "balance");
@@ -226,6 +239,42 @@ fn resolve_wait_then_resume() {
     assert_eq!(hits.load(Ordering::Relaxed), 1);
     assert_eq!(answer, "12");
     assert_eq!(done.state, State::Done);
+}
+
+fn cancel_a_running_tool() {
+    let mut tools = ToolRegistry::new();
+    tools.add(Box::new(Stuck(stuck_spec()))).unwrap();
+    let mut agent = Agent::new(
+        MemJournal::new(),
+        support::Script::new(vec![Ok(support::tool_call(
+            "c1",
+            "export",
+            serde_json::json!({}),
+        ))]),
+        support::Fixed,
+    )
+    .with_tools(tools)
+    .with_hook("allow", Allow);
+    let input = support::input("cancel-running", "hi");
+    let token = CancelToken::new();
+    let ops = {
+        let token = token.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            token.cancel(Some("paused by ops"));
+        })
+    };
+    let Outcome::Done(done) = support::block_on(agent.run(&input, &token)).unwrap() else {
+        panic!("a cancelled run did not end");
+    };
+    ops.join().unwrap();
+    let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
+    for rec in &log[log.len() - 3..] {
+        println!("cancel {}", serde_json::to_string(&rec.event).unwrap());
+    }
+    assert_eq!(done.state, State::Stopped);
+    assert_eq!(done.stop_detail.as_deref(), Some("paused by ops"));
+    assert_eq!(tool_message(&done, "export"), "cancelled");
 }
 
 fn tool_message<'a>(state: &'a RunState, name: &str) -> &'a str {
@@ -304,5 +353,49 @@ impl Tool for Balance {
     {
         self.hits.fetch_add(1, Ordering::Relaxed);
         Box::pin(std::future::ready(Ok("12".into())))
+    }
+}
+
+struct Allow;
+
+impl Hooks for Allow {
+    fn before_tool<'a>(
+        &'a self,
+        _: &'a RunState,
+        _: &'a ToolCall,
+        _: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        hook_ready(Some(Gate::allow()))
+    }
+}
+
+/// A tool that never returns, such as a hung export.
+struct Stuck(ToolSpec);
+
+fn stuck_spec() -> ToolSpec {
+    ToolSpec {
+        name: "export".into(),
+        description: "Export everything.".into(),
+        parameters: Some(serde_json::json!({"type": "object", "properties": {}})),
+        risk: Risk::Write,
+        effect: Effect::Idempotent,
+        reveal: RevealPaths::default(),
+        untrusted: false,
+    }
+}
+
+impl Tool for Stuck {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+
+    fn call<'a>(
+        &'a self,
+        _call: &'a CallId,
+        _key: &'a IdemKey,
+        _args: &'a serde_json::Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send + 'a>>
+    {
+        Box::pin(std::future::pending())
     }
 }

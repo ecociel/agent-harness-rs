@@ -173,7 +173,11 @@ pub(crate) async fn scrub_event<G: Engine>(
             Verdict::Block { reason } => slot(guard, reason).await?,
             Verdict::Accept => {}
         },
-        Event::RunEnded { output, .. } => slot_opt(guard, output).await?,
+        Event::RunStopping { detail, .. } => slot_opt(guard, detail).await?,
+        Event::RunEnded { output, detail, .. } => {
+            slot_opt(guard, output).await?;
+            slot_opt(guard, detail).await?;
+        }
         Event::ChildSpawned { task, .. } => slot(guard, &mut task.prompt).await?,
         Event::ChildSteered { message, .. } => slot(guard, message).await?,
         Event::ChildCompleted { completion, .. } => {
@@ -187,7 +191,6 @@ pub(crate) async fn scrub_event<G: Engine>(
         | Event::ModelLost { .. }
         | Event::ToolStarted { .. }
         | Event::ToolLost { .. }
-        | Event::RunStopping { .. }
         | Event::ChildCancelRequested { .. }
         | Event::CompletionDelivered { .. } => {}
     }

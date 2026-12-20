@@ -15,10 +15,10 @@ mod support;
 use std::collections::BTreeMap;
 
 use ecociel_agent_harness::{
-    Agent, CallId, Effect, Event, Gate, HookFuture, Hooks, IdemKey, Journal, MemJournal, Outcome,
-    RevealPaths, Risk, Role, RunId, RunMeta, RunState, START_BACKGROUND, Seq, State, Tool,
-    ToolCall, ToolError, ToolRegistry, Wait, WaitId, child_id, default_hooks, fold, hook_ready,
-    tool::ToolSpec, undelivered_parents, unfinished_children,
+    Agent, CallId, CancelToken, Effect, Event, Gate, HookFuture, Hooks, IdemKey, Journal,
+    MemJournal, Outcome, RevealPaths, Risk, Role, RunId, RunMeta, RunState, START_BACKGROUND, Seq,
+    State, Tool, ToolCall, ToolError, ToolRegistry, Wait, WaitId, child_id, default_hooks, fold,
+    hook_ready, tool::ToolSpec, undelivered_parents, unfinished_children,
 };
 use serde_json::json;
 
@@ -90,7 +90,9 @@ fn main() {
         .with_hook("pause_child", PauseChild)
         .with_hook("wait_on_child", WaitOnChild);
 
-    let Outcome::Parked(parked_parent) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Parked(parked_parent) =
+        support::poll(agent.run(&input, &CancelToken::new())).unwrap()
+    else {
         panic!("parent did not park on Wait::Child");
     };
     let child = child_id(&input.run, &CallId::new("c1"), 1);
@@ -123,7 +125,9 @@ fn main() {
     assert_eq!(child_pin.budget_tokens, Some(95));
     assert_eq!(child_pin.meta, input.pin.meta);
 
-    let Outcome::Parked(parked_child) = support::poll(agent.run_child(&child)).unwrap() else {
+    let Outcome::Parked(parked_child) =
+        support::poll(agent.run_child(&child, &CancelToken::new())).unwrap()
+    else {
         panic!("child did not park for steering");
     };
     println!(
@@ -134,7 +138,9 @@ fn main() {
     assert_eq!(parked_child.state, State::Suspended);
     assert!(matches!(&parked_child.waits[0], Wait::User { .. }));
 
-    let steered = support::poll(agent.steer(&input.run, &child, "focus on totals")).unwrap();
+    let steered =
+        support::poll(agent.steer(&input.run, &child, "focus on totals", &CancelToken::new()))
+            .unwrap();
     assert_eq!(steered.state, State::Suspended);
 
     let child_log = support::poll(agent.journal().read(&child, Seq::new(0))).unwrap();
@@ -190,7 +196,7 @@ fn main() {
     assert_eq!(pending, vec![input.run.clone()]);
     assert!(still_open.is_empty());
 
-    let Outcome::Done(done) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Done(done) = support::poll(agent.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish after child completion");
     };
     let final_parent_log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();

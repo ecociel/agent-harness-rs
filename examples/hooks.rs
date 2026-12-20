@@ -21,10 +21,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ecociel_agent_harness::{
-    Agent, CallId, Decision, DenyTainted, Effect, Event, Gate, HookFuture, Hooks, IdemKey, Journal,
-    MemJournal, Outcome, Request, RequireApproval, ResponseFormat, RevealPaths, Risk, Role,
-    RunState, Seq, Signal, State, Tag, Tool, ToolCall, ToolError, ToolRegistry, Verdict, Wait,
-    default_hooks, hook_ready, tool::ToolSpec,
+    Agent, CallId, CancelToken, Decision, DenyTainted, Effect, Event, Gate, HookFuture, Hooks,
+    IdemKey, Journal, MemJournal, Outcome, Request, RequireApproval, ResponseFormat, RevealPaths,
+    Risk, Role, RunState, Seq, Signal, State, Tag, Tool, ToolCall, ToolError, ToolRegistry,
+    Verdict, Wait, default_hooks, hook_ready, tool::ToolSpec,
 };
 use serde_json::{Value, json};
 
@@ -135,7 +135,9 @@ fn main() {
         }),
     });
 
-    let Outcome::Parked(parked) = support::block_on(agent.run(&input)).unwrap() else {
+    let Outcome::Parked(parked) =
+        support::block_on(agent.run(&input, &CancelToken::new())).unwrap()
+    else {
         panic!("run did not park for deploy approval");
     };
     assert_eq!(parked.state, State::Suspended);
@@ -148,6 +150,7 @@ fn main() {
         &input.run,
         parked.waits[0].id(),
         Signal::approved(Some("ops".into())),
+        &CancelToken::new(),
     ))
     .unwrap();
     let log = support::block_on(agent.journal().read(&input.run, Seq::new(0))).unwrap();

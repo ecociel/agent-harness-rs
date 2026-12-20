@@ -256,6 +256,7 @@ mod tests {
         observation_with_events(vec![Event::RunEnded {
             reason: StopReason::Completed,
             output: output.map(str::to_owned),
+            detail: None,
         }])
     }
 

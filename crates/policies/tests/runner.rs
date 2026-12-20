@@ -6,12 +6,12 @@ use std::time::Duration;
 use ecociel_agent_core::testing::ScriptedProvider;
 use ecociel_agent_core::tool::ToolSpec;
 use ecociel_agent_core::{
-    Agent, CallId, Clock, Decision, Effect, Engine, Epoch, ErrorClass, Event, FinishReason,
-    HarnessError, HistoryEdit, HookFuture, HookList, Hooks, IdemKey, Input, Journal, MemJournal,
-    Message, ModelContext, ModelError, ModelProvider, NoopWaker, Outcome, Pin, Recorded, Recovery,
-    Request, Response, ResponseFormat, RevealError, RevealPaths, Risk, Role, RunId, RunInput,
-    RunState, Seq, Signal, State, StopReason, Tag, Timestamp, Tool, ToolCall, ToolError,
-    ToolRegistry, Usage, Verdict, Wait, WaitId, fold, hook_ready,
+    Agent, CallId, CancelToken, Clock, Decision, Effect, Engine, Epoch, ErrorClass, Event,
+    FinishReason, HarnessError, HistoryEdit, HookFuture, HookList, Hooks, IdemKey, Input, Journal,
+    MemJournal, Message, ModelContext, ModelError, ModelProvider, NoopWaker, Outcome, Pin,
+    Recorded, Recovery, Request, Response, ResponseFormat, RevealError, RevealPaths, Risk, Role,
+    RunId, RunInput, RunState, Seq, Signal, State, StopReason, Tag, Timestamp, Tool, ToolCall,
+    ToolError, ToolRegistry, Usage, Verdict, Wait, WaitId, fold, hook_ready,
 };
 use ecociel_agent_policies::{
     AllowRegistered, DefaultRecover, DenyTainted, RequireApproval, SlidingCompactor, default_hooks,
@@ -331,7 +331,7 @@ fn compact_edit(log: &[Recorded]) -> &HistoryEdit {
 fn a_long_history_compacts_once_at_the_turn_boundary() {
     let input = long_chat("compact", 8);
     let (mut worker, n, seen) = with_memo(vec![Ok(text("done"))]);
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("compact run did not finish");
     };
     let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
@@ -395,7 +395,7 @@ fn a_long_history_compacts_once_at_the_turn_boundary() {
         (again, fold(&input.run, &log).unwrap().history),
         (rec.seq, state.history.clone())
     );
-    ready(worker.run(&input)).unwrap();
+    ready(worker.run(&input, &CancelToken::new())).unwrap();
     assert_eq!(n.load(Ordering::Relaxed), 1);
 }
 
@@ -403,7 +403,7 @@ fn a_long_history_compacts_once_at_the_turn_boundary() {
 fn below_the_threshold_nothing_compacts() {
     let input = long_chat("short", u64::MAX);
     let (mut worker, n, _) = with_memo(vec![Ok(text("done"))]);
-    ready(worker.run(&input)).unwrap();
+    ready(worker.run(&input, &CancelToken::new())).unwrap();
     let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
     assert_eq!(n.load(Ordering::Relaxed), 0);
     assert!(
@@ -419,7 +419,7 @@ fn context_length_compacts_once_and_a_second_gives_up() {
         Err(fail(ErrorClass::ContextLength, None)),
         Ok(text("fits")),
     ]);
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("context-length run did not finish");
     };
     assert_eq!(
@@ -435,7 +435,7 @@ fn context_length_compacts_once_and_a_second_gives_up() {
         Err(fail(ErrorClass::ContextLength, None)),
         Err(fail(ErrorClass::ContextLength, None)),
     ]);
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("second context-length did not finish");
     };
     assert_eq!(
@@ -471,7 +471,7 @@ fn compaction_keeps_a_tool_call_with_its_result() {
         message(Role::User, "keep-e".into()),
     ];
     let (mut worker, _, _) = with_memo(vec![Ok(text("done"))]);
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("pair run did not finish");
     };
     let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
@@ -499,7 +499,7 @@ fn default_recover_retries_then_succeeds() {
         ToolRegistry::new(),
         HookList::new(),
     );
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("retry run did not finish");
     };
     assert_eq!(
@@ -540,7 +540,7 @@ fn a_rate_limit_honours_retry_after() {
         ToolRegistry::new(),
         HookList::new(),
     );
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("rate limit run did not finish");
     };
     assert_eq!(
@@ -562,7 +562,7 @@ fn exhausted_attempts_end_failed() {
         ToolRegistry::new(),
         HookList::new(),
     );
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("exhausted run did not finish");
     };
     assert_eq!(
@@ -582,7 +582,7 @@ fn context_length_does_not_retry() {
         ToolRegistry::new(),
         HookList::new(),
     );
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("context run did not finish");
     };
     assert_eq!(
@@ -602,7 +602,7 @@ fn context_length_fails_when_compactor_cannot_plan() {
         ToolRegistry::new(),
         HookList::new(),
     );
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("unplannable compact did not finish");
     };
     assert_eq!(
@@ -627,7 +627,7 @@ fn fallback_switches_then_clears_on_the_next_turn() {
         grep(&Arc::new(AtomicUsize::new(0))),
         HookList::new(),
     );
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("fallback run did not finish");
     };
     let reqs = worker.model().requests();
@@ -665,7 +665,7 @@ fn a_recover_hook_beats_the_default() {
         ToolRegistry::new(),
         hooks,
     );
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("hook run did not finish");
     };
     assert_eq!(
@@ -714,7 +714,7 @@ fn compact_retries_transient_summarize_errors_and_credits_usage() {
                 source: None,
             }),
         ])));
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("compact retry run did not finish");
     };
     let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
@@ -752,7 +752,7 @@ fn compact_give_up_credits_summarize_usage_then_fails() {
             message: "down".into(),
         },
     )])));
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("compact give-up run did not finish");
     };
     let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
@@ -795,7 +795,7 @@ fn sliding_compactor_custom_prompt_keep_and_prefix_runs_end_to_end() {
         Manual(Mutex::new(Timestamp::new(0))),
     )
     .with_compactor(compactor);
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     assert_eq!(n.load(Ordering::Relaxed), 1);
@@ -851,7 +851,7 @@ fn deny_tainted_policy_blocks_configured_tools_after_untrusted_result() {
     .with_hooks(default_hooks())
     .with_hook("deny_tainted", DenyTainted::tools(["shell"]));
     let input = input("deny-tainted");
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     assert_eq!(
@@ -875,7 +875,7 @@ fn allow_registered_does_not_allow_unknown_tools() {
     )
     .with_hooks(default_hooks());
     let input = input("ghost");
-    ready(worker.run(&input)).unwrap();
+    ready(worker.run(&input, &CancelToken::new())).unwrap();
     let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
     assert!(log.iter().any(|rec| matches!(
         &rec.event,
@@ -923,7 +923,7 @@ fn validate_tool_args_in_default_hooks_denies_invalid_and_allows_retry() {
     .with_hooks(default_hooks());
 
     let input = input("validate-args");
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
@@ -996,7 +996,7 @@ fn validate_output_schema_in_default_hooks_revises_then_accepts() {
     )
     .with_hooks(default_hooks());
 
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
@@ -1063,7 +1063,9 @@ fn require_approval_by_risk_allows_reads_parks_writes_and_handles_rejection_and_
     );
 
     let reject_input = input("approve-reject");
-    let Outcome::Parked(parked) = ready(reject_worker.run(&reject_input)).unwrap() else {
+    let Outcome::Parked(parked) =
+        ready(reject_worker.run(&reject_input, &CancelToken::new())).unwrap()
+    else {
         panic!("write call did not park for approval");
     };
     assert_eq!(
@@ -1088,6 +1090,7 @@ fn require_approval_by_risk_allows_reads_parks_writes_and_handles_rejection_and_
         &reject_input.run,
         &WaitId::new("approve-c2"),
         Signal::rejected("not authorized", Some("ops".into())),
+        &CancelToken::new(),
     ))
     .unwrap();
     let log = ready(reject_worker.journal().read(&reject_input.run, Seq::new(0))).unwrap();
@@ -1148,7 +1151,9 @@ fn require_approval_by_risk_allows_reads_parks_writes_and_handles_rejection_and_
     );
 
     let approve_input = input("approve-grant");
-    let Outcome::Parked(parked) = ready(approve_worker.run(&approve_input)).unwrap() else {
+    let Outcome::Parked(parked) =
+        ready(approve_worker.run(&approve_input, &CancelToken::new())).unwrap()
+    else {
         panic!("write call did not park for approval");
     };
     assert_eq!(parked.waits[0].id(), &WaitId::new("approve-c3"));
@@ -1156,6 +1161,7 @@ fn require_approval_by_risk_allows_reads_parks_writes_and_handles_rejection_and_
         &approve_input.run,
         &WaitId::new("approve-c3"),
         Signal::approved(Some("ops".into())),
+        &CancelToken::new(),
     ))
     .unwrap();
     assert_eq!(

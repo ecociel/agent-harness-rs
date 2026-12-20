@@ -112,6 +112,7 @@ fn log_events() -> Vec<Event> {
         Event::RunEnded {
             reason: StopReason::Completed,
             output: Some("done".into()),
+            detail: None,
         },
     ]
 }

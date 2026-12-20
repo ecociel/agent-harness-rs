@@ -15,8 +15,8 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use ecociel_agent_harness::{
-    Agent, Delta, DeltaKind, Event, Finders, Journal, MemJournal, Outcome, Recorded, Rules, Seq,
-    Term,
+    Agent, CancelToken, Delta, DeltaKind, Event, Finders, Journal, MemJournal, Outcome, Recorded,
+    Rules, Seq, Term,
 };
 
 fn main() {
@@ -64,7 +64,7 @@ fn main() {
     });
 
     let input = support::input("redact", "Ada Lovlace wrote ada@b.ch, ahv 756.1234.5678.97");
-    let Outcome::Done(_) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Done(_) = support::poll(agent.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
