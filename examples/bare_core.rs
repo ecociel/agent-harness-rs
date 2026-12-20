@@ -15,10 +15,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ecociel_agent_harness::{
-    Agent, CallId, CancelToken, Decision, Effect, Engine, Event, Gate, HarnessError, HookFuture,
-    Hooks, IdemKey, Journal, MemJournal, Outcome, Recorded, RevealError, RevealPaths, Risk,
-    RunState, Seq, Tool, ToolCall, ToolError, ToolOutcome, ToolRegistry, hook_ready,
-    tool::ToolSpec,
+    Agent, CancelToken, Decision, Effect, Engine, Event, Gate, HarnessError, HookFuture, Hooks,
+    Journal, MemJournal, Outcome, Recorded, RevealError, RevealPaths, Risk, RunState, Seq, Tool,
+    ToolCall, ToolCtx, ToolFuture, ToolOutcome, ToolRegistry, hook_ready, tool::ToolSpec,
 };
 use serde_json::Value;
 
@@ -150,7 +149,7 @@ fn tool_output(log: &[Recorded]) -> &str {
     log.iter()
         .find_map(|rec| match &rec.event {
             Event::ToolDone {
-                outcome: ToolOutcome::Ok { content },
+                outcome: ToolOutcome::Ok { content, .. },
                 ..
             } => Some(content.as_str()),
             _ => None,
@@ -251,14 +250,9 @@ impl Tool for Echo {
         &self.spec
     }
 
-    fn call<'a>(
-        &'a self,
-        _call: &'a CallId,
-        _key: &'a IdemKey,
-        args: &'a Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, args: &'a Value) -> ToolFuture<'a> {
         self.hits.fetch_add(1, Ordering::Relaxed);
         let text = args["text"].as_str().unwrap_or("").to_owned();
-        Box::pin(std::future::ready(Ok(text)))
+        Box::pin(std::future::ready(Ok(text.into())))
     }
 }

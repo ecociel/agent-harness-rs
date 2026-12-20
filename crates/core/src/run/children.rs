@@ -345,6 +345,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         .map_err(WriteError::Other)?;
         let mut outcome = ToolOutcome::Ok {
             content: child.as_str().to_owned(),
+            meta: None,
         };
         self.hooks.after_tool(&state, call, &mut outcome).await;
         let done = Event::ToolDone {

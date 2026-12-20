@@ -102,12 +102,7 @@ impl Tool for Hang {
         &self.spec
     }
 
-    fn call<'a>(
-        &'a self,
-        _: &'a CallId,
-        _: &'a IdemKey,
-        _: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, _: &'a serde_json::Value) -> ToolFuture<'a> {
         self.hits.fetch_add(1, Ordering::SeqCst);
         (self.on_call)();
         Box::pin(std::future::pending())

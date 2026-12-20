@@ -322,7 +322,12 @@ async fn one_message<G: Engine>(guard: &G, message: &mut Message) -> Result<(), 
 
 async fn outcome_text<G: Engine>(guard: &G, outcome: &mut ToolOutcome) -> Result<(), HarnessError> {
     match outcome {
-        ToolOutcome::Ok { content } => slot(guard, content).await?,
+        ToolOutcome::Ok { content, meta } => {
+            slot(guard, content).await?;
+            if let Some(meta) = meta {
+                guard.value(meta).await?;
+            }
+        }
         ToolOutcome::Denied { reason } => slot(guard, reason).await?,
         ToolOutcome::Proposed { approval } => slot(guard, approval).await?,
         ToolOutcome::Failed { message } => slot(guard, message).await?,

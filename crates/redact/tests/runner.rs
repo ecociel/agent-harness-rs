@@ -9,8 +9,8 @@ use ecociel_agent_core::{
     FinishReason, Gate, HarnessError, HookFuture, HookList, Hooks, IdemKey, Input, Journal,
     MemJournal, Message, ModelContext, ModelError, ModelObserve, NoopWaker, Outcome, Part,
     PartKind, Pin, Recorded, Request, Response, RevealPaths, Risk, Role, RunId, RunInput, RunState,
-    Seq, Signal, StopReason, Timestamp, Tool, ToolCall, ToolCallMeta, ToolError, ToolObserve,
-    ToolRegistry, Usage, Wait, WaitId, WrapModel, WrapTool, hook_ready,
+    Seq, Signal, StopReason, Timestamp, Tool, ToolCall, ToolCtx, ToolError, ToolFuture,
+    ToolObserve, ToolOutput, ToolRegistry, Usage, Wait, WaitId, WrapModel, WrapTool, hook_ready,
 };
 use ecociel_agent_redact::{MemVault, Pseudonymizer, Rules, TenantKey, Token, Vault, VaultError};
 
@@ -98,12 +98,8 @@ impl Tool for Once {
         &SPEC
     }
 
-    fn call<'a>(
-        &'a self,
-        call: &'a CallId,
-        _key: &'a IdemKey,
-        _: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, ctx: ToolCtx<'a>, _: &'a serde_json::Value) -> ToolFuture<'a> {
+        let call = &ctx.call.id;
         assert_eq!(call.as_str(), "c1");
         self.0.fetch_add(1, Ordering::Relaxed);
         Box::pin(std::future::ready(Ok("42".into())))
@@ -363,15 +359,10 @@ impl Tool for Mail {
         &MAIL
     }
 
-    fn call<'a>(
-        &'a self,
-        _: &'a CallId,
-        _: &'a IdemKey,
-        args: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, args: &'a serde_json::Value) -> ToolFuture<'a> {
         *self.0.lock().unwrap() = args.clone();
         let to = args["to"].as_str().unwrap_or("").to_owned();
-        Box::pin(std::future::ready(Ok(to)))
+        Box::pin(std::future::ready(Ok(to.into())))
     }
 }
 
@@ -491,22 +482,18 @@ impl ModelObserve for Trace {
 }
 
 impl ToolObserve for Trace {
-    fn before(
-        &self,
-        _meta: ToolCallMeta<'_>,
-        redacted: &serde_json::Value,
-    ) -> impl Future<Output = ()> + Send {
-        self.tick("tool:before", &redacted.to_string());
+    fn before(&self, ctx: ToolCtx<'_>) -> impl Future<Output = ()> + Send {
+        self.tick("tool:before", &ctx.call.arguments.to_string());
         std::future::ready(())
     }
 
     fn after(
         &self,
-        _meta: ToolCallMeta<'_>,
-        result: &Result<String, ToolError>,
+        _ctx: ToolCtx<'_>,
+        result: &Result<ToolOutput, ToolError>,
     ) -> impl Future<Output = ()> + Send {
         let body = match result {
-            Ok(text) => text.clone(),
+            Ok(output) => output.content.clone(),
             Err(err) => err.to_string(),
         };
         self.tick("tool:after", &body);
@@ -521,16 +508,10 @@ impl Tool for Sent {
         self.0.spec()
     }
 
-    fn call<'a>(
-        &'a self,
-        call: &'a CallId,
-        key: &'a IdemKey,
-        args: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, args: &'a serde_json::Value) -> ToolFuture<'a> {
         *self.0.0.lock().unwrap() = args.clone();
         let to = args["to"].as_str().unwrap_or("").to_owned();
-        let _ = (call, key);
-        Box::pin(std::future::ready(Ok(format!("sent to {to}"))))
+        Box::pin(std::future::ready(Ok(format!("sent to {to}").into())))
     }
 }
 

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 
 /// The journal format version every `Recorded` carries.
-pub const SCHEMA_VERSION: u16 = 7;
+pub const SCHEMA_VERSION: u16 = 8;
 
 /// Wall-clock time in unix milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -69,7 +69,12 @@ impl RunMeta {
 }
 
 /// Settings fixed when a run starts, so a replay runs under the same terms.
-/// `tools` maps each tool name to its fingerprint.
+/// `tools` maps the tools the host pinned at start to their fingerprints.
+/// The runner reads only its [`crate::START_BACKGROUND`] key. The tools a run
+/// may call come from its [`crate::ToolSource`] on each step, and each
+/// `ModelStarted` records the advertised tools whenever they change, so a
+/// tool that appears mid-run is on the record of the call that first
+/// advertised it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pin {
     pub schema: u16,
@@ -159,6 +164,16 @@ pub enum Wait {
 }
 
 impl Wait {
+    /// The tool call this wait holds, for the kinds that hold one.
+    pub fn call(&self) -> Option<&CallId> {
+        match self {
+            Wait::Approval { call, .. }
+            | Wait::Connector { call, .. }
+            | Wait::UnknownOutcome { call, .. } => Some(call),
+            Wait::User { .. } | Wait::Timer { .. } | Wait::Child { .. } => None,
+        }
+    }
+
     pub fn id(&self) -> &WaitId {
         match self {
             Wait::Approval { id, .. }
@@ -588,7 +603,7 @@ mod tests {
                 "by": "policy", "tags": [{"key": "risk", "value": "write"}]})),
             (Event::ToolStarted { call: c1.clone(), effect: Effect::Once, key: IdemKey::new("k1") },
              json!({"kind": "tool_started", "call": "c1", "effect": "once", "key": "k1"})),
-            (Event::ToolDone { call: c1.clone(), outcome: ToolOutcome::Ok { content: "42".into() }, untrusted: false },
+            (Event::ToolDone { call: c1.clone(), outcome: ToolOutcome::Ok { content: "42".into(), meta: None }, untrusted: false },
              json!({"kind": "tool_done", "call": "c1", "outcome": {"kind": "ok", "content": "42"}})),
             (Event::ToolLost { call: c1 }, json!({"kind": "tool_lost", "call": "c1"})),
             (Event::WaitResolved { wait: WaitId::new("w1"),

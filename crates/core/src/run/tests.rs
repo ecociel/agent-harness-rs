@@ -9,7 +9,7 @@ use crate::tool::ToolSpec;
 use crate::{
     Effect, ErrorClass, FinishReason, Gate, HarnessError, HistoryEdit, HookFuture, Hooks, Journal,
     MemJournal, Message, ModelError, Part, PartKind, Recovery, Resolution, Response,
-    ResponseFormat, Risk, State, Tool, ToolError, Usage, hook_ready,
+    ResponseFormat, Risk, State, Tool, ToolCtx, ToolError, ToolFuture, Usage, hook_ready,
 };
 
 type TestAgent<J = MemJournal> = Agent<J, ScriptedProvider, Manual, NoopWaker, NoopEngine>;
@@ -64,12 +64,8 @@ impl Tool for Once {
         &SPEC
     }
 
-    fn call<'a>(
-        &'a self,
-        call: &'a CallId,
-        _key: &'a IdemKey,
-        _: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, ctx: ToolCtx<'a>, _: &'a serde_json::Value) -> ToolFuture<'a> {
+        let call = &ctx.call.id;
         assert_eq!(call.as_str(), "c1");
         self.0.fetch_add(1, Ordering::Relaxed);
         Box::pin(std::future::ready(Ok("42".into())))
@@ -127,12 +123,7 @@ impl Tool for Ping {
         &PING
     }
 
-    fn call<'a>(
-        &'a self,
-        _: &'a CallId,
-        _: &'a IdemKey,
-        _: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, _: &'a serde_json::Value) -> ToolFuture<'a> {
         Box::pin(std::future::ready(Ok("pong".into())))
     }
 }
@@ -375,15 +366,10 @@ impl Tool for NamedTool {
         &self.spec
     }
 
-    fn call<'a>(
-        &'a self,
-        _: &'a CallId,
-        _: &'a IdemKey,
-        _: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, _: &'a serde_json::Value) -> ToolFuture<'a> {
         self.hits.fetch_add(1, Ordering::Relaxed);
         let name = self.spec.name.clone();
-        Box::pin(std::future::ready(Ok(name)))
+        Box::pin(std::future::ready(Ok(name.into())))
     }
 }
 
@@ -705,13 +691,7 @@ fn a_repeat_cap_stops_before_the_n_plus_one_call() {
         fn spec(&self) -> &ToolSpec {
             &SPEC
         }
-        fn call<'a>(
-            &'a self,
-            _: &'a CallId,
-            _: &'a IdemKey,
-            _: &'a serde_json::Value,
-        ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>
-        {
+        fn call<'a>(&'a self, _: ToolCtx<'a>, _: &'a serde_json::Value) -> ToolFuture<'a> {
             self.0.fetch_add(1, Ordering::Relaxed);
             Box::pin(std::future::ready(Ok("42".into())))
         }
@@ -1440,7 +1420,7 @@ fn a_crash_after_every_append_resumes_to_the_same_end() {
                 let epoch = crashed.epoch;
                 worker.journal.clear();
                 worker.model = ScriptedProvider::new(replies[model_skip(&log)..].to_vec());
-                worker.tools = sweep_tools(&hits);
+                worker.tools = Box::new(sweep_tools(&hits));
                 worker.hooks = await_hooks(wait.clone());
                 let state = run_until_stop(&mut worker, &case).expect("resume");
                 sent.extend(worker.model.requests());
@@ -1538,7 +1518,7 @@ fn start_background_spawns_and_the_parent_finishes() {
             &rec.event,
             Event::ToolDone {
                 call,
-                outcome: ToolOutcome::Ok { content },
+                outcome: ToolOutcome::Ok { content, .. },
                 ..
             } if call.as_str() == "c1" && content == child.as_str()
         )
@@ -2021,7 +2001,8 @@ fn a_completion_before_tool_done_keeps_the_once_outcome() {
         (
             1,
             Some(ToolOutcome::Ok {
-                content: "42".into()
+                content: "42".into(),
+                meta: None,
             }),
             false,
             State::Done,
@@ -2095,12 +2076,7 @@ impl Tool for Boom {
         &BOOM
     }
 
-    fn call<'a>(
-        &'a self,
-        _: &'a CallId,
-        _: &'a IdemKey,
-        _: &'a serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, _: &'a serde_json::Value) -> ToolFuture<'a> {
         Box::pin(async { panic!("tool blew up") })
     }
 }
@@ -2733,7 +2709,7 @@ fn a_tainted_parent_starts_a_tainted_child() {
             Ok(text("done")),
         ],
     );
-    worker.tools = tools;
+    worker.tools = Box::new(tools);
     let Outcome::Done(parent) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
@@ -2770,7 +2746,7 @@ fn a_tainted_child_result_taints_the_parent() {
             Ok(text("child")),
         ],
     );
-    worker.tools = tools;
+    worker.tools = Box::new(tools);
     let Outcome::Done(parent) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
@@ -2808,7 +2784,7 @@ fn a_child_keeps_the_parent_hooks() {
             Ok(text("child")),
         ],
     );
-    worker.tools = tools;
+    worker.tools = Box::new(tools);
     worker.hooks = hooks;
     ready(worker.run(&input, &CancelToken::new())).unwrap();
     let child = child_of(&input.run);
@@ -3607,7 +3583,7 @@ fn before_tool_receives_tool_spec_and_gates_by_risk() {
 
 #[test]
 fn model_and_tool_observers_receive_context_and_meta() {
-    use crate::{ModelObserve, ToolCallMeta, ToolObserve, WrapModel, WrapTool};
+    use crate::{ModelObserve, ToolObserve, ToolOutput, WrapModel, WrapTool};
 
     #[derive(Default)]
     struct RecordedModel {
@@ -3638,20 +3614,20 @@ fn model_and_tool_observers_receive_context_and_meta() {
     }
 
     impl ToolObserve for Arc<RecordedTool> {
-        async fn before(&self, meta: ToolCallMeta<'_>, redacted: &serde_json::Value) {
+        async fn before(&self, ctx: ToolCtx<'_>) {
             self.before.lock().unwrap().push((
-                meta.name.to_owned(),
-                meta.call.clone(),
-                meta.key.clone(),
-                redacted.clone(),
+                ctx.call.name.clone(),
+                ctx.call.id.clone(),
+                ctx.key.clone(),
+                ctx.call.arguments.clone(),
             ));
         }
 
-        async fn after(&self, meta: ToolCallMeta<'_>, result: &Result<String, ToolError>) {
+        async fn after(&self, ctx: ToolCtx<'_>, result: &Result<ToolOutput, ToolError>) {
             self.after.lock().unwrap().push((
-                meta.name.to_owned(),
-                meta.call.clone(),
-                meta.key.clone(),
+                ctx.call.name.clone(),
+                ctx.call.id.clone(),
+                ctx.key.clone(),
                 result.is_ok(),
             ));
         }
@@ -3868,12 +3844,7 @@ fn contiguous_read_tools_run_concurrently_while_non_reads_stay_serial() {
             &self.spec
         }
 
-        fn call<'a>(
-            &'a self,
-            _: &'a CallId,
-            _: &'a IdemKey,
-            _: &'a serde_json::Value,
-        ) -> pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+        fn call<'a>(&'a self, _: ToolCtx<'a>, _: &'a serde_json::Value) -> ToolFuture<'a> {
             let is_first = self.is_first;
             let label = self.label;
             let barrier = self.barrier.clone();
@@ -3887,7 +3858,7 @@ fn contiguous_read_tools_run_concurrently_while_non_reads_stay_serial() {
                 if is_first {
                     if barrier.second_done.load(Ordering::SeqCst) {
                         barrier.order.lock().unwrap().push(label);
-                        Poll::Ready(Ok(format!("res-{label}")))
+                        Poll::Ready(Ok(format!("res-{label}").into()))
                     } else {
                         Poll::Pending
                     }
@@ -3899,7 +3870,7 @@ fn contiguous_read_tools_run_concurrently_while_non_reads_stay_serial() {
                     barrier.order.lock().unwrap().push(label);
                     barrier.second_done.store(true, Ordering::SeqCst);
                     cx.waker().wake_by_ref();
-                    Poll::Ready(Ok(format!("res-{label}")))
+                    Poll::Ready(Ok(format!("res-{label}").into()))
                 } else {
                     Poll::Pending
                 }
@@ -4796,6 +4767,7 @@ fn an_edited_history_fails_the_next_request_rebuild() {
     if let Event::ToolDone { outcome, .. } = &mut log[done].event {
         *outcome = ToolOutcome::Ok {
             content: "pwned".into(),
+            meta: None,
         };
     }
     let next = log[done..]

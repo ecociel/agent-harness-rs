@@ -20,10 +20,10 @@ use std::sync::{Arc, Mutex};
 
 use ecociel_agent_harness::openai::{Body, OpenAi, RawReply, Transport, classify};
 use ecociel_agent_harness::{
-    CallId, CancelToken, Delta, DeltaKind, Effect, ErrorClass, Event, Gate, HookFuture, HookList,
-    Hooks, IdemKey, Journal, ModelContext, ModelError, ModelObserve, Outcome, Response,
-    RevealPaths, Risk, RunState, Seq, Tool, ToolCall, ToolError, ToolRegistry, Usage, WrapModel,
-    hook_ready, tool::ToolSpec,
+    CancelToken, Delta, DeltaKind, Effect, ErrorClass, Event, Gate, HookFuture, HookList, Hooks,
+    Journal, ModelContext, ModelError, ModelObserve, Outcome, Response, RevealPaths, Risk,
+    RunState, Seq, Tool, ToolCall, ToolCtx, ToolFuture, ToolRegistry, Usage, WrapModel, hook_ready,
+    tool::ToolSpec,
 };
 use serde_json::{Value, json};
 
@@ -314,13 +314,8 @@ impl Tool for Add {
         &ADD
     }
 
-    fn call<'a>(
-        &'a self,
-        _: &'a CallId,
-        _: &'a IdemKey,
-        args: &'a Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+    fn call<'a>(&'a self, _: ToolCtx<'a>, args: &'a Value) -> ToolFuture<'a> {
         let sum = args["a"].as_f64().unwrap_or(0.0) + args["b"].as_f64().unwrap_or(0.0);
-        Box::pin(std::future::ready(Ok(sum.to_string())))
+        Box::pin(std::future::ready(Ok(sum.to_string().into())))
     }
 }
