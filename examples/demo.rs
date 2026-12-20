@@ -103,7 +103,7 @@ fn run() {
         Signal::approved(Some("demo".into())),
     ))
     .unwrap();
-    let child = child_id(&input.run, &CallId::new("c1"));
+    let child = child_id(&input.run, &CallId::new("c1"), 1);
     let open = support::poll(unfinished_children(
         agent.journal(),
         &agent.journal().run_ids(),

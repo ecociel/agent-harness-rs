@@ -156,20 +156,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 return Err(HarnessError::Fenced(s.epoch));
             }
             s.epoch = *epoch;
-            if matches!(from, State::Gate | State::Tools) {
-                // A granted approval is `Allow` from WaitResolved. Keep it so a
-                // fresh claim cannot send the call back through the gate.
-                for c in s.calls.iter_mut().filter(|c| {
-                    c.outcome.is_none()
-                        && c.started.is_none()
-                        && !matches!(c.decision, Some(Decision::Allow))
-                }) {
-                    c.decision = None;
-                }
-                settle(&mut s)
-            } else {
-                from
-            }
+            from
         }
         Event::BeforeRunPassed => {
             s.before_run_done = true;
@@ -276,7 +263,19 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     let reason = reason.clone();
                     c.outcome = Some(ToolOutcome::Denied { reason });
                 }
-                Decision::Await { wait } => s.waits.push(wait.clone()),
+                Decision::Await { wait } => {
+                    let child_done = match wait {
+                        Wait::Child { child, .. } => s
+                            .undelivered
+                            .iter()
+                            .chain(s.delivered.iter())
+                            .any(|have| &have.child == child),
+                        _ => false,
+                    };
+                    if !child_done {
+                        s.waits.push(wait.clone());
+                    }
+                }
                 Decision::Allow | Decision::Halt { .. } => {}
             }
             if let Decision::Halt { reason } = decision {
@@ -473,9 +472,6 @@ fn note_completion(s: &mut RunState, from: State, completion: &Completion) -> St
             s.tainted = true;
         }
     }
-    if from != State::Suspended {
-        return from;
-    }
     let Some(at) = s
         .waits
         .iter()
@@ -484,7 +480,11 @@ fn note_completion(s: &mut RunState, from: State, completion: &Completion) -> St
         return from;
     };
     s.waits.remove(at);
-    settle(s)
+    if from == State::Suspended {
+        settle(s)
+    } else {
+        from
+    }
 }
 
 fn call_mut<'a>(calls: &'a mut [CallState], id: &CallId) -> Option<&'a mut CallState> {
@@ -1405,5 +1405,111 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(user_rejected.state, State::Compose);
         assert!(user_rejected.history.is_empty());
+    }
+
+    #[test]
+    fn run_claimed_leaves_calls_and_waits_unchanged() {
+        let wait = Wait::Approval {
+            id: WaitId::new("approve"),
+            call: CallId::new("c1"),
+        };
+        let mut s = RunState::new(RunId::new("r1"));
+        s.state = State::Gate;
+        s.calls.push(CallState {
+            call: ToolCall {
+                id: CallId::new("c1"),
+                name: "grep".into(),
+                arguments: json!({}),
+            },
+            decision: Some(Decision::Await { wait: wait.clone() }),
+            granted: None,
+            started: None,
+            outcome: None,
+        });
+        s.waits.push(wait.clone());
+        let next = fold_one(
+            s.clone(),
+            &rec(
+                1,
+                Event::RunClaimed {
+                    epoch: Epoch::new(1),
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(next.state, State::Gate);
+        assert_eq!(next.epoch, Epoch::new(1));
+        assert_eq!(next.calls[0].decision, s.calls[0].decision);
+        assert_eq!(next.waits, s.waits);
+    }
+
+    #[test]
+    fn child_completion_clears_wait_outside_suspended() {
+        let child = RunId::new("kid");
+        let mut s = RunState::new(RunId::new("r1"));
+        s.state = State::Gate;
+        s.waits.push(Wait::Child {
+            id: WaitId::new("kid-wait"),
+            child: child.clone(),
+        });
+        let completion = Completion {
+            child,
+            end_seq: Seq::new(2),
+            reason: StopReason::Completed,
+            output: Some("ok".into()),
+            usage: Usage::default(),
+            untrusted: false,
+        };
+        let next = fold_one(s, &rec(1, Event::ChildCompleted { completion })).unwrap();
+        assert_eq!(next.state, State::Gate);
+        assert!(next.waits.is_empty());
+        assert_eq!(next.undelivered.len(), 1);
+    }
+
+    #[test]
+    fn tool_gated_child_wait_skips_already_completed_children() {
+        let child = RunId::new("kid");
+        let call = CallId::new("c1");
+        let mut s = RunState::new(RunId::new("r1"));
+        s.state = State::Gate;
+        s.calls.push(CallState {
+            call: ToolCall {
+                id: call.clone(),
+                name: "await_child".into(),
+                arguments: json!({}),
+            },
+            decision: None,
+            granted: None,
+            started: None,
+            outcome: None,
+        });
+        s.undelivered.push(Completion {
+            child: child.clone(),
+            end_seq: Seq::new(2),
+            reason: StopReason::Completed,
+            output: Some("ok".into()),
+            usage: Usage::default(),
+            untrusted: false,
+        });
+        let next = fold_one(
+            s,
+            &rec(
+                1,
+                Event::ToolGated {
+                    call,
+                    decision: Decision::Await {
+                        wait: Wait::Child {
+                            id: WaitId::new("kid-wait"),
+                            child,
+                        },
+                    },
+                    by: None,
+                    tags: vec![],
+                },
+            ),
+        )
+        .unwrap();
+        assert!(next.waits.is_empty());
+        assert_eq!(next.state, State::Compose);
     }
 }

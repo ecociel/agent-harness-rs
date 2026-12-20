@@ -22,7 +22,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     },
                 ) => event,
                 _ => Event::ToolGated {
-                    call: id,
+                    call: id.clone(),
                     decision: Decision::Deny {
                         reason: format!("unknown tool: {}", call.name),
                     },
@@ -32,7 +32,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             }
         } else {
             hook.unwrap_or_else(|| Event::ToolGated {
-                call: id,
+                call: id.clone(),
                 decision: Decision::Deny {
                     reason: format!("tool not allowed: {}", call.name),
                 },
@@ -40,6 +40,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 tags: Vec::new(),
             })
         };
+        let event = allow_if_granted(&state, event);
         self.record_step(state, epoch, event).await
     }
 
@@ -164,7 +165,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         let batch = self.collect_read_batch(&state, first, rest).await?;
         let keys: Vec<IdemKey> = batch
             .iter()
-            .map(|call| tool_key(&state.id, &call.id))
+            .map(|call| tool_key(&state.id, state.seq, &call.id))
             .collect();
         let started: Vec<Event> = batch
             .iter()
@@ -239,7 +240,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         call: ToolCall,
         effect: Effect,
     ) -> Result<RunState, WriteError> {
-        let key = tool_key(&state.id, &id);
+        let key = tool_key(&state.id, state.seq, &id);
         let started = Event::ToolStarted {
             call: id.clone(),
             effect,
@@ -356,12 +357,36 @@ pub(super) fn gate_now(state: &RunState, call: &CallId, event: Option<&Event>) -
         Decision::Deny { reason } => GateNow::Refuse(reason.clone()),
         Decision::Halt { .. } => GateNow::Halt,
         Decision::Await { wait } => {
-            let same = state
-                .calls
-                .iter()
-                .any(|c| &c.call.id == call && c.granted.as_ref() == Some(wait.id()));
-            if same { GateNow::Run } else { GateNow::Ask }
+            if granted(state, call, wait.id()) {
+                GateNow::Run
+            } else {
+                GateNow::Ask
+            }
         }
+    }
+}
+
+fn granted(state: &RunState, call: &CallId, wait: &WaitId) -> bool {
+    state
+        .calls
+        .iter()
+        .any(|c| &c.call.id == call && c.granted.as_ref() == Some(wait))
+}
+
+fn allow_if_granted(state: &RunState, event: Event) -> Event {
+    match event {
+        Event::ToolGated {
+            call,
+            decision: Decision::Await { wait },
+            by,
+            tags,
+        } if granted(state, &call, wait.id()) => Event::ToolGated {
+            call,
+            decision: Decision::Allow,
+            by,
+            tags,
+        },
+        other => other,
     }
 }
 
@@ -381,8 +406,8 @@ pub(super) fn required(calls: &[CallId]) -> Result<CallId, crate::HarnessError> 
         .ok_or_else(|| crate::HarnessError::Unavailable("step had no call".into()))
 }
 
-pub(super) fn tool_key(run: &RunId, call: &CallId) -> IdemKey {
-    IdemKey::new(format!("{run}:{call}"))
+pub(super) fn tool_key(run: &RunId, seq: Seq, call: &CallId) -> IdemKey {
+    IdemKey::new(format!("{run}:{}:{call}", seq.as_u64()))
 }
 
 pub(super) enum GateNow {
