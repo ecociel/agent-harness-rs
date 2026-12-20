@@ -347,8 +347,10 @@ pub(super) fn stop_key(run: &RunId, seq: Seq) -> IdemKey {
     IdemKey::new(format!("{run}:stop:{}", seq.as_u64()))
 }
 
-pub(super) fn wait_key(run: &RunId, turn: u32, wait: &WaitId) -> IdemKey {
-    IdemKey::new(format!("{run}:wait:{turn}:{}", wait.as_str()))
+/// Keys a wait's resolution by the seq it follows. A rerun may open a wait
+/// under an id that already resolved, and that resolution must still write.
+pub(super) fn wait_key(run: &RunId, seq: Seq, wait: &WaitId) -> IdemKey {
+    IdemKey::new(format!("{run}:wait:{}:{}", seq.as_u64(), wait.as_str()))
 }
 
 pub(super) fn compact_key(run: &RunId, turn: u32) -> IdemKey {

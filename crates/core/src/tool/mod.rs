@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{IdemKey, ResolvedWait, RunId, RunState, Tag, ToolCall};
+use crate::{IdemKey, ResolvedWait, RunId, RunState, Tag, ToolCall, Wait};
 
 /// How much harm a call can do. Ordered so a policy can compare against a
 /// threshold.
@@ -137,6 +137,18 @@ pub enum ToolError {
     Duplicate(String),
     #[error("{0}")]
     Failed(String),
+    /// [`Tool::call`] returns this when the call needs `wait` before it can
+    /// finish, such as a sign-in on
+    /// `Wait::Connector { id, call: ctx.call.id }`. The run journals
+    /// `ToolAwaited` with `tags` and parks, and the wait resolves as a gate's
+    /// wait would. A connector resolved `Approved` or `Rerun` gates the call
+    /// again and runs it under a new key, and the tool finds the wait in
+    /// [`ToolCtx::resolved`]. `Rejected` or `Expired` settles the call as
+    /// denied, and the run goes on. Use a new id each time, such as one made
+    /// from [`ToolCtx::key`], so a late signal meant for an earlier wait
+    /// cannot resolve this one.
+    #[error("waiting on {}", .wait.id().as_str())]
+    Await { wait: Wait, tags: Vec<Tag> },
 }
 
 /// Boxed future a [`Tool`] or a [`ToolSource`] returns.
@@ -183,13 +195,14 @@ pub struct ToolCtx<'a> {
     /// The call it runs: the model's, with the arguments of the gate ruling
     /// it runs under, redacted as journaled.
     pub call: &'a ToolCall,
-    /// The idempotency key on `ToolStarted`.
+    /// The idempotency key on `ToolStarted`. A rerun gets a new one.
     pub key: &'a IdemKey,
-    /// The tags of the gate ruling the call runs under.
+    /// The tags of the gate ruling the call runs under, or of the approval
+    /// its tool asked for.
     pub tags: &'a [Tag],
     /// The waits that held this call, in the order they resolved, each with
-    /// its signal, such as the approval that let it run. Empty when no wait
-    /// held it.
+    /// its signal, such as the approval that let it run or the sign-in it
+    /// asked for on an earlier run. Empty when no wait held it.
     pub resolved: &'a [ResolvedWait],
 }
 

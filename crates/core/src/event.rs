@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 
 /// The journal format version every `Recorded` carries.
-pub const SCHEMA_VERSION: u16 = 8;
+pub const SCHEMA_VERSION: u16 = 9;
 
 /// Wall-clock time in unix milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -551,6 +551,16 @@ pub enum Event {
     ToolLost {
         call: CallId,
     },
+    /// A started call ended without a result because it needs `wait` first,
+    /// such as a sign-in. `tags` describe the wait for a client, as a gate's
+    /// tags describe its ruling. The run parks, and the resolution reruns or
+    /// settles the call as it would a gate's wait. Absent before schema 9.
+    ToolAwaited {
+        call: CallId,
+        wait: Wait,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<Tag>,
+    },
     WaitResolved {
         wait: WaitId,
         signal: Signal,
@@ -722,7 +732,17 @@ mod tests {
              json!({"kind": "tool_started", "call": "c1", "effect": "once", "key": "k1"})),
             (Event::ToolDone { call: c1.clone(), outcome: ToolOutcome::Ok { content: "42".into(), meta: None }, untrusted: false },
              json!({"kind": "tool_done", "call": "c1", "outcome": {"kind": "ok", "content": "42"}})),
-            (Event::ToolLost { call: c1 }, json!({"kind": "tool_lost", "call": "c1"})),
+            (Event::ToolLost { call: c1.clone() }, json!({"kind": "tool_lost", "call": "c1"})),
+            (Event::ToolAwaited { call: c1.clone(),
+                wait: Wait::Connector { id: WaitId::new("sign-in"), call: c1.clone() },
+                tags: vec![Tag { key: "connector_id".into(), value: "github".into() }] },
+             json!({"kind": "tool_awaited", "call": "c1",
+                "wait": {"kind": "connector", "id": "sign-in", "call": "c1"},
+                "tags": [{"key": "connector_id", "value": "github"}]})),
+            (Event::ToolAwaited { call: c1.clone(),
+                wait: Wait::Approval { id: WaitId::new("w2"), call: c1 }, tags: vec![] },
+             json!({"kind": "tool_awaited", "call": "c1",
+                "wait": {"kind": "approval", "id": "w2", "call": "c1"}})),
             (Event::WaitResolved { wait: WaitId::new("w1"),
                 signal: Signal::rejected("denied by cfo", Some("cfo".into())) },
              json!({"kind": "wait_resolved", "wait": "w1",

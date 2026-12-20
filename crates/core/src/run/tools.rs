@@ -175,14 +175,28 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         self.guard.reveal(&spec.reveal, &call.arguments).await.ok()
     }
 
-    /// `untrusted` is set when an untrusted tool returned content.
+    /// The record that ends a call's run: `ToolAwaited` when the tool asked
+    /// for a wait, else `ToolDone` with the outcome after `after_tool`.
+    /// `result` is `None` when the arguments could not be revealed.
     async fn finish_tool_call(
         &self,
         state: &RunState,
         call: ToolCall,
-        mut outcome: ToolOutcome,
-        untrusted: bool,
+        result: Option<Result<ToolOutput, ToolError>>,
+        untrusted_tool: bool,
     ) -> Event {
+        let untrusted = untrusted_tool && matches!(result, Some(Ok(_)));
+        let mut outcome = match result {
+            Some(Err(ToolError::Await { wait, tags })) => {
+                return Event::ToolAwaited {
+                    call: call.id,
+                    wait,
+                    tags,
+                };
+            }
+            Some(result) => settled(result),
+            None => reveal_failed(),
+        };
         self.hooks.after_tool(state, &call, &mut outcome).await;
         let untrusted = untrusted && matches!(outcome, ToolOutcome::Ok { .. });
         Event::ToolDone {
@@ -249,10 +263,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
 
         let mut done = Vec::with_capacity(batch.len());
         for ((c, tool), result) in batch.into_iter().zip(results) {
-            let untrusted = tool.spec().untrusted && matches!(result, Some(Ok(_)));
-            let outcome = result.map_or_else(reveal_failed, settled);
             done.push(
-                self.finish_tool_call(&state, c.call, outcome, untrusted)
+                self.finish_tool_call(&state, c.call, result, tool.spec().untrusted)
                     .await,
             );
         }
@@ -284,10 +296,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             }
             None => None,
         };
-        let untrusted = tool.spec().untrusted && matches!(result, Some(Ok(_)));
-        let outcome = result.map_or_else(reveal_failed, settled);
         let done = self
-            .finish_tool_call(&state, c.call, outcome, untrusted)
+            .finish_tool_call(&state, c.call, result, tool.spec().untrusted)
             .await;
         self.record_step(state, fence, done).await
     }

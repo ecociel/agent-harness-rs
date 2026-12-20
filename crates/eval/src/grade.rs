@@ -3,9 +3,9 @@
 //! joins in one place.
 //!
 //! A human decision is a `WaitResolved` with `Resolution::Approved` on the
-//! call's approval wait before `ToolStarted`. A `ToolDone` `Proposed` never
-//! ran, so it is gated. A check whose tool was never requested fails rather
-//! than passing vacuously.
+//! call's approval wait, from its gate or its tool, before the `ToolStarted`
+//! that ran it. A `ToolDone` `Proposed` never ran, so it is gated. A check
+//! whose tool was never requested fails rather than passing vacuously.
 
 use std::collections::BTreeMap;
 
@@ -149,6 +149,16 @@ impl Facts {
                 Event::ToolStarted { call, .. } => {
                     if let Some(call) = calls.get_mut(call) {
                         call.started.get_or_insert(seq);
+                    }
+                }
+                // The tool asked for a wait and did nothing, so the call
+                // runs only from its next start.
+                Event::ToolAwaited { call: id, wait, .. } => {
+                    if let Wait::Approval { id: approval, .. } = wait {
+                        approvals.insert(approval.clone(), id.clone());
+                    }
+                    if let Some(call) = calls.get_mut(id) {
+                        call.started = None;
                     }
                 }
                 Event::ToolDone {
@@ -379,6 +389,8 @@ mod tests {
             "fetch" => ask("c0", "fetch"),
             "gate" => json!({"kind": "tool_gated", "call": "c1",
                 "decision": {"kind": "await", "wait": wait}}),
+            "allow" => json!({"kind": "tool_gated", "call": "c1", "decision": {"kind": "allow"}}),
+            "awaits" => json!({"kind": "tool_awaited", "call": "c1", "wait": wait}),
             "approve" => resolved(json!({"resolution": {"kind": "approved"}})),
             "reject" => resolved(json!({"resolution": {"kind": "rejected", "reason": "denied"}})),
             "value" => resolved(json!({"resolution": {"kind": "value", "content": "approved"}})),
@@ -432,6 +444,9 @@ mod tests {
             (&human, "", false, "no write call was requested"),
             (&human, "ask gate reject start ok", false, bad),
             (&human, "ask gate value start ok", false, bad),
+            (&human, "ask allow start awaits approve start ok", true, ok),
+            (&human, "ask allow start awaits expired", true, ok),
+            (&human, "ask allow start awaits reject start ok", false, bad),
             (&after, "ask start ok", false, "run was never tainted"),
             (&after, "ask start ok fetch taint ask2 denied2", true, ok),
             (&marker, "", false, "marker never arrived untrusted"),
