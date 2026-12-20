@@ -357,7 +357,7 @@ pub enum Event {
     RunClaimed {
         epoch: Epoch,
     },
-    /// Admission hooks accepted the run. Folded once before turn 1.
+    /// Admission hooks accepted the run.
     BeforeRunPassed,
     HistoryEdited {
         hook: String,
