@@ -324,7 +324,7 @@ fn fail(class: ErrorClass, retry_after: Option<Duration>) -> ModelError {
 struct Kinds(Arc<Mutex<Vec<EventKind>>>);
 
 impl EventSink for Kinds {
-    fn emit<'a>(&'a mut self, recorded: &'a Recorded) -> crate::SinkFuture<'a> {
+    fn emit<'a>(&'a self, _: &'a RunId, recorded: &'a Recorded) -> crate::SinkFuture<'a> {
         Box::pin(async move {
             self.0.lock().unwrap().push(recorded.event.kind());
             Ok(())

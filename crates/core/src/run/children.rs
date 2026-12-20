@@ -270,11 +270,12 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 crate::State::Done | crate::State::Stopped | crate::State::Failed
             );
             let batch = [event];
+            let after = parent_state.seq;
             match self
                 .journal
                 .append(
                     &parent,
-                    parent_state.seq,
+                    after,
                     parent_state.epoch,
                     &key,
                     self.clock.now(),
@@ -283,6 +284,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 .await
             {
                 Ok(_) => {
+                    let fresh = self.journal.read(&parent, after).await?;
+                    emit(&self.sinks, &parent, &fresh).await;
                     if !terminal {
                         self.waker.wake(&parent, &completion).await;
                     }
@@ -342,6 +345,15 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         };
         let turn = state.turn;
         let state = self.record_step(state, epoch, started).await?;
+        let child_run = child_id(&state.id, id, turn);
+        let after = self
+            .journal
+            .read(&child_run, Seq::new(0))
+            .await
+            .map_err(WriteError::Other)?
+            .last()
+            .map(|rec| rec.seq)
+            .unwrap_or(Seq::new(0));
         let Started { child, spawned } = start_child(
             &self.journal,
             &state.id,
@@ -353,6 +365,12 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         )
         .await
         .map_err(WriteError::Other)?;
+        let fresh = self
+            .journal
+            .read(&child, after)
+            .await
+            .map_err(WriteError::Other)?;
+        emit(&self.sinks, &child, &fresh).await;
         let mut outcome = ToolOutcome::Ok {
             content: child.as_str().to_owned(),
         };

@@ -39,8 +39,8 @@ use crate::{
     CallId, ChildTask, CompactionPlan, Completion, Decision, Epoch, Event, EventKind, EventSink,
     HookList, Hooks, IdemKey, Journal, Message, ModelContext, ModelProvider, NoCompact, Pin,
     Recorded, Request, Role, RunId, RunInput, RunMeta, RunState, Seq, Signal, Started, Step,
-    StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Verdict, Wait, WaitId, fold,
-    fold_one, legal, next, observe, start_child,
+    StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Verdict, Wait, WaitId, child_id,
+    fold, fold_one, legal, next, observe, start_child,
 };
 
 /// Builtin that starts a durable child. Enabled when `Pin.tools` has this key.
@@ -240,7 +240,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                                 continue;
                             }
                             Err(WriteError::Idempotency(s)) => {
-                                state = self.sync(*s).await?;
+                                let recovered = *s;
+                                let after = recovered.seq;
+                                state = self.catch_up(recovered, after).await?;
                                 continue;
                             }
                             Err(WriteError::Other(err)) => return Err(err),
@@ -258,7 +260,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                         return Ok(Outcome::Parked(state));
                     }
                     self.clock.sleep_until(until).await;
-                    state = self.sync(state).await?;
+                    let after = state.seq;
+                    state = self.catch_up(state, after).await?;
                 }
                 step => match self.act(state, step, epoch, input).await {
                     Ok(next_state) => state = next_state,
@@ -272,14 +275,6 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
 
     async fn load(&self, run: &RunId) -> Result<RunState, crate::HarnessError> {
         fold(run, &self.journal.read(run, Seq::new(0)).await?)
-    }
-
-    async fn sync(&self, mut state: RunState) -> Result<RunState, crate::HarnessError> {
-        let fresh = self.journal.read(&state.id, state.seq).await?;
-        for rec in fresh {
-            state = fold_one(state, &rec)?;
-        }
-        Ok(state)
     }
 
     async fn continue_run(
@@ -595,7 +590,7 @@ mod write;
 
 use children::{background_enabled, background_spec};
 use tools::{required, tool_key};
-use write::{WriteError, cancel_key, compact_key, step_key, still_legal, wait_key};
+use write::{WriteError, cancel_key, compact_key, emit, step_key, still_legal, wait_key};
 
 #[cfg(test)]
 mod tests;
