@@ -17,6 +17,10 @@ Features a host needs to run every agent turn through `Agent::run` (longshift#10
 - `ModelStarted` stores a `RequestRecord` instead of the whole request. `RequestRecord::rebuild` and `requests` rebuild the exact request, checked by a canonical hash (#94, closes #83).
 - A reply cut off at the token limit or refused answers its tool calls as skipped. Anthropic `model_context_window_exceeded` maps to `Length` (#85).
 
+### Fixed
+
+- A reply whose every tool call has unreadable arguments goes back to the model with each call's error. It failed the run with `IllegalTransition { from: Model, event: "model_done" }`.
+
 ### Breaking
 
 - `Agent::run`, `signal`, `steer` and `run_child` take a `&CancelToken`. `Agent::cancel` is removed; use `stop(run, StopReason::Cancelled, None)`.

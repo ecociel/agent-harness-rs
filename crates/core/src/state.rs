@@ -142,7 +142,7 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Compose, E::RunStopping, &[S::Closing]),
     (S::Compose, E::RunEnded, &[S::Done, S::Stopped, S::Failed]),
 
-    (S::Model, E::ModelDone, &[S::Gate, S::Verify, S::Closing]),
+    (S::Model, E::ModelDone, &[S::Gate, S::Verify, S::Compose, S::Closing]),
     (S::Model, E::ModelFailed, &[S::Compose, S::Closing]),
     (S::Model, E::ModelLost, &[S::Compose]),
     (S::Model, E::ChildCompleted, &[S::Model]),
