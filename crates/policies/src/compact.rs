@@ -345,6 +345,7 @@ mod tests {
             id: CallId::new("c1"),
             name: "search".into(),
             arguments: json!({"q": "rust"}),
+            invalid: None,
         };
         let plain = msg(Role::Assistant, "go", Vec::new());
         let with = with_tools(msg(Role::Assistant, "go", Vec::new()), vec![call]);
