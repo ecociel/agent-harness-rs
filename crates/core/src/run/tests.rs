@@ -1112,12 +1112,14 @@ fn a_passed_deadline_expires_and_a_future_deadline_parks() {
     let timer = Wait::Timer {
         id: WaitId::new("timer"),
         until,
+        call: CallId::new("c1"),
     };
+    let hits = Arc::new(AtomicUsize::new(0));
     let mut hooks = HookList::new();
     hooks.push("timer", AlwaysAwait(timer));
     let mut worker = agent(
         vec![Ok(call("c1", "grep")), Ok(text("ticked"))],
-        grep(&Arc::new(AtomicUsize::new(0))),
+        grep(&hits),
         hooks,
     );
     assert!(matches!(
@@ -1140,6 +1142,13 @@ fn a_passed_deadline_expires_and_a_future_deadline_parks() {
             }
         } if wait.as_str() == "timer"
     )));
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+    assert!(
+        state
+            .history
+            .iter()
+            .any(|message| message.role == Role::Tool && message.content == "42")
+    );
     assert_eq!(answer(&state).as_deref(), Some("ticked"));
 }
 
@@ -1159,15 +1168,10 @@ fn cancel_while_parked_ends_cancelled() {
     let missing = RunId::new("missing");
     let err = ready(worker.cancel(&missing)).unwrap_err();
     assert!(
-        matches!(
-            err,
-            HarnessError::IllegalTransition {
-                from: State::Start,
-                event: "run_stopping",
-            }
-        ) && ready(worker.journal.read(&missing, Seq::new(0)))
-            .unwrap()
-            .is_empty()
+        matches!(err, HarnessError::NoSuchRun)
+            && ready(worker.journal.read(&missing, Seq::new(0)))
+                .unwrap()
+                .is_empty()
     );
     assert!(matches!(
         ready(worker.run(&input)).unwrap(),
@@ -3924,6 +3928,43 @@ fn an_illegal_history_edit_is_not_journaled() {
             .all(|rec| !matches!(rec.event, Event::HistoryEdited { .. }))
     );
     assert!(fold(&input.run, &log).is_ok());
+}
+
+struct AlwaysEdit;
+
+impl Hooks for AlwaysEdit {
+    fn context<'a>(
+        &'a self,
+        _: &'a RunState,
+        _: &'a [crate::Message],
+    ) -> HookFuture<'a, Option<HistoryEdit>> {
+        hook_ready(Some(HistoryEdit {
+            from: 0,
+            to: 0,
+            insert: vec![message(Role::System, "note".into())],
+            source: None,
+            usage: Usage::default(),
+        }))
+    }
+}
+
+#[test]
+fn context_edits_stop_after_the_per_turn_cap() {
+    let input = input("context-cap");
+    let mut hooks = HookList::new();
+    hooks.push("loop", AlwaysEdit);
+    let mut worker = agent(vec![Ok(text("done"))], ToolRegistry::new(), hooks);
+    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        panic!("capped context edits did not finish");
+    };
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let edits = log
+        .iter()
+        .filter(|rec| matches!(&rec.event, Event::HistoryEdited { hook, .. } if hook == "loop"))
+        .count();
+    assert_eq!(edits, crate::MAX_CONTEXT_EDITS_PER_TURN as usize);
+    assert_eq!(state.context_edits, 0);
+    assert_eq!(answer(&state).as_deref(), Some("done"));
 }
 
 #[test]

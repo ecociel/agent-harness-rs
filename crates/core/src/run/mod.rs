@@ -409,8 +409,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 None => {}
             }
         }
-        if let Some(event) = self.hooks.context(&state, &state.history).await {
-            return self.record_step(state, epoch, event).await;
+        if state.context_edits < crate::hooks::MAX_CONTEXT_EDITS_PER_TURN {
+            if let Some(event) = self.hooks.context(&state, &state.history).await {
+                return self.record_step(state, epoch, event).await;
+            }
         }
         let mut request = self.request(&state, model);
         self.hooks.before_model(&state, &mut request).await;
@@ -546,7 +548,7 @@ fn model_context(state: &RunState, turn: u32, attempt: u32) -> ModelContext {
 
 fn due_timer(state: &RunState, now: Timestamp) -> Option<WaitId> {
     state.waits.iter().find_map(|wait| match wait {
-        Wait::Timer { id, until } if *until <= now => Some(id.clone()),
+        Wait::Timer { id, until, .. } if *until <= now => Some(id.clone()),
         _ => None,
     })
 }
