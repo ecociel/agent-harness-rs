@@ -17,7 +17,7 @@ This workspace includes no database driver, no HTTP client, and no async runtime
 
 `ecociel-agent-core` defines the pure state machine and runner behavior.
 
-- Async `Hooks` let `before_tool`, `check_output`, and other decision points await external checks.
+- Async `Hooks` let `before_tool`, `check_output`, and other decision points await external checks. `before_tool` and `check_output` compose by severity across primary and fallback hooks.
 - Typed `Resolution` and `Signal` constructors (`Signal::approved`, `Signal::rejected`, `Signal::expired`, `Signal::rerun`, and `Signal::value`) resolve waits with audit reasons.
 - `Agent::resolve_wait` records a wait resolution without resuming execution so a later `Agent::run` can drive the next turn.
 - `RunMeta` pins `owner`, `tenant`, and `tags` on `Pin`, passes them to `ModelContext`, and inherits them into child runs.
@@ -53,7 +53,7 @@ Enabling a feature adds re-exports and helpers and never changes the behavior of
 | `testing` | No | `ecociel-agent-core/testing` (`ScriptedProvider`) |
 
 With both default features enabled (`policies` and `redact`), `default_agent` wires `default_hooks` in the fallback tier and universal `Rules` redaction in one call.
-User hooks added with `HookList::push` always run ahead of those fallbacks.
+User hooks added with `HookList::push` run in the primary tier; fallback validators still participate through severity merge.
 
 ## Bare core and default facade
 
@@ -95,6 +95,9 @@ Run either command to get started.
 - Run `cargo run --no-default-features --example bare_core` to run the core crate with zero optional features.
 
 ## Crate
+
+Current release is `0.4.0`.
+See [CHANGELOG.md](CHANGELOG.md) for breaking API notes (`EventSink::emit`, child epoch, hook precedence) and the [#69](https://github.com/ecociel/agent-harness-rs/issues/69) correctness fixes.
 
 Minimum supported Rust is 1.88.
 The license is MIT.
