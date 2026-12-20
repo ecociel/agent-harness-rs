@@ -20,7 +20,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             if !still_legal(&state, std::slice::from_ref(&event), self.clock.now()) {
                 return Err(crate::HarnessError::StaleSignal);
             }
-            let (epoch, key) = (state.epoch, wait_key(run, wait));
+            let (epoch, key) = (state.epoch, wait_key(run, state.turn, wait));
             return match self.write(state, epoch, key, event).await {
                 Ok(state) => Ok(state),
                 Err(crate::HarnessError::Idempotency) => Err(crate::HarnessError::StaleSignal),

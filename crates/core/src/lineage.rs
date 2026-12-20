@@ -1,8 +1,9 @@
-//! Derived child runs. The id is `child:{parent}:{call}`.
+//! Derived child runs. The id is `child:{parent}:{turn}:{call}`.
 //!
-//! `call` is the tool [`CallId`]. The same call always names the same child.
-//! The id uses no clock and no randomness. Only the child's journal is written
-//! here. The runner records `ChildSpawned` on the parent.
+//! `call` is the tool [`CallId`] and `turn` is the parent turn that spawned it.
+//! The same `(turn, call)` always names the same child. The id uses no clock
+//! and no randomness. Only the child's journal is written here. The runner
+//! records `ChildSpawned` on the parent.
 //!
 //! [`unfinished_children`] returns every non-terminal run whose `RunStarted`
 //! named a parent. The host supplies the run list.
@@ -76,9 +77,9 @@ pub struct ChildPin {
     pub tainted: bool,
 }
 
-/// The child run a spawn of `call` under `parent` always reaches.
-pub fn child_id(parent: &RunId, call: &CallId) -> RunId {
-    RunId::new(format!("child:{parent}:{}", call.as_str()))
+/// The child run a spawn of `call` under `parent` on `turn` always reaches.
+pub fn child_id(parent: &RunId, call: &CallId, turn: u32) -> RunId {
+    RunId::new(format!("child:{parent}:{turn}:{}", call.as_str()))
 }
 
 /// A durable child start and the parent event the runner must record.
@@ -97,14 +98,15 @@ pub async fn start_child<J: Journal>(
     journal: &J,
     parent: &RunId,
     call: &CallId,
+    turn: u32,
     task: &ChildTask,
     child_pin: &ChildPin,
     at: Timestamp,
 ) -> Result<Started, HarnessError> {
-    let child = child_id(parent, call);
+    let child = child_id(parent, call, turn);
     let spawned = Event::ChildSpawned {
         child: child.clone(),
-        key: ChildKey::new(call.as_str()),
+        key: ChildKey::new(format!("{turn}:{}", call.as_str())),
         task: task.clone(),
     };
     let started = Event::RunStarted {
@@ -264,6 +266,7 @@ mod tests {
             &journal,
             &parent,
             &call,
+            1,
             &task,
             &ChildPin {
                 pin: pin(),
@@ -276,6 +279,7 @@ mod tests {
             &journal,
             &parent,
             &call,
+            1,
             &task,
             &ChildPin {
                 pin: pin(),
@@ -286,7 +290,7 @@ mod tests {
         .unwrap();
         assert_eq!(again.child, first.child);
         assert_eq!(again.spawned, first.spawned);
-        assert_eq!(first.child.as_str(), "child:parent:c1");
+        assert_eq!(first.child.as_str(), "child:parent:1:c1");
         let child_log = ready(journal.read(&first.child, Seq::new(0))).unwrap();
         assert_eq!(child_log.len(), 1);
         assert!(matches!(
@@ -314,6 +318,7 @@ mod tests {
             &journal,
             &parent,
             &call,
+            1,
             &task,
             &ChildPin {
                 pin: pin(),
@@ -327,6 +332,7 @@ mod tests {
             &journal,
             &parent,
             &call,
+            1,
             &task,
             &ChildPin {
                 pin: pin(),
@@ -372,6 +378,7 @@ mod tests {
                 &journal,
                 &parent,
                 &CallId::new(name),
+                1,
                 &task,
                 &ChildPin {
                     pin: pin(),
@@ -488,6 +495,7 @@ mod tests {
             &journal,
             &parent,
             &call,
+            1,
             &task,
             &ChildPin {
                 pin: narrowed.clone(),
@@ -503,6 +511,7 @@ mod tests {
             &journal,
             &parent,
             &call,
+            1,
             &task,
             &ChildPin {
                 pin: loose,
