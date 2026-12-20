@@ -214,7 +214,7 @@ fn rebuild_requests(run: &RunId, log: &[Recorded], fresh: &[Recorded]) {
     }
 }
 
-/// `log` as Postgres `jsonb` gives it back (measured on Postgres 17): object
+/// `log` as Postgres `jsonb` gives it back (measured on Postgres 16): object
 /// keys ordered by length then bytes, and each number in plain decimal, so
 /// `-0.0` reads back as `0.0` and `1e17` as `100000000000000000`.
 #[cfg(test)]
