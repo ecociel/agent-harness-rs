@@ -8,8 +8,8 @@ use super::*;
 use crate::{ResolvedWait, Tag, ToolTexts};
 
 /// Box-host's connector call in small. It asks for a sign-in until the
-/// person has signed in `needs` times, under one id per call, so a second
-/// sign-in reuses the first one's id. It records what each run saw.
+/// person has signed in `needs` times, under a new id each run. It records
+/// what each run saw.
 struct Connect {
     spec: ToolSpec,
     needs: usize,
@@ -55,7 +55,10 @@ impl Tool for Arc<Connect> {
             .count();
         Box::pin(std::future::ready(if signed_in < self.needs {
             Err(ToolError::Await {
-                wait: sign_in(ctx.call.id.as_str()),
+                wait: Wait::Connector {
+                    id: WaitId::new(format!("sign-in:{}", ctx.key)),
+                    call: ctx.call.id.clone(),
+                },
                 tags: card(),
             })
         } else {
@@ -64,11 +67,24 @@ impl Tool for Arc<Connect> {
     }
 }
 
-fn sign_in(call: &str) -> Wait {
-    Wait::Connector {
-        id: WaitId::new(format!("sign-in:{call}")),
-        call: CallId::new(call),
-    }
+/// The calls the run waits on, in the order their waits opened.
+fn waiting_on(state: &RunState) -> Vec<&str> {
+    state
+        .waits
+        .iter()
+        .filter_map(|w| w.call().map(CallId::as_str))
+        .collect()
+}
+
+/// The open wait that holds `call`.
+fn wait_of(state: &RunState, call: &str) -> Wait {
+    let held = |w: &&Wait| w.call().is_some_and(|c| c.as_str() == call);
+    state
+        .waits
+        .iter()
+        .find(held)
+        .cloned()
+        .expect("no open wait")
 }
 
 /// What box-host's connector card shows.
@@ -244,8 +260,8 @@ fn a_tool_asks_for_a_sign_in_and_runs_again_once_the_person_signs_in() {
     let mut worker = agent(replies, tools(&connect, &[]), HookList::new());
 
     let state = parked(&mut worker, &case);
-    let wait = sign_in("c1");
-    assert_eq!(state.waits, std::slice::from_ref(&wait));
+    assert_eq!(waiting_on(&state), ["c1"]);
+    let wait = state.waits[0].clone();
     assert_eq!(state.calls[0].tags, card());
     let log = log_of(&worker, &case.run);
     assert_eq!(
@@ -317,7 +333,7 @@ fn a_worker_that_dies_after_the_wait_resumes_into_the_same_wait() {
     assert_eq!(connect.hits(), 1);
     let done = ready(worker.signal(
         &case.run,
-        sign_in("c1").id(),
+        first.waits[0].id(),
         Signal::rerun(None),
         &CancelToken::new(),
     ))
@@ -351,7 +367,7 @@ fn a_worker_that_dies_after_the_wait_resumes_into_the_same_wait() {
     worker.model = ScriptedProvider::new(vec![Ok(text("synced it"))]);
     let state = parked(&mut worker, &case);
     let log = log_of(&worker, &case.run);
-    assert_eq!(state.waits, [sign_in("c1")]);
+    assert_eq!(waiting_on(&state), ["c1"]);
     assert_eq!(
         (
             count(&log, |e| e.kind() == EventKind::ToolLost),
@@ -389,10 +405,9 @@ fn a_dismissed_or_expired_sign_in_settles_the_call_and_the_run_goes_on() {
         let connect = connect(Effect::Idempotent, 1);
         let replies = vec![Ok(call("c1", "connect")), Ok(text("after"))];
         let mut worker = agent(replies, tools(&connect, &[]), HookList::new());
-        parked(&mut worker, &case);
+        let wait = parked(&mut worker, &case).waits[0].clone();
         let state =
-            ready(worker.signal(&case.run, sign_in("c1").id(), signal, &CancelToken::new()))
-                .unwrap();
+            ready(worker.signal(&case.run, wait.id(), signal, &CancelToken::new())).unwrap();
         assert_eq!(
             (state.state, state.stop, answer(&state).as_deref()),
             (State::Done, Some(StopReason::Completed), Some("after")),
@@ -419,15 +434,14 @@ fn allowed_siblings_wait_for_the_sign_in_and_run_however_it_resolves() {
             Ok(text("after")),
         ];
         let mut worker = agent(replies, tools(&connect, &[&send]), HookList::new());
-        parked(&mut worker, &case);
+        let wait = parked(&mut worker, &case).waits[0].clone();
         assert_eq!(hits(&send), 0, "{reads}");
         assert_eq!(
             story(&log_of(&worker, &case.run), "c2"),
             [EventKind::ToolGated]
         );
         let state =
-            ready(worker.signal(&case.run, sign_in("c1").id(), signal, &CancelToken::new()))
-                .unwrap();
+            ready(worker.signal(&case.run, wait.id(), signal, &CancelToken::new())).unwrap();
         assert_eq!(hits(&send), 1, "{reads}");
         assert_eq!(
             replies_of(&state.history),
@@ -446,10 +460,10 @@ fn allowed_siblings_wait_for_the_sign_in_and_run_however_it_resolves() {
     ];
     let mut worker = agent(replies, tools(&connect, &[&lookup]), HookList::new());
     let state = parked(&mut worker, &case);
-    assert_eq!(state.waits, [sign_in("c2")]);
+    assert_eq!(waiting_on(&state), ["c2"]);
     let state = ready(worker.signal(
         &case.run,
-        sign_in("c2").id(),
+        state.waits[0].id(),
         Signal::rerun(None),
         &CancelToken::new(),
     ))
@@ -504,10 +518,11 @@ fn an_approved_call_that_needs_a_sign_in_runs_after_it_without_a_second_approval
         &CancelToken::new(),
     ))
     .unwrap();
-    assert_eq!(state.waits, [sign_in("c1")]);
+    assert_eq!(waiting_on(&state), ["c1"]);
+    let sign_in = state.waits[0].clone();
     let state = ready(worker.signal(
         &case.run,
-        sign_in("c1").id(),
+        sign_in.id(),
         Signal::rerun(ada()),
         &CancelToken::new(),
     ))
@@ -526,7 +541,7 @@ fn an_approved_call_that_needs_a_sign_in_runs_after_it_without_a_second_approval
                 signal: Signal::approved(ada()),
             },
             ResolvedWait {
-                wait: sign_in("c1"),
+                wait: sign_in,
                 signal: Signal::rerun(ada()),
             },
         ]
@@ -545,26 +560,33 @@ fn an_approved_call_that_needs_a_sign_in_runs_after_it_without_a_second_approval
 }
 
 #[test]
-fn a_rerun_may_ask_for_a_sign_in_again_under_the_same_id() {
+fn a_rerun_may_ask_for_a_sign_in_again() {
     let case = input("sign-in-twice");
     let connect = connect(Effect::Idempotent, 2);
     let replies = vec![Ok(call("c1", "connect")), Ok(text("synced it"))];
     let mut worker = agent(replies, tools(&connect, &[]), HookList::new());
-    parked(&mut worker, &case);
+    let first = parked(&mut worker, &case).waits[0].clone();
     let again = ready(worker.signal(
         &case.run,
-        sign_in("c1").id(),
+        first.id(),
         Signal::rerun(None),
         &CancelToken::new(),
     ))
     .unwrap();
     assert_eq!(
-        (again.state, &again.waits),
-        (State::Suspended, &vec![sign_in("c1")])
+        (again.state, waiting_on(&again)),
+        (State::Suspended, vec!["c1"])
     );
+    let second = again.waits[0].clone();
+    assert_ne!(second.id(), first.id());
+
+    // A late repeat of the first answer leaves the second sign-in open.
+    let late = ready(worker.resolve_wait(&case.run, first.id(), Signal::rerun(None)));
+    assert_eq!(late.unwrap(), again);
+
     let done = ready(worker.signal(
         &case.run,
-        sign_in("c1").id(),
+        second.id(),
         Signal::rerun(None),
         &CancelToken::new(),
     ))
@@ -581,9 +603,9 @@ fn a_rerun_may_ask_for_a_sign_in_again_under_the_same_id() {
     assert_eq!(connect.seen("c1")[2].resolved.len(), 2);
 
     let records = log.len();
-    let repeat = ready(worker.resolve_wait(&case.run, sign_in("c1").id(), Signal::rerun(None)));
+    let repeat = ready(worker.resolve_wait(&case.run, second.id(), Signal::rerun(None)));
     assert_eq!(repeat.unwrap(), done);
-    let other = ready(worker.resolve_wait(&case.run, sign_in("c1").id(), Signal::expired()));
+    let other = ready(worker.resolve_wait(&case.run, second.id(), Signal::expired()));
     assert!(matches!(other, Err(HarnessError::StaleSignal)));
     assert_eq!(log_of(&worker, &case.run).len(), records);
 }
@@ -634,31 +656,29 @@ impl Journal for Rival {
 
 #[test]
 fn a_resolution_that_loses_a_race_reads_what_won() {
-    let wait = sign_in("c1");
-    let steered = Event::ChildSteered {
-        child: RunId::new("kid"),
-        message: "hurry".into(),
-    };
-    let won = |signal: Signal| {
-        vec![
-            steered.clone(),
+    let rival = |wait: &Wait, won: Option<Signal>| match won {
+        Some(signal) => vec![
+            Event::ChildSteered {
+                child: RunId::new("kid"),
+                message: "hurry".into(),
+            },
             Event::WaitResolved {
                 wait: wait.id().clone(),
                 signal,
             },
-        ]
+        ],
+        None => vec![Event::RunStopping {
+            reason: StopReason::Cancelled,
+            hook: None,
+            detail: None,
+        }],
     };
-    let stopped = vec![Event::RunStopping {
-        reason: StopReason::Cancelled,
-        hook: None,
-        detail: None,
-    }];
     let cases = [
-        (won(Signal::rerun(None)), true),
-        (won(Signal::rejected("no", None)), false),
-        (stopped, false),
+        (Some(Signal::rerun(None)), true),
+        (Some(Signal::rejected("no", None)), false),
+        (None, false),
     ];
-    for (rival, same) in cases {
+    for (won, same) in cases {
         let case = input("race");
         let connect = connect(Effect::Idempotent, 1);
         let mut worker = Agent::new(
@@ -671,8 +691,8 @@ fn a_resolution_that_loses_a_race_reads_what_won() {
         )
         .with_tools(tools(&connect, &[]))
         .with_hooks(allow_hooks());
-        parked(&mut worker, &case);
-        *worker.journal.rival.lock().unwrap() = rival;
+        let wait = parked(&mut worker, &case).waits[0].clone();
+        *worker.journal.rival.lock().unwrap() = rival(&wait, won);
         let got = ready(worker.resolve_wait(&case.run, wait.id(), Signal::rerun(None)));
         let log = log_of(&worker, &case.run);
         if same {
@@ -816,4 +836,158 @@ fn a_crash_at_any_write_around_a_sign_in_ends_the_same() {
         (8, 2),
         "two cuts lose each of the four connector runs and the one send"
     );
+}
+
+/// A read that asks a person from inside the tool, then answers "asked".
+struct Ask(ToolSpec);
+
+impl Tool for Ask {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+
+    fn call<'a>(&'a self, ctx: ToolCtx<'a>, _: &'a Value) -> ToolFuture<'a> {
+        Box::pin(std::future::ready(if ctx.resolved.is_empty() {
+            Err(ToolError::Await {
+                wait: Wait::Approval {
+                    id: WaitId::new(format!("ask:{}", ctx.key)),
+                    call: ctx.call.id.clone(),
+                },
+                tags: Vec::new(),
+            })
+        } else {
+            Ok("asked".into())
+        }))
+    }
+}
+
+type Answer = (&'static str, Signal, StopReason, Vec<(String, String)>);
+
+/// The second call of a read batch `[c1 connect, c2 <tool>]` in which both
+/// calls wait, how the person answers c2 after signing in for c1, how the
+/// run ends and what the model reads. A rejected approval stops the turn.
+fn second_answers() -> [Answer; 2] {
+    [
+        (
+            "connect",
+            Signal::rerun(None),
+            StopReason::Completed,
+            read(&[("c1", "synced"), ("c2", "synced")]),
+        ),
+        (
+            "ask",
+            Signal::rejected("no", None),
+            StopReason::Denied,
+            read(&[("c1", "skipped"), ("c2", "denied: no")]),
+        ),
+    ]
+}
+
+fn two_waits(tool: &str) -> Vec<Result<Response, ModelError>> {
+    vec![
+        Ok(batch(&[("c1", "connect"), ("c2", tool)])),
+        Ok(text("after")),
+    ]
+}
+
+fn with_ask(mut tools: ToolRegistry) -> ToolRegistry {
+    tools.add(Box::new(Ask(spec("ask", Effect::Read)))).unwrap();
+    tools
+}
+
+#[test]
+fn a_second_wait_resolves_while_the_first_call_waits_to_run_again() {
+    for (tool, signal, stop, reads) in second_answers() {
+        let case = host("two-waits");
+        let connect = connect(Effect::Read, 1);
+        let tools = with_ask(tools(&connect, &[]));
+        let mut worker = agent(two_waits(tool), tools, HookList::new());
+        let parked = parked(&mut worker, &case);
+        assert_eq!(waiting_on(&parked), ["c1", "c2"]);
+        let (c1, c2) = (wait_of(&parked, "c1"), wait_of(&parked, "c2"));
+        let first = ready(worker.resolve_wait(&case.run, c1.id(), Signal::rerun(None))).unwrap();
+        assert_eq!((first.state, waiting_on(&first)), (State::Gate, vec!["c2"]));
+
+        let second = ready(worker.resolve_wait(&case.run, c2.id(), signal));
+        assert!(second.is_ok(), "{tool}: {second:?}");
+        let Outcome::Done(end) = ready(worker.run(&case, &CancelToken::new())).unwrap() else {
+            panic!("{tool}: the run did not end");
+        };
+        assert_eq!((end.stop, replies_of(&end.history)), (Some(stop), reads));
+        let log = log_of(&worker, &case.run);
+        assert_eq!(sent_requests(&log, &case.run), worker.model.requests());
+    }
+}
+
+/// Runs `then` once, as the gate rules on c1 again after its sign-in.
+struct Regating(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl Hooks for Regating {
+    fn before_tool<'a>(
+        &'a self,
+        state: &'a RunState,
+        call: &'a ToolCall,
+        _: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        let signed_in = state
+            .calls
+            .iter()
+            .any(|c| c.call.id == call.id && !c.resolved.is_empty());
+        if call.id.as_str() == "c1" && signed_in {
+            if let Some(then) = self.0.lock().unwrap().take() {
+                then();
+            }
+        }
+        hook_ready(None)
+    }
+}
+
+#[test]
+fn a_second_wait_resolves_while_the_gate_rules_on_the_first_call_again() {
+    for (tool, signal, stop, reads) in second_answers() {
+        let case = host("two-waits-regate");
+        let journal = Arc::new(MemJournal::new());
+        let worker = |replies| {
+            Agent::new(
+                Shared(journal.clone()),
+                ScriptedProvider::new(replies),
+                Manual(Mutex::new(Timestamp::new(0))),
+            )
+        };
+        let mut person = worker(Vec::new());
+        let seen = Arc::new(Mutex::new(None));
+        let (run, got) = (case.run.clone(), seen.clone());
+        let regating = Regating(Mutex::new(Some(Box::new(move || {
+            let state = ready(person.load(&run)).unwrap();
+            let c2 = wait_of(&state, "c2");
+            let resolved = ready(person.resolve_wait(&run, c2.id(), signal));
+            let resolved = resolved.map(|s| s.state).map_err(|e| e.to_string());
+            *got.lock().unwrap() = Some((state.state, resolved));
+        }))));
+        let mut hooks = HookList::new();
+        hooks.push("regating", regating);
+        hooks.push_fallback("allow_all", AllowAll);
+        let connect = connect(Effect::Read, 1);
+        let mut driver = worker(two_waits(tool))
+            .with_tools(with_ask(tools(&connect, &[])))
+            .with_hooks(hooks);
+
+        let parked = parked(&mut driver, &case);
+        let c1 = wait_of(&parked, "c1");
+        let end =
+            ready(driver.signal(&case.run, c1.id(), Signal::rerun(None), &CancelToken::new()))
+                .unwrap();
+        let after = match stop {
+            StopReason::Completed => State::Gate,
+            _ => State::Closing,
+        };
+        assert_eq!(
+            seen.lock().unwrap().take(),
+            Some((State::Gate, Ok(after))),
+            "{tool}"
+        );
+        assert_eq!((end.stop, replies_of(&end.history)), (Some(stop), reads));
+        let log = log_of(&driver, &case.run);
+        assert_eq!(sent_requests(&log, &case.run), driver.model.requests());
+    }
 }

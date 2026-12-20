@@ -156,6 +156,7 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Gate, E::ChildCancelRequested, &[S::Gate]),
     (S::Gate, E::RunClaimed, &[S::Gate, S::Compose]),
     (S::Gate, E::RunStopping, &[S::Closing]),
+    (S::Gate, E::WaitResolved, &[S::Gate, S::Closing]),
 
     (S::Tools, E::ToolGated, &[S::Tools, S::Gate, S::Suspended, S::Compose, S::Closing]),
     (S::Tools, E::ToolStarted, &[S::Tools]),
@@ -357,7 +358,13 @@ mod tests {
         };
         assert!(legal(S::Start, &started));
         assert!(!legal(S::Start, &model_started));
-        assert!(legal(S::Suspended, &resolved));
-        assert!(!legal(S::Tools, &resolved));
+        for from in STATES {
+            assert_eq!(
+                legal(from, &resolved),
+                matches!(from, S::Suspended | S::Gate),
+                "{}",
+                from.as_str()
+            );
+        }
     }
 }
