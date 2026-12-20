@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod cancel;
 mod compact;
 mod delta;
 mod error;
@@ -23,6 +24,7 @@ pub mod tool;
 mod wake;
 mod wrap;
 
+pub use cancel::CancelToken;
 pub use compact::{CompactionPlan, Compactor, NoCompact};
 pub use delta::{Delta, DeltaKind, DeltaSink, Deltas};
 pub use error::{HarnessError, RevealError};

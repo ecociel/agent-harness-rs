@@ -6,7 +6,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     pub(super) async fn gate(
         &mut self,
         state: RunState,
-        epoch: Epoch,
+        fence: Fence<'_>,
         calls: &[CallId],
     ) -> Result<RunState, WriteError> {
         let id = required(calls).map_err(WriteError::Other)?;
@@ -41,13 +41,13 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             })
         };
         let event = allow_if_granted(&state, event);
-        self.record_step(state, epoch, event).await
+        self.record_step(state, fence, event).await
     }
 
     pub(super) async fn execute(
         &mut self,
         state: RunState,
-        epoch: Epoch,
+        fence: Fence<'_>,
         calls: &[CallId],
     ) -> Result<RunState, WriteError> {
         let id = required(calls).map_err(WriteError::Other)?;
@@ -57,17 +57,17 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         match gate_now(&state, &id, fresh.as_ref()) {
             GateNow::Run => {}
             GateNow::Refuse(reason) => {
-                return self.reject_tool(state, epoch, &call, &id, &reason).await;
+                return self.reject_tool(state, fence, &call, &id, &reason).await;
             }
             GateNow::Ask | GateNow::Halt => {
                 let Some(event) = fresh else {
                     return Ok(state);
                 };
-                return self.record_step(state, epoch, event).await;
+                return self.record_step(state, fence, event).await;
             }
         }
         if call.name == START_BACKGROUND {
-            return self.execute_background(state, epoch, &id, &call).await;
+            return self.execute_background(state, fence, &id, &call).await;
         }
         let effect = self
             .tools
@@ -80,9 +80,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 )))
             })?;
         if effect == Effect::Read {
-            return self.execute_reads(state, epoch, call, &calls[1..]).await;
+            return self.execute_reads(state, fence, call, &calls[1..]).await;
         }
-        self.execute_one(state, epoch, id, call, effect).await
+        self.execute_one(state, fence, id, call, effect).await
     }
 
     pub(super) async fn collect_read_batch(
@@ -158,7 +158,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     pub(super) async fn execute_reads(
         &mut self,
         state: RunState,
-        epoch: Epoch,
+        fence: Fence<'_>,
         first: ToolCall,
         rest: &[CallId],
     ) -> Result<RunState, WriteError> {
@@ -176,9 +176,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 key: key.clone(),
             })
             .collect();
-        let start_key = step_key(&state.id, epoch, state.seq, EventKind::ToolStarted);
+        let start_key = step_key(&state.id, fence.epoch, state.seq, EventKind::ToolStarted);
         let state = self
-            .write_batch_step(state, epoch, start_key, &started)
+            .write_batch_step(state, fence, start_key, &started)
             .await?;
 
         let mut revealed = Vec::with_capacity(batch.len());
@@ -200,9 +200,12 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 indices.push(i);
             }
         }
+        let Some(joined) = fence.unless_cancelled(join_all(futures)).await else {
+            return Ok(state);
+        };
         let mut results: Vec<Option<Result<String, crate::ToolError>>> =
             (0..batch.len()).map(|_| None).collect();
-        for (idx, result) in indices.into_iter().zip(join_all(futures).await) {
+        for (idx, result) in indices.into_iter().zip(joined) {
             results[idx] = Some(result);
         }
 
@@ -228,14 +231,14 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     .await,
             );
         }
-        let done_key = step_key(&state.id, epoch, state.seq, EventKind::ToolDone);
-        self.write_batch_step(state, epoch, done_key, &done).await
+        let done_key = step_key(&state.id, fence.epoch, state.seq, EventKind::ToolDone);
+        self.write_batch_step(state, fence, done_key, &done).await
     }
 
     pub(super) async fn execute_one(
         &mut self,
         state: RunState,
-        epoch: Epoch,
+        fence: Fence<'_>,
         id: CallId,
         call: ToolCall,
         effect: Effect,
@@ -246,21 +249,25 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             effect,
             key: key.clone(),
         };
-        let state = self.record_step(state, epoch, started).await?;
+        let state = self.record_step(state, fence, started).await?;
         let (outcome, allow_untrusted) = match self.reveal_call(&call).await {
-            Some(args) => match self
-                .tools
-                .execute(&call.name, &id, &key, &call.arguments, &args)
-                .await
-            {
-                Ok(content) => (ToolOutcome::Ok { content }, true),
-                Err(err) => (
-                    ToolOutcome::Failed {
-                        message: err.to_string(),
-                    },
-                    false,
-                ),
-            },
+            Some(args) => {
+                let call = self
+                    .tools
+                    .execute(&call.name, &id, &key, &call.arguments, &args);
+                let Some(result) = fence.unless_cancelled(call).await else {
+                    return Ok(state);
+                };
+                match result {
+                    Ok(content) => (ToolOutcome::Ok { content }, true),
+                    Err(err) => (
+                        ToolOutcome::Failed {
+                            message: err.to_string(),
+                        },
+                        false,
+                    ),
+                }
+            }
             None => (
                 ToolOutcome::Failed {
                     message: "reveal failed".into(),
@@ -271,13 +278,13 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         let done = self
             .finish_tool_call(&state, call, outcome, allow_untrusted)
             .await;
-        self.record_step(state, epoch, done).await
+        self.record_step(state, fence, done).await
     }
 
     pub(super) async fn reject_tool(
         &mut self,
         state: RunState,
-        epoch: Epoch,
+        fence: Fence<'_>,
         call: &ToolCall,
         id: &CallId,
         message: &str,
@@ -288,7 +295,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         self.hooks.after_tool(&state, call, &mut outcome).await;
         self.record_step(
             state,
-            epoch,
+            fence,
             Event::ToolDone {
                 call: id.clone(),
                 outcome,

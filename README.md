@@ -20,6 +20,7 @@ This workspace includes no database driver, no HTTP client, and no async runtime
 - Async `Hooks` let `before_tool`, `check_output`, and other decision points await external checks.
 - Typed `Resolution` and `Signal` constructors (`Signal::approved`, `Signal::rejected`, `Signal::expired`, `Signal::rerun`, and `Signal::value`) resolve waits with audit reasons.
 - `Agent::resolve_wait` records a wait resolution without resuming execution so a later `Agent::run` can drive the next turn.
+- `Agent::run`, `signal`, `steer` and `run_child` take a `CancelToken`. Firing it from any thread drops the model or tool call in flight and journals `RunStopping` and `RunEnded` with reason `Cancelled` and the token's detail, after `ToolDone` `Cancelled` for a running tool. A running `Effect::Once` tool gets `ToolLost` instead, and the run parks on its unknown outcome until the host answers it. Nothing else is appended after the token fires, and the stop is written at the run's epoch, so a takeover worker's claim fences it.
 - `RunMeta` pins `owner`, `tenant`, and `tags` on `Pin`, passes them to `ModelContext`, and inherits them into child runs.
 - `ResponseFormat` pins a JSON Schema on `Pin` and forwards it on every `Request`.
 - `Event::ModelStarted` journals a `RequestRecord`: the model, the settings and tools when they change, the `before_model` edits, and a `RequestHash` of the whole request. Its size does not grow with the history. `RequestRecord::rebuild` and `requests` rebuild the exact request from the folded journal and check it against the hash.
@@ -34,7 +35,7 @@ This workspace includes no database driver, no HTTP client, and no async runtime
 
 | Crate | Purpose | Dependencies beyond workspace crates |
 |---|---|---|
-| `ecociel-agent-core` | Pure state machine, `Agent`, `resolve_wait`, streamed `Delta`s, async `Hooks`, typed `Resolution` and `Signal`, `RunMeta`, `ResponseFormat`, `CompletionDelivered`, parallel `Effect::Read` batches, IO traits, `MemJournal`, `NoopEngine`, `NoCompact`, and `conformance` | `serde`, `serde_json`, `thiserror` |
+| `ecociel-agent-core` | Pure state machine, `Agent`, `resolve_wait`, `CancelToken`, streamed `Delta`s, async `Hooks`, typed `Resolution` and `Signal`, `RunMeta`, `ResponseFormat`, `CompletionDelivered`, parallel `Effect::Read` batches, IO traits, `MemJournal`, `NoopEngine`, `NoCompact`, and `conformance` | `serde`, `serde_json`, `thiserror` |
 | `ecociel-agent-policies` | `DefaultRecover`, `SlidingCompactor`, `AllowRegistered`, `DenyTainted`, `RequireApproval`, `ValidateToolArgs`, `ValidateOutputSchema`, `validate_json`, and `default_hooks` | `serde_json` |
 | `ecociel-agent-redact` | Universal and Swiss `Rules`, fuzzy `Finders`, `Pseudonymizer`, streaming `Ring`, `Vault`, and `reveal_text` | `aho-corasick`, `hmac`, `regex`, `serde_json`, `sha2`, `thiserror` |
 | `ecociel-agent-anthropic` | `Anthropic` Messages API provider over a host `Transport` | `base64`, `serde_json` |
@@ -81,7 +82,7 @@ The full program is in [examples/one_turn.rs](https://github.com/ecociel/agent-h
 ```rust,ignore
 let mut agent = default_agent(MemJournal::new(), Reply, Now);
 let run = RunId::new("demo");
-let outcome = poll(agent.run(&input(&run))).unwrap();
+let outcome = poll(agent.run(&input(&run), &CancelToken::new())).unwrap();
 let Outcome::Done(done) = outcome else {
 	panic!("run did not finish");
 };

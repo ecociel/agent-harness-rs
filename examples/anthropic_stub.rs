@@ -10,7 +10,7 @@
 mod support;
 
 use ecociel_agent_harness::anthropic::{Anthropic, RawReply, Transport, classify};
-use ecociel_agent_harness::{ErrorClass, HookList, ModelError, Outcome, ToolRegistry};
+use ecociel_agent_harness::{CancelToken, ErrorClass, HookList, ModelError, Outcome, ToolRegistry};
 
 fn main() {
     let denied = classify(
@@ -28,7 +28,7 @@ fn main() {
         ToolRegistry::new(),
         HookList::new(),
     );
-    let Outcome::Done(done) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Done(done) = support::poll(agent.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     let reply = done.history.last().unwrap();

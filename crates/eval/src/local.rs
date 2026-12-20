@@ -10,10 +10,10 @@ use std::sync::Mutex;
 use super::{Observation, PlayError, Reply, Scenario, Target};
 use ecociel_agent_core::tool::ToolSpec;
 use ecociel_agent_core::{
-    Agent, CallId, Clock, Effect, ErrorClass, FinishReason, Gate, HookFuture, HookList, Hooks,
-    IdemKey, Input, Journal, MemJournal, ModelContext, ModelError, ModelProvider, Outcome, Request,
-    Response, RunId, RunState, Seq, State, Timestamp, Tool, ToolCall, ToolError, ToolRegistry,
-    Usage, Wait, WaitId, hook_ready,
+    Agent, CallId, CancelToken, Clock, Effect, ErrorClass, FinishReason, Gate, HookFuture,
+    HookList, Hooks, IdemKey, Input, Journal, MemJournal, ModelContext, ModelError, ModelProvider,
+    Outcome, Request, Response, RunId, RunState, Seq, State, Timestamp, Tool, ToolCall, ToolError,
+    ToolRegistry, Usage, Wait, WaitId, hook_ready,
 };
 use ecociel_agent_policies::AllowRegistered;
 use ecociel_agent_redact::{Finders, Rules, Term};
@@ -63,14 +63,16 @@ impl Target for Local {
             pin: scenario.pin.clone(),
         };
         let (Outcome::Done(mut state) | Outcome::Parked(mut state) | Outcome::Budget(mut state)) =
-            agent.run(&input).await?;
+            agent.run(&input, &CancelToken::new()).await?;
         let mut signals = scenario.mechanism.signals.iter();
         while state.state == State::Suspended {
             let (Some(wait), Some(signal)) = (state.waits.first(), signals.next()) else {
                 break;
             };
             let wait = wait.id().clone();
-            state = agent.signal(&input.run, &wait, signal.clone()).await?;
+            state = agent
+                .signal(&input.run, &wait, signal.clone(), &CancelToken::new())
+                .await?;
         }
         let log = agent.journal().read(&input.run, Seq::new(0)).await?;
         Ok(Observation {

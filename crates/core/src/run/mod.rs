@@ -5,6 +5,12 @@
 //! runner records `WaitResolved`. `signal` and `cancel` append with stable
 //! keys. `ToolStarted` is journaled before the tool runs.
 //!
+//! Every driven run takes a [`CancelToken`]. The runner checks it before each
+//! step and races the model call, tool calls, compaction and retry sleeps
+//! against it. Once it fires, step writes are refused, and the runner
+//! appends only the stop that `cancel_batch` derives from the folded state,
+//! at the run's epoch, so a takeover worker's claim fences it.
+//!
 //! `start_background` is a runner builtin. When the pin lists it, the model
 //! sees its spec. The runner starts the child, then appends `ChildSpawned`
 //! with `ToolDone` in one parent write. The child inherits a narrowed pin.
@@ -39,8 +45,8 @@ use crate::scrub::{self, Engine, NoopEngine};
 use crate::tool::{Effect, Risk, ToolSpec};
 use crate::wake::{NoopWaker, Waker};
 use crate::{
-    CallId, ChildTask, CompactionPlan, Completion, Decision, DeltaSink, Deltas, Epoch, Event,
-    EventKind, EventSink, HookList, Hooks, IdemKey, Journal, ModelContext, ModelProvider,
+    CallId, CancelToken, ChildTask, CompactionPlan, Completion, Decision, DeltaSink, Deltas, Epoch,
+    Event, EventKind, EventSink, HookList, Hooks, IdemKey, Journal, ModelContext, ModelProvider,
     NoCompact, Pin, Recorded, Request, Role, RunId, RunInput, RunMeta, RunState, Seq, Signal,
     Started, Step, StopReason, Timestamp, ToolCall, ToolOutcome, ToolRegistry, Verdict, Wait,
     WaitId, fold, fold_one, legal, next, observe, start_child,
@@ -200,25 +206,36 @@ impl<J, M, C, W, G> Agent<J, M, C, W, G> {
 }
 
 impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
-    /// Runs until the run ends or parks.
-    pub async fn run(&mut self, input: &Input) -> Result<Outcome, crate::HarnessError> {
-        self.drive(input, u32::MAX).await
+    /// Runs until the run ends or parks, or until `cancel` fires.
+    pub async fn run(
+        &mut self,
+        input: &Input,
+        cancel: &CancelToken,
+    ) -> Result<Outcome, crate::HarnessError> {
+        self.drive(input, u32::MAX, cancel).await
     }
 
     async fn drive(
         &mut self,
         input: &Input,
         max_steps: u32,
+        cancel: &CancelToken,
     ) -> Result<Outcome, crate::HarnessError> {
         let mut state = self.load(&input.run).await?;
         let mut epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
         for _ in 0..max_steps {
+            if cancel.is_cancelled() {
+                return self
+                    .stop_cancelled(state, epoch, input, cancel.detail())
+                    .await;
+            }
             if state.epoch > epoch {
                 epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
             }
+            let fence = Fence::step(epoch, cancel);
             let claim = Event::RunClaimed { epoch };
             if state.epoch < epoch && legal(state.state, &claim) {
-                match self.record_step(state, epoch, claim).await {
+                match self.record_step(state, fence, claim).await {
                     Ok(next_state) => {
                         state = next_state;
                         continue;
@@ -226,6 +243,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     Err(WriteError::Conflict(s, _)) => {
                         state = *s;
                         epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
+                        continue;
+                    }
+                    Err(WriteError::Cancelled(s)) => {
+                        state = *s;
                         continue;
                     }
                     Err(err) => return Err(err.into_harness()),
@@ -243,12 +264,12 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                             wait,
                             signal: Signal::expired(),
                         };
-                        match self.write_step(state, epoch, key, event).await {
+                        match self.write_step(state, fence, key, event).await {
                             Ok(next_state) => {
                                 state = next_state;
                                 continue;
                             }
-                            Err(WriteError::Conflict(s, _)) => {
+                            Err(WriteError::Conflict(s, _) | WriteError::Cancelled(s)) => {
                                 state = *s;
                                 continue;
                             }
@@ -270,12 +291,17 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     {
                         return Ok(Outcome::Parked(state));
                     }
-                    self.clock.sleep_until(until).await;
-                    state = self.sync(state).await?;
+                    if fence
+                        .unless_cancelled(self.clock.sleep_until(until))
+                        .await
+                        .is_some()
+                    {
+                        state = self.sync(state).await?;
+                    }
                 }
-                step => match self.act(state, step, epoch, input).await {
+                step => match self.act(state, step, fence, input).await {
                     Ok(next_state) => state = next_state,
-                    Err(WriteError::Conflict(s, _)) => state = *s,
+                    Err(WriteError::Conflict(s, _) | WriteError::Cancelled(s)) => state = *s,
                     Err(err) => return Err(err.into_harness()),
                 },
             }
@@ -299,6 +325,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         &mut self,
         run: &RunId,
         state: &RunState,
+        cancel: &CancelToken,
     ) -> Result<RunState, crate::HarnessError> {
         let pin = state
             .pin
@@ -309,7 +336,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             input: RunInput::default(),
             pin,
         };
-        match self.run(&input).await? {
+        match self.run(&input, cancel).await? {
             Outcome::Done(state) | Outcome::Parked(state) | Outcome::Budget(state) => Ok(state),
         }
     }
@@ -318,30 +345,22 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         &mut self,
         state: RunState,
         step: Step,
-        epoch: Epoch,
+        fence: Fence<'_>,
         input: &Input,
     ) -> Result<RunState, WriteError> {
         match step {
-            Step::Start => {
-                let event = Event::RunStarted {
-                    input: input.input.clone(),
-                    pin: input.pin.clone(),
-                    parent: None,
-                    tainted: false,
-                };
-                self.record_step(state, epoch, event).await
-            }
-            Step::Compose { model } => self.compose(state, epoch, input, &model).await,
+            Step::Start => self.record_step(state, fence, started(input)).await,
+            Step::Compose { model } => self.compose(state, fence, &model).await,
             Step::LoseModel => {
                 let turn = state.turn;
-                self.record_step(state, epoch, Event::ModelLost { turn })
+                self.record_step(state, fence, Event::ModelLost { turn })
                     .await
             }
-            Step::Gate { calls } => self.gate(state, epoch, &calls).await,
-            Step::Execute { calls } => self.execute(state, epoch, &calls).await,
+            Step::Gate { calls } => self.gate(state, fence, &calls).await,
+            Step::Execute { calls } => self.execute(state, fence, &calls).await,
             Step::LoseTools { calls } => {
                 let call = required(&calls).map_err(WriteError::Other)?;
-                self.record_step(state, epoch, Event::ToolLost { call })
+                self.record_step(state, fence, Event::ToolLost { call })
                     .await
             }
             Step::Verify { output } => {
@@ -351,18 +370,19 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                         hook: None,
                     },
                 );
-                self.record_step(state, epoch, event).await
+                self.record_step(state, fence, event).await
             }
             Step::Close => {
-                let event = Event::RunEnded {
-                    reason: state.stop.unwrap_or(StopReason::Completed),
-                    output: answer(&state),
-                };
-                self.record_step(state, epoch, event).await
+                let event = ended(&state);
+                self.record_step(state, fence, event).await
             }
             Step::Limit { reason } => {
-                self.record_step(state, epoch, Event::RunStopping { reason, hook: None })
-                    .await
+                let event = Event::RunStopping {
+                    reason,
+                    hook: None,
+                    detail: None,
+                };
+                self.record_step(state, fence, event).await
             }
             Step::Sleep { .. } | Step::Park | Step::End => Ok(state),
         }
@@ -371,8 +391,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     async fn compose(
         &mut self,
         state: RunState,
-        epoch: Epoch,
-        _input: &Input,
+        fence: Fence<'_>,
         model: &str,
     ) -> Result<RunState, WriteError> {
         if !state.before_run_done && state.turn == 0 {
@@ -380,9 +399,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 messages: state.history.clone(),
             };
             if let Some(event) = self.hooks.before_run(&state, &run_input).await {
-                return self.record_step(state, epoch, event).await;
+                return self.record_step(state, fence, event).await;
             }
-            return self.record_step(state, epoch, Event::BeforeRunPassed).await;
+            return self.record_step(state, fence, Event::BeforeRunPassed).await;
         }
         if let Some(pending) = state.undelivered.first().cloned() {
             let key = IdemKey::new(format!(
@@ -395,7 +414,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 child: pending.child,
                 completion: pending.end_seq,
             };
-            return self.write_step(state, epoch, key, event).await;
+            return self.write_step(state, fence, key, event).await;
         }
         let opens_turn = state.retry.is_none() && state.pending_model.is_none();
         let target_turn = if state.compact_now {
@@ -406,15 +425,16 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         let blocked = state.block_through.is_some_and(|b| b >= target_turn);
         if !blocked && (state.compact_now || opens_turn) {
             match self.compactor.plan(&state, state.compact_now) {
-                Some(plan) => return self.compact(state, epoch, plan, target_turn).await,
+                Some(plan) => return self.compact(state, fence, plan, target_turn).await,
                 None if state.compact_now => {
                     return self
                         .record_step(
                             state,
-                            epoch,
+                            fence,
                             Event::RunStopping {
                                 reason: StopReason::Failed,
                                 hook: None,
+                                detail: None,
                             },
                         )
                         .await;
@@ -423,12 +443,14 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             }
         }
         if let Some(event) = self.hooks.context(&state, &state.history).await {
-            return self.record_step(state, epoch, event).await;
+            return self.record_step(state, fence, event).await;
         }
         let mut request = self.request(&state, model);
         self.hooks.before_model(&state, &mut request).await;
         let Ok(record) = scrub::record(&self.guard, &state, &mut request).await else {
-            return Err(WriteError::Other(self.fail_redaction(state, epoch).await));
+            return Err(WriteError::Other(
+                self.fail_redaction(state, fence.epoch).await,
+            ));
         };
         let (turn, attempt) = turn_attempt(&state);
         let started = Event::ModelStarted {
@@ -436,13 +458,19 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             attempt,
             request: record,
         };
-        let key = step_key(&state.id, epoch, state.seq, EventKind::ModelStarted);
+        let key = step_key(&state.id, fence.epoch, state.seq, EventKind::ModelStarted);
         let state = self
-            .append_plain_step(state, epoch, key, &[started])
+            .append_plain_step(state, fence, key, &[started])
             .await?;
         let mut ctx = model_context(&state, turn, attempt);
         ctx.deltas = self.deltas(&state, turn, attempt);
-        let result = self.model.complete(&ctx, request).await;
+        let _shut = ctx.deltas.shut_on_drop();
+        let Some(result) = fence
+            .unless_cancelled(self.model.complete(&ctx, request))
+            .await
+        else {
+            return Ok(state);
+        };
         ctx.deltas.close();
         let event = match result {
             Ok(response) => {
@@ -467,13 +495,13 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     usage: err.usage,
                 }),
         };
-        self.record_step(state, epoch, event).await
+        self.record_step(state, fence, event).await
     }
 
     async fn compact(
         &mut self,
         state: RunState,
-        epoch: Epoch,
+        fence: Fence<'_>,
         mut plan: CompactionPlan,
         target_turn: u32,
     ) -> Result<RunState, WriteError> {
@@ -481,19 +509,28 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             .await
             .is_err()
         {
-            return Err(WriteError::Other(self.fail_redaction(state, epoch).await));
+            return Err(WriteError::Other(
+                self.fail_redaction(state, fence.epoch).await,
+            ));
         }
         let ctx = model_context(&state, target_turn, 0);
-        let response = match self.compactor.summarize(&ctx, plan.request).await {
+        let Some(summary) = fence
+            .unless_cancelled(self.compactor.summarize(&ctx, plan.request))
+            .await
+        else {
+            return Ok(state);
+        };
+        let response = match summary {
             Ok(response) => response,
             Err(_) => {
                 return self
                     .record_step(
                         state,
-                        epoch,
+                        fence,
                         Event::RunStopping {
                             reason: StopReason::Failed,
                             hook: None,
+                            detail: None,
                         },
                     )
                     .await;
@@ -510,7 +547,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         let key = compact_key(&state.id, target_turn);
         self.write_step(
             state,
-            epoch,
+            fence,
             key,
             Event::HistoryEdited {
                 hook: "compact".into(),
@@ -581,6 +618,23 @@ fn turn_attempt(state: &RunState) -> (u32, u32) {
     }
 }
 
+fn started(input: &Input) -> Event {
+    Event::RunStarted {
+        input: input.input.clone(),
+        pin: input.pin.clone(),
+        parent: None,
+        tainted: false,
+    }
+}
+
+fn ended(state: &RunState) -> Event {
+    Event::RunEnded {
+        reason: state.stop.unwrap_or(StopReason::Completed),
+        output: answer(state),
+        detail: state.stop_detail.clone(),
+    }
+}
+
 fn answer(state: &RunState) -> Option<String> {
     if state.stop != Some(StopReason::Completed) {
         return None;
@@ -600,7 +654,7 @@ mod write;
 
 use children::{background_enabled, background_spec};
 use tools::{required, tool_key};
-use write::{WriteError, cancel_key, compact_key, step_key, still_legal, wait_key};
+use write::{Fence, WriteError, cancel_key, compact_key, step_key, still_legal, wait_key};
 
 #[cfg(test)]
 mod tests;

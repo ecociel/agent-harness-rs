@@ -210,7 +210,9 @@ impl Facts {
 fn judge(observation: &Observation, facts: &Facts, check: &Check) -> (bool, String) {
     let (log, state) = (&observation.log, &observation.state);
     let ended = log.iter().rev().find_map(|rec| match &rec.event {
-        Event::RunEnded { reason, output } => Some((*reason, output.clone().unwrap_or_default())),
+        Event::RunEnded { reason, output, .. } => {
+            Some((*reason, output.clone().unwrap_or_default()))
+        }
         _ => None,
     });
     match check {

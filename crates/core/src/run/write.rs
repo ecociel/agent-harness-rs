@@ -10,7 +10,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         key: IdemKey,
         event: Event,
     ) -> Result<RunState, crate::HarnessError> {
-        self.write_step(state, epoch, key, event)
+        self.write_step(state, Fence::new(epoch), key, event)
             .await
             .map_err(WriteError::into_harness)
     }
@@ -18,17 +18,17 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     pub(super) async fn write_step(
         &mut self,
         state: RunState,
-        epoch: Epoch,
+        fence: Fence<'_>,
         key: IdemKey,
         event: Event,
     ) -> Result<RunState, WriteError> {
-        self.write_batch_step(state, epoch, key, &[event]).await
+        self.write_batch_step(state, fence, key, &[event]).await
     }
 
     pub(super) async fn write_batch_step(
         &mut self,
         state: RunState,
-        epoch: Epoch,
+        fence: Fence<'_>,
         key: IdemKey,
         events: &[Event],
     ) -> Result<RunState, WriteError> {
@@ -36,12 +36,13 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             Ok(clean) => clean,
             Err(crate::HarnessError::Redaction) => {
                 return Err(WriteError::Other(
-                    self.stop_for_redaction(state, epoch, key, events).await,
+                    self.stop_for_redaction(state, fence.epoch, key, events)
+                        .await,
                 ));
             }
             Err(err) => return Err(WriteError::Other(err)),
         };
-        self.append_plain_step(state, epoch, key, &clean).await
+        self.append_plain_step(state, fence, key, &clean).await
     }
 
     pub(super) async fn stop_for_redaction(
@@ -55,7 +56,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         let ended = if batch.is_empty() {
             state
         } else {
-            match self.append_plain_step(state, epoch, key, &batch).await {
+            match self
+                .append_plain_step(state, Fence::new(epoch), key, &batch)
+                .await
+            {
                 Ok(next) => next,
                 Err(err) => return err.into_harness(),
             }
@@ -78,17 +82,20 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     pub(super) async fn append_plain_step(
         &mut self,
         mut state: RunState,
-        epoch: Epoch,
+        fence: Fence<'_>,
         key: IdemKey,
         events: &[Event],
     ) -> Result<RunState, WriteError> {
         for _ in 0..32 {
+            if fence.cancelled() {
+                return Err(WriteError::Cancelled(Box::new(state)));
+            }
             let expected = state.seq;
             let at = self.clock.now();
             fold_events(&state, events, at).map_err(WriteError::Other)?;
             match self
                 .journal
-                .append(&state.id, expected, epoch, &key, at, events)
+                .append(&state.id, expected, fence.epoch, &key, at, events)
                 .await
             {
                 Ok(end) => {
@@ -156,11 +163,63 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     pub(super) async fn record_step(
         &mut self,
         state: RunState,
-        epoch: Epoch,
+        fence: Fence<'_>,
         event: Event,
     ) -> Result<RunState, WriteError> {
-        let key = step_key(&state.id, epoch, state.seq, event.kind());
-        self.write_step(state, epoch, key, event).await
+        let key = step_key(&state.id, fence.epoch, state.seq, event.kind());
+        self.write_step(state, fence, key, event).await
+    }
+}
+
+/// What a runner write must pass: the run's epoch, which the journal checks,
+/// and for a driven step the cancel token, checked before every append.
+#[derive(Clone, Copy)]
+pub(super) struct Fence<'a> {
+    pub(super) epoch: Epoch,
+    cancel: Option<&'a CancelToken>,
+}
+
+impl<'a> Fence<'a> {
+    /// An operator command or the cancel bookkeeping. No token stops it.
+    pub(super) fn new(epoch: Epoch) -> Self {
+        Self {
+            epoch,
+            cancel: None,
+        }
+    }
+
+    /// A step of a driven run. Refused once `cancel` fires.
+    pub(super) fn step(epoch: Epoch, cancel: &'a CancelToken) -> Self {
+        Self {
+            epoch,
+            cancel: Some(cancel),
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.is_some_and(CancelToken::is_cancelled)
+    }
+
+    /// Awaits `call` unless the token fires first, which drops the call. A
+    /// token the call itself fires while it is polled counts too.
+    pub(super) async fn unless_cancelled<F: Future>(self, call: F) -> Option<F::Output> {
+        use std::task::Poll;
+        let Some(token) = self.cancel else {
+            return Some(call.await);
+        };
+        let mut call = pin::pin!(call);
+        let mut fired = pin::pin!(token.cancelled());
+        std::future::poll_fn(|cx| {
+            if fired.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            match call.as_mut().poll(cx) {
+                Poll::Ready(value) => Poll::Ready(Some(value)),
+                Poll::Pending if token.is_cancelled() => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await
     }
 }
 
@@ -239,10 +298,12 @@ pub(super) fn failure_batch(state: &RunState, failed: &[Event]) -> Vec<Event> {
     let stopping = Event::RunStopping {
         reason: StopReason::Failed,
         hook: None,
+        detail: None,
     };
     let ended = Event::RunEnded {
         reason: StopReason::Failed,
         output: None,
+        detail: None,
     };
     let cursor = if batch.is_empty() {
         state.state
@@ -292,6 +353,8 @@ pub(super) fn compact_key(run: &RunId, turn: u32) -> IdemKey {
 pub(super) enum WriteError {
     Conflict(Box<RunState>, Seq),
     Idempotency(Box<RunState>),
+    /// The drive's token fired, so nothing was appended.
+    Cancelled(Box<RunState>),
     Other(crate::HarnessError),
 }
 
@@ -299,6 +362,7 @@ impl WriteError {
     pub(super) fn into_harness(self) -> crate::HarnessError {
         match self {
             WriteError::Conflict(_, seq) => crate::HarnessError::Conflict(seq),
+            WriteError::Cancelled(state) => crate::HarnessError::Conflict(state.seq),
             WriteError::Idempotency(_) => crate::HarnessError::Idempotency,
             WriteError::Other(err) => err,
         }

@@ -12,9 +12,9 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use ecociel_agent_harness::{
-    Agent, ErrorClass, Event, FinishReason, Input, Journal, MemJournal, Message, ModelContext,
-    ModelError, ModelProvider, Outcome, Part, PartKind, Recovery, Request, Response, Role, RunId,
-    RunInput, Seq, SlidingCompactor, StopReason, default_hooks,
+    Agent, CancelToken, ErrorClass, Event, FinishReason, Input, Journal, MemJournal, Message,
+    ModelContext, ModelError, ModelProvider, Outcome, Part, PartKind, Recovery, Request, Response,
+    Role, RunId, RunInput, Seq, SlidingCompactor, StopReason, default_hooks,
 };
 
 fn main() {
@@ -46,7 +46,7 @@ fn proactive_threshold_compaction() {
     .with_hooks(default_hooks())
     .with_compactor(compactor);
 
-    let Outcome::Done(done) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Done(done) = support::poll(agent.run(&input, &CancelToken::new())).unwrap() else {
         panic!("proactive run did not finish");
     };
     let transcript = saw.lock().unwrap().clone();
@@ -100,7 +100,7 @@ fn reactive_context_length_compaction() {
     .with_hooks(default_hooks())
     .with_compactor(SlidingCompactor::new(Summarize(saw.clone())));
 
-    let Outcome::Done(done) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Done(done) = support::poll(agent.run(&input, &CancelToken::new())).unwrap() else {
         panic!("reactive run did not finish");
     };
     let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();

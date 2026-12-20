@@ -356,7 +356,8 @@ fn sinks_see_the_journal_in_order_and_the_run_stays_send() {
     let kinds = Arc::new(Mutex::new(Vec::new()));
     let mut worker = agent(vec![Ok(text("done"))], ToolRegistry::new(), HookList::new());
     worker.sinks.push(Box::new(Kinds(kinds.clone())));
-    let Outcome::Done(_) = ready(assert_send(worker.run(&input))).unwrap() else {
+    let Outcome::Done(_) = ready(assert_send(worker.run(&input, &CancelToken::new()))).unwrap()
+    else {
         panic!("sink run did not finish");
     };
     let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
@@ -508,10 +509,16 @@ fn pair(fetch: &str, shell: &str) -> Response {
 
 fn park_then(worker: &mut TestAgent, input: &Input, signal: Signal) -> RunState {
     assert!(matches!(
-        ready(worker.run(input)).unwrap(),
+        ready(worker.run(input, &CancelToken::new())).unwrap(),
         Outcome::Parked(_)
     ));
-    ready(worker.signal(&input.run, &WaitId::new("approve"), signal)).unwrap()
+    ready(worker.signal(
+        &input.run,
+        &WaitId::new("approve"),
+        signal,
+        &CancelToken::new(),
+    ))
+    .unwrap()
 }
 
 #[test]
@@ -525,7 +532,7 @@ fn an_untrusted_result_taints_and_a_later_shell_is_denied() {
         ],
         Mode::Deny,
     );
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("taint run did not finish");
     };
     let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
@@ -559,7 +566,7 @@ fn an_untrusted_result_taints_and_a_later_shell_is_denied() {
         (state.tainted, &state.history)
     );
     let calls = seen.load(Ordering::Relaxed);
-    ready(worker.run(&input)).unwrap();
+    ready(worker.run(&input, &CancelToken::new())).unwrap();
     assert_eq!(seen.load(Ordering::Relaxed), calls);
 }
 
@@ -616,7 +623,7 @@ fn an_untainted_shell_still_runs() {
     let input = input("clean");
     let (mut worker, _, shell_hits, _) =
         taint_agent(vec![Ok(call("c1", "shell")), Ok(text("done"))], Mode::Allow);
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("clean run did not finish");
     };
     assert_eq!(
@@ -687,7 +694,7 @@ fn a_tainted_recheck_halt_stops_the_run_without_calling_the_tool() {
     let replay = fold(&input.run, &log).unwrap();
     assert_eq!((replay.state, replay.stop), (state.state, state.stop));
     let calls = seen.load(Ordering::Relaxed);
-    ready(worker.run(&input)).unwrap();
+    ready(worker.run(&input, &CancelToken::new())).unwrap();
     assert_eq!(seen.load(Ordering::Relaxed), calls);
 }
 
@@ -724,7 +731,7 @@ fn a_repeat_cap_stops_before_the_n_plus_one_call() {
         tools,
         HookList::new(),
     );
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("loop run did not finish");
     };
     assert_eq!(
@@ -774,7 +781,7 @@ fn a_spent_budget_ends_before_the_next_turn() {
         grep(&hits),
         HookList::new(),
     );
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("budget run did not finish");
     };
     assert_eq!(
@@ -809,7 +816,7 @@ fn a_spent_budget_ends_before_the_next_turn() {
 fn a_text_run_claims_and_finishes() {
     let input = input("run-1");
     let mut worker = agent(vec![Ok(text("done"))], ToolRegistry::new(), HookList::new());
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
@@ -863,7 +870,7 @@ fn a_cut_off_or_refused_reply_stops_the_run_and_replays_the_same() {
             grep(&hits),
             HookList::new(),
         );
-        let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+        let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
             panic!("{run} did not finish");
         };
         let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
@@ -881,7 +888,8 @@ fn a_cut_off_or_refused_reply_stops_the_run_and_replays_the_same() {
             log.last().unwrap().event,
             Event::RunEnded {
                 reason,
-                output: None
+                output: None,
+                detail: None
             },
             "{run}"
         );
@@ -916,7 +924,7 @@ fn sleep_uses_the_clock_and_a_long_retry_parks() {
         ToolRegistry::new(),
         hooks,
     );
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("short retry did not finish");
     };
     assert_eq!(
@@ -932,7 +940,7 @@ fn sleep_uses_the_clock_and_a_long_retry_parks() {
         hooks,
     );
     assert!(matches!(
-        ready(worker.run(&input)).unwrap(),
+        ready(worker.run(&input, &CancelToken::new())).unwrap(),
         Outcome::Parked(_)
     ));
     assert_eq!(
@@ -950,7 +958,7 @@ fn a_scripted_run_calls_the_tool_once_and_finishes() {
         grep(&hits),
         HookList::new(),
     );
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
@@ -976,7 +984,7 @@ fn an_unknown_tool_is_denied_and_the_model_sees_it() {
         ToolRegistry::new(),
         HookList::new(),
     );
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
@@ -1031,7 +1039,7 @@ fn a_call_with_unreadable_arguments_fails_unrun_and_the_model_reads_why() {
     let mut hooks = HookList::new();
     hooks.push("seen", SeenByGate(gated.clone()));
     let mut worker = agent(vec![Ok(batch), Ok(text("after"))], grep(&hits), hooks);
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     assert_eq!(hits.load(Ordering::Relaxed), 1);
@@ -1066,14 +1074,14 @@ fn a_killed_run_resumes_to_the_same_history_without_calling_once_twice() {
         HookList::new(),
     );
     assert!(matches!(
-        ready(worker.drive(&input, 5)).unwrap(),
+        ready(worker.drive(&input, 5, &CancelToken::new())).unwrap(),
         Outcome::Budget(_)
     ));
     let journal = std::mem::replace(&mut worker.journal, MemJournal::new());
     let model = std::mem::replace(&mut worker.model, ScriptedProvider::new(vec![]));
     let mut resumed =
         test_agent(journal, model, Manual(Mutex::new(Timestamp::new(0)))).with_tools(grep(&hits));
-    let Outcome::Done(state) = ready(resumed.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(resumed.run(&input, &CancelToken::new())).unwrap() else {
         panic!("resume did not finish");
     };
     let mut clean = agent(
@@ -1081,7 +1089,7 @@ fn a_killed_run_resumes_to_the_same_history_without_calling_once_twice() {
         grep(&Arc::new(AtomicUsize::new(0))),
         HookList::new(),
     );
-    let Outcome::Done(fresh) = ready(clean.run(&input)).unwrap() else {
+    let Outcome::Done(fresh) = ready(clean.run(&input, &CancelToken::new())).unwrap() else {
         panic!("clean run did not finish");
     };
     assert_eq!(hits.load(Ordering::Relaxed), 1);
@@ -1135,13 +1143,13 @@ fn run_until_stop<J: Journal>(
     agent: &mut TestAgent<J>,
     input: &Input,
 ) -> Result<RunState, HarnessError> {
-    match ready(agent.run(input))? {
+    match ready(agent.run(input, &CancelToken::new()))? {
         Outcome::Done(state) => Ok(state),
         Outcome::Parked(mut state) => {
             while state.state == State::Suspended && !state.waits.is_empty() {
                 let wait = state.waits[0].clone();
                 let signal = wake_signal(&wait);
-                state = ready(agent.signal(&input.run, wait.id(), signal))?;
+                state = ready(agent.signal(&input.run, wait.id(), signal, &CancelToken::new()))?;
             }
             Ok(state)
         }
@@ -1173,11 +1181,16 @@ fn an_approval_signal_resumes_to_done() {
         await_hooks(wait),
     );
     assert!(matches!(
-        ready(worker.run(&input)).unwrap(),
+        ready(worker.run(&input, &CancelToken::new())).unwrap(),
         Outcome::Parked(_)
     ));
-    let state =
-        ready(worker.signal(&input.run, &WaitId::new("approve"), Signal::approved(None))).unwrap();
+    let state = ready(worker.signal(
+        &input.run,
+        &WaitId::new("approve"),
+        Signal::approved(None),
+        &CancelToken::new(),
+    ))
+    .unwrap();
     let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
     let gates = log
         .iter()
@@ -1207,24 +1220,46 @@ fn a_duplicate_signal_is_a_noop_and_a_stale_signal_errors() {
         grep(&Arc::new(AtomicUsize::new(0))),
         await_hooks(wait),
     );
-    ready(worker.run(&input)).unwrap();
+    ready(worker.run(&input, &CancelToken::new())).unwrap();
     let signal = Signal::approved(None);
-    ready(worker.signal(&input.run, &WaitId::new("approve"), signal.clone())).unwrap();
+    ready(worker.signal(
+        &input.run,
+        &WaitId::new("approve"),
+        signal.clone(),
+        &CancelToken::new(),
+    ))
+    .unwrap();
     let before = ready(worker.journal.read(&input.run, Seq::new(0)))
         .unwrap()
         .len();
-    let again = ready(worker.signal(&input.run, &WaitId::new("approve"), signal)).unwrap();
+    let again = ready(worker.signal(
+        &input.run,
+        &WaitId::new("approve"),
+        signal,
+        &CancelToken::new(),
+    ))
+    .unwrap();
     let after = ready(worker.journal.read(&input.run, Seq::new(0)))
         .unwrap()
         .len();
     assert_eq!((again.state, before), (State::Done, after));
     let different = Signal::rejected("no", None);
     assert!(matches!(
-        ready(worker.signal(&input.run, &WaitId::new("approve"), different)),
+        ready(worker.signal(
+            &input.run,
+            &WaitId::new("approve"),
+            different,
+            &CancelToken::new()
+        )),
         Err(HarnessError::StaleSignal)
     ));
     assert!(matches!(
-        ready(worker.signal(&input.run, &WaitId::new("missing"), Signal::approved(None))),
+        ready(worker.signal(
+            &input.run,
+            &WaitId::new("missing"),
+            Signal::approved(None),
+            &CancelToken::new()
+        )),
         Err(HarnessError::StaleSignal)
     ));
 }
@@ -1244,11 +1279,16 @@ fn a_passed_deadline_expires_and_a_future_deadline_parks() {
         hooks,
     );
     assert!(matches!(
-        ready(worker.run(&expire)).unwrap(),
+        ready(worker.run(&expire, &CancelToken::new())).unwrap(),
         Outcome::Parked(_)
     ));
-    let denied =
-        ready(worker.signal(&expire.run, &WaitId::new("approve"), Signal::expired())).unwrap();
+    let denied = ready(worker.signal(
+        &expire.run,
+        &WaitId::new("approve"),
+        Signal::expired(),
+        &CancelToken::new(),
+    ))
+    .unwrap();
     assert!(
         denied
             .history
@@ -1270,12 +1310,12 @@ fn a_passed_deadline_expires_and_a_future_deadline_parks() {
         hooks,
     );
     assert!(matches!(
-        ready(worker.run(&timed)).unwrap(),
+        ready(worker.run(&timed, &CancelToken::new())).unwrap(),
         Outcome::Parked(_)
     ));
     assert_eq!(worker.clock.now(), Timestamp::new(0));
     *worker.clock.0.lock().unwrap() = until;
-    let Outcome::Done(state) = ready(worker.run(&timed)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&timed, &CancelToken::new())).unwrap() else {
         panic!("due timer did not finish");
     };
     let log = ready(worker.journal.read(&timed.run, Seq::new(0))).unwrap();
@@ -1319,7 +1359,7 @@ fn cancel_while_parked_ends_cancelled() {
             .is_empty()
     );
     assert!(matches!(
-        ready(worker.run(&input)).unwrap(),
+        ready(worker.run(&input, &CancelToken::new())).unwrap(),
         Outcome::Parked(_)
     ));
     let closing = ready(worker.cancel(&input.run)).unwrap();
@@ -1327,7 +1367,7 @@ fn cancel_while_parked_ends_cancelled() {
         (closing.state, closing.stop),
         (State::Closing, Some(StopReason::Cancelled))
     );
-    let Outcome::Done(ended) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(ended) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("cancel did not end");
     };
     assert_eq!(
@@ -1359,18 +1399,23 @@ fn resume_keeps_the_journaled_pin() {
         hooks,
     );
     assert!(matches!(
-        ready(worker.run(&first)).unwrap(),
+        ready(worker.run(&first, &CancelToken::new())).unwrap(),
         Outcome::Parked(_)
     ));
     let mut drifted = first.clone();
     drifted.pin.instructions = "pin-b".into();
     drifted.pin.model = "other".into();
     assert!(matches!(
-        ready(worker.run(&drifted)).unwrap(),
+        ready(worker.run(&drifted, &CancelToken::new())).unwrap(),
         Outcome::Parked(_)
     ));
-    let state =
-        ready(worker.signal(&first.run, &WaitId::new("user"), Signal::value("go", None))).unwrap();
+    let state = ready(worker.signal(
+        &first.run,
+        &WaitId::new("user"),
+        Signal::value("go", None),
+        &CancelToken::new(),
+    ))
+    .unwrap();
     let log = ready(worker.journal.read(&first.run, Seq::new(0))).unwrap();
     let requests = crate::requests(&first.run, &log).unwrap();
     let (_, request) = requests.last().expect("model started after resume");
@@ -1529,7 +1574,7 @@ fn start_background_spawns_and_the_parent_finishes() {
         vec![Ok(spawn_call("c1", "look")), Ok(text("done"))],
     );
     let input = input_background("parent");
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     assert_eq!(state.state, State::Done);
@@ -1576,9 +1621,9 @@ fn a_killed_child_resumes_to_the_same_end() {
         ],
     );
     let parent = input_background("parent");
-    ready(clean.run(&parent)).unwrap();
+    ready(clean.run(&parent, &CancelToken::new())).unwrap();
     let child = RunId::new("child:parent:1:c1");
-    let Outcome::Done(want) = ready(clean.run_child(&child)).unwrap() else {
+    let Outcome::Done(want) = ready(clean.run_child(&child, &CancelToken::new())).unwrap() else {
         panic!("clean child did not finish");
     };
     assert_eq!(answer(&want).as_deref(), Some("child-done"));
@@ -1644,11 +1689,12 @@ fn a_killed_child_resumes_to_the_same_end() {
             ScriptedProvider::new(child_replies),
             Manual(Mutex::new(Timestamp::new(0))),
         );
-        ready(worker.run(&parent)).unwrap();
-        let first = ready(worker.run_child(&child));
+        ready(worker.run(&parent, &CancelToken::new())).unwrap();
+        let first = ready(worker.run_child(&child, &CancelToken::new()));
         assert!(first.is_err(), "k={k}");
         *worker.journal.left.lock().unwrap() = None;
-        let Outcome::Done(state) = ready(worker.run_child(&child)).unwrap() else {
+        let Outcome::Done(state) = ready(worker.run_child(&child, &CancelToken::new())).unwrap()
+        else {
             panic!("k={k}: resume did not finish");
         };
         assert_eq!(
@@ -1669,7 +1715,7 @@ fn a_crash_before_the_parent_spawn_record_retries() {
         Manual(Mutex::new(Timestamp::new(0))),
     );
     let input = input_background("parent");
-    assert!(ready(worker.run(&input)).is_err());
+    assert!(ready(worker.run(&input, &CancelToken::new())).is_err());
     let child = RunId::new("child:parent:1:c1");
     assert_eq!(
         ready(worker.journal.read(&child, Seq::new(0)))
@@ -1684,7 +1730,7 @@ fn a_crash_before_the_parent_spawn_record_retries() {
             .all(|rec| !matches!(rec.event, Event::ChildSpawned { .. }))
     );
     worker.journal.clear();
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("resume did not finish");
     };
     let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
@@ -1717,7 +1763,7 @@ fn a_call_without_a_prompt_fails_the_tool_and_starts_no_child() {
     };
     let mut worker = background_agent(MemJournal::new(), vec![Ok(bad), Ok(text("done"))]);
     let input = input_background("parent");
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     assert_eq!(state.state, State::Done);
@@ -1748,7 +1794,7 @@ fn the_sweep_finds_an_unfinished_child() {
         ],
     );
     let input = input_background("parent");
-    ready(worker.run(&input)).unwrap();
+    ready(worker.run(&input, &CancelToken::new())).unwrap();
     let child = RunId::new("child:parent:1:c1");
     let unfinished = ready(crate::unfinished_children(
         &worker.journal,
@@ -1756,7 +1802,7 @@ fn the_sweep_finds_an_unfinished_child() {
     ))
     .unwrap();
     assert_eq!(unfinished, vec![child.clone()]);
-    ready(worker.run_child(&child)).unwrap();
+    ready(worker.run_child(&child, &CancelToken::new())).unwrap();
     let after = ready(crate::unfinished_children(
         &worker.journal,
         &worker.journal.run_ids(),
@@ -1807,7 +1853,7 @@ fn a_finished_child_records_one_completion() {
     )
     .with_waker(CountWake(hits.clone()));
     let parent = input("parent");
-    let Outcome::Done(done) = ready(worker.run(&parent)).unwrap() else {
+    let Outcome::Done(done) = ready(worker.run(&parent, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     assert_eq!(done.state, State::Done);
@@ -1827,10 +1873,10 @@ fn a_finished_child_records_one_completion() {
     ))
     .unwrap();
     let child = child_of(&parent.run);
-    let Outcome::Done(_) = ready(worker.run_child(&child)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run_child(&child, &CancelToken::new())).unwrap() else {
         panic!("child did not finish");
     };
-    let again = ready(worker.run_child(&child)).unwrap();
+    let again = ready(worker.run_child(&child, &CancelToken::new())).unwrap();
     assert!(matches!(again, Outcome::Done(_)));
     let log = ready(worker.journal.read(&parent.run, Seq::new(0))).unwrap();
     assert_eq!(completions(&log), 1);
@@ -1886,7 +1932,7 @@ fn a_parked_parent_resumes_when_the_child_completes() {
         Timestamp::new(1),
     ))
     .unwrap();
-    let Outcome::Parked(parked) = ready(worker.run(&parent)).unwrap() else {
+    let Outcome::Parked(parked) = ready(worker.run(&parent, &CancelToken::new())).unwrap() else {
         panic!("parent did not park");
     };
     assert!(
@@ -1895,7 +1941,7 @@ fn a_parked_parent_resumes_when_the_child_completes() {
             .iter()
             .any(|wait| matches!(wait, Wait::Child { .. }))
     );
-    let Outcome::Done(_) = ready(worker.run_child(&child)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run_child(&child, &CancelToken::new())).unwrap() else {
         panic!("child did not finish");
     };
     let log = ready(worker.journal.read(&parent.run, Seq::new(0))).unwrap();
@@ -1906,7 +1952,7 @@ fn a_parked_parent_resumes_when_the_child_completes() {
     ))
     .unwrap();
     assert_eq!(found, vec![parent.run.clone()]);
-    let Outcome::Done(done) = ready(worker.run(&parent)).unwrap() else {
+    let Outcome::Done(done) = ready(worker.run(&parent, &CancelToken::new())).unwrap() else {
         panic!("parent did not resume");
     };
     assert_eq!(done.state, State::Done);
@@ -2005,7 +2051,7 @@ fn a_completion_before_tool_done_keeps_the_once_outcome() {
         Manual(Mutex::new(Timestamp::new(0))),
     )
     .with_tools(grep(&hits));
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
@@ -2046,7 +2092,7 @@ fn a_completion_before_model_done_calls_the_provider_once() {
         ScriptedProvider::new(vec![Ok(text("done"))]),
         Manual(Mutex::new(Timestamp::new(0))),
     );
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     assert_eq!(
@@ -2144,22 +2190,22 @@ fn a_repeated_steer_resolves_the_user_wait_once() {
     .with_tools(tools)
     .with_hook("await-grep", AwaitNamed("grep"));
     let input = input_background("parent");
-    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     let child = RunId::new("child:parent:1:c1");
     assert!(matches!(
-        ready(worker.run_child(&child)).unwrap(),
+        ready(worker.run_child(&child, &CancelToken::new())).unwrap(),
         Outcome::Parked(_)
     ));
     assert_eq!(
-        ready(worker.steer(&input.run, &child, "faster"))
+        ready(worker.steer(&input.run, &child, "faster", &CancelToken::new()))
             .unwrap()
             .state,
         State::Done
     );
     assert_eq!(
-        ready(worker.steer(&input.run, &child, "faster"))
+        ready(worker.steer(&input.run, &child, "faster", &CancelToken::new()))
             .unwrap()
             .state,
         State::Done
@@ -2201,7 +2247,7 @@ fn cancel_after_the_parent_ended_still_stops_the_child() {
         vec![Ok(spawn_call("c1", "look")), Ok(text("parent"))],
     );
     let input = input_background("parent");
-    let Outcome::Done(parent) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(parent) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     assert_eq!(parent.state, State::Done);
@@ -2216,7 +2262,7 @@ fn cancel_after_the_parent_ended_still_stops_the_child() {
             ..
         }
     )));
-    let Outcome::Done(ended) = ready(worker.run_child(&child)).unwrap() else {
+    let Outcome::Done(ended) = ready(worker.run_child(&child, &CancelToken::new())).unwrap() else {
         panic!("child did not finish");
     };
     let parent_log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
@@ -2246,12 +2292,17 @@ fn steer_writes_nothing_for_a_foreign_or_unready_child() {
         vec![Ok(spawn_call("c1", "look")), Ok(text("parent"))],
     );
     let input = input_background("parent");
-    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     let child = RunId::new("child:parent:1:c1");
-    let foreign = ready(worker.steer(&input.run, &RunId::new("child:other:c1"), "x"));
-    let unready = ready(worker.steer(&input.run, &child, "x"));
+    let foreign = ready(worker.steer(
+        &input.run,
+        &RunId::new("child:other:c1"),
+        "x",
+        &CancelToken::new(),
+    ));
+    let unready = ready(worker.steer(&input.run, &child, "x", &CancelToken::new()));
     let parent_log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
     assert_eq!(
         (
@@ -2283,21 +2334,21 @@ fn two_steers_with_the_same_message_on_successive_waits() {
     .with_tools(tools)
     .with_hook("await-grep", AwaitSeq("grep"));
     let input = input_background("parent");
-    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     let child = RunId::new("child:parent:1:c1");
     assert!(matches!(
-        ready(worker.run_child(&child)).unwrap(),
+        ready(worker.run_child(&child, &CancelToken::new())).unwrap(),
         Outcome::Parked(_)
     ));
-    ready(worker.steer(&input.run, &child, "continue")).unwrap();
+    ready(worker.steer(&input.run, &child, "continue", &CancelToken::new())).unwrap();
     assert!(matches!(
-        ready(worker.run_child(&child)).unwrap(),
+        ready(worker.run_child(&child, &CancelToken::new())).unwrap(),
         Outcome::Parked(_)
     ));
-    ready(worker.steer(&input.run, &child, "continue")).unwrap();
-    let Outcome::Done(ended) = ready(worker.run_child(&child)).unwrap() else {
+    ready(worker.steer(&input.run, &child, "continue", &CancelToken::new())).unwrap();
+    let Outcome::Done(ended) = ready(worker.run_child(&child, &CancelToken::new())).unwrap() else {
         panic!("child did not finish");
     };
     let parent_log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
@@ -2339,11 +2390,11 @@ fn cancel_of_a_finished_child_writes_nothing_on_the_parent() {
         ],
     );
     let input = input_background("parent");
-    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     let child = RunId::new("child:parent:1:c1");
-    let Outcome::Done(_) = ready(worker.run_child(&child)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run_child(&child, &CancelToken::new())).unwrap() else {
         panic!("child did not finish");
     };
     let parent = ready(worker.cancel_child(&input.run, &child)).unwrap();
@@ -2373,11 +2424,11 @@ fn a_panicking_child_fails_and_completes_the_parent() {
     )
     .with_tools(tools);
     let input = input_background("parent");
-    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     let child = RunId::new("child:parent:1:c1");
-    let Outcome::Done(ended) = ready(worker.run_child(&child)).unwrap() else {
+    let Outcome::Done(ended) = ready(worker.run_child(&child, &CancelToken::new())).unwrap() else {
         panic!("panic escaped the child run");
     };
     let parent_log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
@@ -2416,7 +2467,7 @@ fn fan_out_cap_fails_the_extra_spawn() {
             Ok(text("done")),
         ],
     );
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
@@ -2451,11 +2502,11 @@ fn depth_cap_fails_a_grandchild() {
             Ok(text("child")),
         ],
     );
-    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     let child = RunId::new("child:parent:1:c1");
-    let Outcome::Done(ended) = ready(worker.run_child(&child)).unwrap() else {
+    let Outcome::Done(ended) = ready(worker.run_child(&child, &CancelToken::new())).unwrap() else {
         panic!("child did not finish");
     };
     let child_log = ready(worker.journal.read(&child, Seq::new(0))).unwrap();
@@ -2531,7 +2582,7 @@ fn a_spawn_journals_the_narrowed_pin() {
         },
     );
     let mut worker = background_agent(MemJournal::new(), vec![Ok(spawn), Ok(text("done"))]);
-    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     let child = child_of(&input.run);
@@ -2600,11 +2651,11 @@ fn child_usage_is_added_to_the_parent() {
         MemJournal::new(),
         vec![Ok(spawn), Ok(text("done")), Ok(child_done)],
     );
-    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     let child = child_of(&input.run);
-    let Outcome::Done(_) = ready(worker.run_child(&child)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run_child(&child, &CancelToken::new())).unwrap() else {
         panic!("child did not finish");
     };
     let parent = fold(
@@ -2662,12 +2713,12 @@ fn parked_then_terminal_child_credits_usage_once() {
     .with_tools(tools)
     .with_hook("await-ping", AwaitApproval { wait });
     let input = input_background("delta");
-    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     let child = RunId::new("child:delta:1:c1");
     assert!(matches!(
-        ready(worker.run_child(&child)).unwrap(),
+        ready(worker.run_child(&child, &CancelToken::new())).unwrap(),
         Outcome::Parked(_)
     ));
     let after_park = fold(
@@ -2683,7 +2734,7 @@ fn parked_then_terminal_child_credits_usage_once() {
         Some(8)
     );
     ready(worker.resolve_wait(&child, &WaitId::new("approve"), Signal::approved(None))).unwrap();
-    let Outcome::Done(_) = ready(worker.run_child(&child)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run_child(&child, &CancelToken::new())).unwrap() else {
         panic!("child did not finish");
     };
     let parent = fold(
@@ -2726,7 +2777,7 @@ fn a_tainted_parent_starts_a_tainted_child() {
         ],
     );
     worker.tools = tools;
-    let Outcome::Done(parent) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(parent) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     assert!(parent.tainted);
@@ -2763,12 +2814,12 @@ fn a_tainted_child_result_taints_the_parent() {
         ],
     );
     worker.tools = tools;
-    let Outcome::Done(parent) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(parent) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     assert!(!parent.tainted);
     let child = child_of(&input.run);
-    let Outcome::Done(done) = ready(worker.run_child(&child)).unwrap() else {
+    let Outcome::Done(done) = ready(worker.run_child(&child, &CancelToken::new())).unwrap() else {
         panic!("child did not finish");
     };
     assert!(done.tainted);
@@ -2802,9 +2853,9 @@ fn a_child_keeps_the_parent_hooks() {
     );
     worker.tools = tools;
     worker.hooks = hooks;
-    ready(worker.run(&input)).unwrap();
+    ready(worker.run(&input, &CancelToken::new())).unwrap();
     let child = child_of(&input.run);
-    let Outcome::Done(_) = ready(worker.run_child(&child)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run_child(&child, &CancelToken::new())).unwrap() else {
         panic!("child did not finish");
     };
     assert_eq!(hits.load(Ordering::Relaxed), 0);
@@ -2828,7 +2879,7 @@ fn bare_agent_fails_closed_on_registered_tools() {
     )
     .with_tools(grep(&hits));
     let input = input("fail-closed");
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
@@ -2852,7 +2903,7 @@ fn unknown_tool_ignores_allow_fallback_but_honors_hook_deny_and_halt() {
         Manual(Mutex::new(Timestamp::new(0))),
     );
     let input_a = input("ghost-allow");
-    ready(worker.run(&input_a)).unwrap();
+    ready(worker.run(&input_a, &CancelToken::new())).unwrap();
     let log = ready(worker.journal.read(&input_a.run, Seq::new(0))).unwrap();
     assert!(log.iter().any(|rec| matches!(
         &rec.event,
@@ -2881,7 +2932,7 @@ fn unknown_tool_ignores_allow_fallback_but_honors_hook_deny_and_halt() {
     )
     .with_hook("halt", HaltUnknown);
     let input_b = input("ghost-halt");
-    let Outcome::Done(state) = ready(worker.run(&input_b)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input_b, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     assert_eq!(state.stop, Some(StopReason::Policy));
@@ -2907,7 +2958,7 @@ fn bare_agent_gives_up_on_model_error_without_recover_hook() {
         Manual(Mutex::new(Timestamp::new(0))),
     );
     let input = input("no-recover");
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     assert_eq!(
@@ -2942,7 +2993,7 @@ fn bare_agent_uses_noop_engine_and_clears_part_bytes() {
         ScriptedProvider::new(vec![Ok(text("done"))]),
         Manual(Mutex::new(Timestamp::new(0))),
     );
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     assert_eq!(state.history[0].content, "mail ada@b.ch");
@@ -2960,7 +3011,7 @@ fn max_inline_sleep_controls_whether_retry_sleeps_or_parks() {
     )
     .with_hook("retry", Retry(Duration::from_secs(60)))
     .with_max_inline_sleep(Duration::from_secs(120));
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("expected inline sleep under custom cap");
     };
     assert_eq!(
@@ -2976,7 +3027,7 @@ fn max_inline_sleep_controls_whether_retry_sleeps_or_parks() {
     .with_hook("retry", Retry(Duration::from_secs(6)))
     .with_max_inline_sleep(Duration::from_secs(5));
     assert!(matches!(
-        ready(worker.run(&input)).unwrap(),
+        ready(worker.run(&input, &CancelToken::new())).unwrap(),
         Outcome::Parked(_)
     ));
     assert_eq!(
@@ -2999,7 +3050,7 @@ fn rejected_approval_denies_tool_and_never_runs_it() {
     );
     let input = input("reject-approval");
     assert!(matches!(
-        ready(worker.run(&input)).unwrap(),
+        ready(worker.run(&input, &CancelToken::new())).unwrap(),
         Outcome::Parked(_)
     ));
     assert_eq!(hits.load(Ordering::Relaxed), 0);
@@ -3008,6 +3059,7 @@ fn rejected_approval_denies_tool_and_never_runs_it() {
         &input.run,
         &WaitId::new("approve"),
         Signal::rejected("denied by cfo", Some("cfo".into())),
+        &CancelToken::new(),
     ))
     .unwrap();
     let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
@@ -3051,7 +3103,7 @@ fn value_signal_on_approval_returns_stale_signal_and_never_runs_tool() {
     );
     let input = input("bad-approval-resolution");
     assert!(matches!(
-        ready(worker.run(&input)).unwrap(),
+        ready(worker.run(&input, &CancelToken::new())).unwrap(),
         Outcome::Parked(_)
     ));
     let before = ready(worker.journal.read(&input.run, Seq::new(0)))
@@ -3062,6 +3114,7 @@ fn value_signal_on_approval_returns_stale_signal_and_never_runs_tool() {
         &input.run,
         &WaitId::new("approve"),
         Signal::value("rejected", None),
+        &CancelToken::new(),
     ))
     .unwrap_err();
     assert!(matches!(err, HarnessError::StaleSignal));
@@ -3088,7 +3141,7 @@ fn resolve_wait_records_without_resuming_and_run_continues() {
     );
     let input = input("resolve-only");
     assert!(matches!(
-        ready(worker.run(&input)).unwrap(),
+        ready(worker.run(&input, &CancelToken::new())).unwrap(),
         Outcome::Parked(_)
     ));
     assert_eq!(
@@ -3115,7 +3168,7 @@ fn resolve_wait_records_without_resuming_and_run_continues() {
     .unwrap();
     assert_eq!(again, resolved);
 
-    let Outcome::Done(done) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(done) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish after resolve_wait");
     };
     assert_eq!(
@@ -3158,7 +3211,7 @@ fn model_failed_usage_folds_into_state_and_counts_toward_budget() {
     .with_tools(grep(&Arc::new(AtomicUsize::new(0))))
     .with_hook("retry", Retry(Duration::ZERO));
 
-    let Outcome::Done(done) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(done) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     assert_eq!(
@@ -3240,7 +3293,7 @@ fn run_meta_and_response_format_are_scrubbed_folded_and_inherited_by_children() 
     .with_hooks(allow_hooks())
     .with_guard(Mask);
 
-    let Outcome::Done(parent) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(parent) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parent did not finish");
     };
     let want_meta = RunMeta {
@@ -3257,7 +3310,8 @@ fn run_meta_and_response_format_are_scrubbed_folded_and_inherited_by_children() 
     assert_eq!(worker.model.requests()[0].response_format, want_fmt);
 
     let child = child_of(&input.run);
-    let Outcome::Done(child_state) = ready(worker.run_child(&child)).unwrap() else {
+    let Outcome::Done(child_state) = ready(worker.run_child(&child, &CancelToken::new())).unwrap()
+    else {
         panic!("child did not finish");
     };
     assert_eq!(child_state.pin.as_ref().unwrap().meta, want_meta);
@@ -3308,14 +3362,14 @@ fn completion_delivered_injects_child_message_into_resumed_parent() {
     .unwrap();
 
     assert!(matches!(
-        ready(worker.run(&parent)).unwrap(),
+        ready(worker.run(&parent, &CancelToken::new())).unwrap(),
         Outcome::Parked(_)
     ));
-    let Outcome::Done(_) = ready(worker.run_child(&child)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run_child(&child, &CancelToken::new())).unwrap() else {
         panic!("child did not finish");
     };
 
-    let Outcome::Done(done) = ready(worker.run(&parent)).unwrap() else {
+    let Outcome::Done(done) = ready(worker.run(&parent, &CancelToken::new())).unwrap() else {
         panic!("parent did not resume");
     };
     assert!(done.undelivered.is_empty());
@@ -3448,7 +3502,7 @@ fn async_hooks_yield_pending_and_persist_gate_tags_and_verdict() {
     .with_hooks(hooks);
 
     let input = input("async-hooks");
-    let Outcome::Done(done) = block(worker.run(&input)).unwrap() else {
+    let Outcome::Done(done) = block(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("async hook run did not finish");
     };
     assert_eq!(done.state, State::Done);
@@ -3553,7 +3607,7 @@ fn before_tool_receives_tool_spec_and_gates_by_risk() {
     .with_hooks(hooks);
 
     let input = input("risk-spec");
-    let Outcome::Parked(parked) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Parked(parked) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("write tool should require approval");
     };
     assert_eq!(
@@ -3570,6 +3624,7 @@ fn before_tool_receives_tool_spec_and_gates_by_risk() {
         &input.run,
         &WaitId::new("approve-c3"),
         Signal::approved(Some("ops".into())),
+        &CancelToken::new(),
     ))
     .unwrap();
     assert_eq!(
@@ -3689,7 +3744,7 @@ fn model_and_tool_observers_receive_context_and_meta() {
     .with_tools(tools)
     .with_hooks(hooks);
 
-    let Outcome::Done(done) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(done) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("observe run did not finish");
     };
     assert_eq!(done.state, State::Done);
@@ -3815,7 +3870,7 @@ fn drive_reads_from_seq_zero_only_once_across_a_multi_turn_tool_run() {
     .with_hooks(hooks);
 
     let input = input("inc-fold");
-    let Outcome::Done(done) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(done) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("incremental fold run did not finish");
     };
     assert_eq!(done.state, State::Done);
@@ -3997,7 +4052,7 @@ fn contiguous_read_tools_run_concurrently_while_non_reads_stay_serial() {
         HookList::new(),
     );
     let input = input("parallel-reads");
-    let Outcome::Done(done) = block(worker.run(&input)).unwrap() else {
+    let Outcome::Done(done) = block(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("parallel read run did not finish");
     };
     assert_eq!(done.state, State::Done);
@@ -4074,7 +4129,7 @@ fn an_illegal_history_edit_is_not_journaled() {
     let mut hooks = HookList::new();
     hooks.push("bad", BadRange);
     let mut worker = agent(vec![Ok(text("done"))], ToolRegistry::new(), hooks);
-    let err = ready(worker.run(&input)).unwrap_err();
+    let err = ready(worker.run(&input, &CancelToken::new())).unwrap_err();
     assert!(matches!(
         err,
         HarnessError::IllegalTransition {
@@ -4113,7 +4168,9 @@ fn a_taint_race_before_tool_started_does_not_start_the_tool() {
     )
     .with_tools(tools)
     .with_hooks(hooks);
-    let Outcome::Done(state) = ready(worker.run(&input("taint-race"))).unwrap() else {
+    let Outcome::Done(state) =
+        ready(worker.run(&input("taint-race"), &CancelToken::new())).unwrap()
+    else {
         panic!("taint race did not finish");
     };
     let log = ready(worker.journal.read(&RunId::new("taint-race"), Seq::new(0))).unwrap();
@@ -4157,7 +4214,7 @@ fn a_usage_race_before_model_started_exhausts_the_budget() {
         ScriptedProvider::new(vec![Ok(text("done"))]),
         Manual(Mutex::new(Timestamp::new(0))),
     );
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("budget race did not finish");
     };
     let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
@@ -4237,7 +4294,8 @@ fn streamed_text_reaches_the_delta_sink_in_order_before_model_done() {
     )
     .with_sink(KindLines(lines.clone()))
     .with_delta_sink(delta_lines(&lines));
-    let Outcome::Done(_) = ready(assert_send(worker.run(&input))).unwrap() else {
+    let Outcome::Done(_) = ready(assert_send(worker.run(&input, &CancelToken::new()))).unwrap()
+    else {
         panic!("streamed run did not finish");
     };
     let lines = lines.lock().unwrap().clone();
@@ -4261,7 +4319,7 @@ fn streamed_text_reaches_the_delta_sink_in_order_before_model_done() {
         ToolRegistry::new(),
         HookList::new(),
     );
-    ready(plain.run(&input)).unwrap();
+    ready(plain.run(&input, &CancelToken::new())).unwrap();
     assert_eq!(
         journal_of(&worker, &input.run),
         journal_of(&plain, &input.run)
@@ -4278,7 +4336,7 @@ fn a_retried_attempt_streams_under_its_new_attempt_number() {
         retry_now(),
     )
     .with_delta_sink(delta_lines(&lines));
-    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("retried run did not finish");
     };
     assert_eq!(
@@ -4312,7 +4370,7 @@ fn a_panicking_delta_sink_loses_the_rest_of_that_call_and_not_the_run() {
     };
     let (replies, deltas) = script();
     let mut worker = streaming_agent(replies, deltas, retry_now()).with_delta_sink(sink);
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run with a panicking sink did not finish");
     };
     assert_eq!(answer(&state).as_deref(), Some("done"));
@@ -4320,7 +4378,7 @@ fn a_panicking_delta_sink_loses_the_rest_of_that_call_and_not_the_run() {
 
     let (replies, deltas) = script();
     let mut plain = streaming_agent(replies, deltas, retry_now());
-    ready(plain.run(&input)).unwrap();
+    ready(plain.run(&input, &CancelToken::new())).unwrap();
     assert_eq!(
         journal_of(&worker, &input.run),
         journal_of(&plain, &input.run)
@@ -4387,7 +4445,7 @@ fn deltas_pass_the_guard_and_a_guard_error_withholds_the_rest_of_the_call() {
     )
     .with_guard(Shout { streams: true })
     .with_delta_sink(delta_lines(&lines));
-    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("guarded run did not finish");
     };
     assert_eq!(
@@ -4402,14 +4460,14 @@ fn text_goes_nowhere_after_the_call_or_without_a_sink_or_a_streaming_guard() {
     let lines = Lines::default();
     let mut worker = streaming_agent(vec![Ok(text("done"))], vec![vec!["done"]], HookList::new())
         .with_delta_sink(delta_lines(&lines));
-    ready(worker.run(&input)).unwrap();
+    ready(worker.run(&input, &CancelToken::new())).unwrap();
     let ctx = worker.model.contexts().remove(0);
     assert!(ctx.deltas.is_active());
     ctx.deltas.text("late");
     assert_eq!(*lines.lock().unwrap(), ["quiet:1:0:done"]);
 
     let mut no_sink = streaming_agent(vec![Ok(text("done"))], vec![vec!["done"]], HookList::new());
-    ready(no_sink.run(&input)).unwrap();
+    ready(no_sink.run(&input, &CancelToken::new())).unwrap();
     assert!(!no_sink.model.contexts()[0].deltas.is_active());
 
     let lines = Lines::default();
@@ -4417,7 +4475,7 @@ fn text_goes_nowhere_after_the_call_or_without_a_sink_or_a_streaming_guard() {
         streaming_agent(vec![Ok(text("done"))], vec![vec!["done"]], HookList::new())
             .with_guard(Shout { streams: false })
             .with_delta_sink(delta_lines(&lines));
-    ready(no_stream.run(&input)).unwrap();
+    ready(no_stream.run(&input, &CancelToken::new())).unwrap();
     assert!(!no_stream.model.contexts()[0].deltas.is_active());
     assert!(lines.lock().unwrap().is_empty());
 }
@@ -4477,7 +4535,8 @@ fn a_wrapping_provider_rewrites_what_its_inner_provider_streams() {
     )
     .with_sink(KindLines(lines.clone()))
     .with_delta_sink(delta_lines(&lines));
-    let Outcome::Done(state) = ready(assert_send(worker.run(&input))).unwrap() else {
+    let Outcome::Done(state) = ready(assert_send(worker.run(&input, &CancelToken::new()))).unwrap()
+    else {
         panic!("wrapped run did not finish");
     };
     let lines = lines.lock().unwrap().clone();
@@ -4502,7 +4561,7 @@ fn a_wrapping_provider_rewrites_what_its_inner_provider_streams() {
         Reveal(inner()),
         Manual(Mutex::new(Timestamp::new(0))),
     );
-    ready(quiet.run(&input)).unwrap();
+    ready(quiet.run(&input, &CancelToken::new())).unwrap();
     assert!(!quiet.model.0.contexts()[0].deltas.is_active());
 }
 
@@ -4542,7 +4601,7 @@ fn a_twenty_call_run_journals_each_model_started_at_the_same_size() {
     let mut replies: Vec<_> = (1..20).map(step).collect();
     replies.push(Ok(text("done")));
     let mut worker = agent(replies, ping_tools(), HookList::new());
-    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("twenty-call run did not finish");
     };
     let log = journal_of(&worker, &input.run);
@@ -4651,7 +4710,7 @@ fn compaction_and_before_model_edits_rebuild_to_the_request_the_hooks_made() {
         Ok(text("done")),
     ];
     let mut worker = agent(replies, tools, hooks).with_compactor(Summarize);
-    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("amended run did not finish");
     };
     let log = journal_of(&worker, &input.run);
@@ -4733,7 +4792,7 @@ fn the_provider_gets_what_the_journal_rebuilds_with_each_text_guarded_once() {
     hooks.push("amend", Amend);
     let replies = vec![Ok(call("c1", "ping")), Ok(text("done"))];
     let mut worker = agent(replies, ping_tools(), hooks).with_guard(Bang);
-    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("guarded run did not finish");
     };
     let log = journal_of(&worker, &input.run);
@@ -4769,7 +4828,7 @@ fn an_edited_history_fails_the_next_request_rebuild() {
     let input = input("edited");
     let replies = vec![Ok(call("c1", "ping")), Ok(text("done"))];
     let mut worker = agent(replies, ping_tools(), HookList::new());
-    ready(worker.run(&input)).unwrap();
+    ready(worker.run(&input, &CancelToken::new())).unwrap();
     let mut log = journal_of(&worker, &input.run);
     assert_eq!(sent_requests(&log, &input.run), worker.model.requests());
 
@@ -4805,7 +4864,7 @@ fn an_unreadable_call_in_history_rebuilds_exactly_and_an_edit_to_it_fails() {
     });
     let replies = vec![Ok(batch), Ok(text("done"))];
     let mut worker = agent(replies, ping_tools(), HookList::new());
-    ready(worker.run(&input)).unwrap();
+    ready(worker.run(&input, &CancelToken::new())).unwrap();
     let wire = serde_json::to_string(&journal_of(&worker, &input.run)).unwrap();
     let mut log: Vec<Recorded> = serde_json::from_str(&wire).unwrap();
     let sent = worker.model.requests();
@@ -4838,3 +4897,5 @@ fn an_unreadable_call_in_history_rebuilds_exactly_and_an_edit_to_it_fails() {
         Err(HarnessError::RequestMismatch(seq)) if seq == next
     ));
 }
+
+mod cancel;

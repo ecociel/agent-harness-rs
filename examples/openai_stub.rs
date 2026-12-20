@@ -20,10 +20,10 @@ use std::sync::{Arc, Mutex};
 
 use ecociel_agent_harness::openai::{Body, OpenAi, RawReply, Transport, classify};
 use ecociel_agent_harness::{
-    CallId, Delta, DeltaKind, Effect, ErrorClass, Event, Gate, HookFuture, HookList, Hooks,
-    IdemKey, Journal, ModelContext, ModelError, ModelObserve, Outcome, Response, RevealPaths, Risk,
-    RunState, Seq, Tool, ToolCall, ToolError, ToolRegistry, Usage, WrapModel, hook_ready,
-    tool::ToolSpec,
+    CallId, CancelToken, Delta, DeltaKind, Effect, ErrorClass, Event, Gate, HookFuture, HookList,
+    Hooks, IdemKey, Journal, ModelContext, ModelError, ModelObserve, Outcome, Response,
+    RevealPaths, Risk, RunState, Seq, Tool, ToolCall, ToolError, ToolRegistry, Usage, WrapModel,
+    hook_ready, tool::ToolSpec,
 };
 use serde_json::{Value, json};
 
@@ -60,7 +60,8 @@ fn main() {
 
     let mut input = support::input("openai", "what is 2 + 3?");
     input.pin.model = "gpt-4o-mini".into();
-    let Outcome::Done(done) = support::block_on(agent.run(&input)).unwrap() else {
+    let Outcome::Done(done) = support::block_on(agent.run(&input, &CancelToken::new())).unwrap()
+    else {
         panic!("run did not finish");
     };
     let reply = done.history.last().unwrap();

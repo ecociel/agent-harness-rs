@@ -10,7 +10,11 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     ///
     /// A panic inside the child run is caught here. The child ends `Failed`
     /// and still appends `ChildCompleted` to its parent.
-    pub async fn run_child(&mut self, child: &RunId) -> Result<Outcome, crate::HarnessError> {
+    pub async fn run_child(
+        &mut self,
+        child: &RunId,
+        cancel: &CancelToken,
+    ) -> Result<Outcome, crate::HarnessError> {
         let state = self.load(child).await?;
         let pin = state
             .pin
@@ -22,7 +26,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             pin,
         };
         let outcome = {
-            let mut driven = std::pin::pin!(self.drive(&input, u32::MAX));
+            let mut driven = std::pin::pin!(self.drive(&input, u32::MAX, cancel));
             std::future::poll_fn(|cx| {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     driven.as_mut().poll(cx)
@@ -50,6 +54,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         let stopping = Event::RunStopping {
             reason: StopReason::Failed,
             hook: None,
+            detail: None,
         };
         if legal(state.state, &stopping) {
             let epoch = state.epoch;
@@ -65,6 +70,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         let ended = Event::RunEnded {
             reason: state.stop.unwrap_or(StopReason::Failed),
             output: None,
+            detail: state.stop_detail.clone(),
         };
         if legal(state.state, &ended) {
             let epoch = state.epoch;
@@ -90,6 +96,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         parent: &RunId,
         child: &RunId,
         message: &str,
+        cancel: &CancelToken,
     ) -> Result<RunState, crate::HarnessError> {
         self.require_child(parent, child).await?;
         let wait = self.steer_target(child, message).await?;
@@ -103,7 +110,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 },
             )
             .await?;
-        self.signal(child, &wait, Signal::value(message, None))
+        self.signal(child, &wait, Signal::value(message, None), cancel)
             .await?;
         Ok(state)
     }
@@ -120,6 +127,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         let stopping = Event::RunStopping {
             reason: StopReason::Cancelled,
             hook: None,
+            detail: None,
         };
         if !legal(child_state.state, &stopping) {
             return if matches!(
@@ -302,7 +310,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     pub(super) async fn execute_background(
         &mut self,
         state: RunState,
-        epoch: Epoch,
+        fence: Fence<'_>,
         id: &CallId,
         call: &ToolCall,
     ) -> Result<RunState, WriteError> {
@@ -316,7 +324,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         }
         let Some(mut task) = child_task(&call.arguments) else {
             return self
-                .reject_tool(state, epoch, call, id, "start_background requires prompt")
+                .reject_tool(state, fence, call, id, "start_background requires prompt")
                 .await;
         };
         if let Some(message) = self
@@ -324,11 +332,15 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             .await
             .map_err(WriteError::Other)?
         {
-            return self.reject_tool(state, epoch, call, id, message).await;
+            return self.reject_tool(state, fence, call, id, message).await;
         }
         task.prompt = match self.guard.text(&task.prompt).await {
             Ok(prompt) => prompt,
-            Err(_) => return Err(WriteError::Other(self.fail_redaction(state, epoch).await)),
+            Err(_) => {
+                return Err(WriteError::Other(
+                    self.fail_redaction(state, fence.epoch).await,
+                ));
+            }
         };
         let key = tool_key(&state.id, state.seq, id);
         let started = Event::ToolStarted {
@@ -341,7 +353,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             tainted: state.tainted,
         };
         let turn = state.turn;
-        let state = self.record_step(state, epoch, started).await?;
+        let state = self.record_step(state, fence, started).await?;
         let Started { child, spawned } = start_child(
             &self.journal,
             &state.id,
@@ -362,7 +374,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             outcome,
             untrusted: child_pin.tainted,
         };
-        self.write_batch_step(state, epoch, key, &[spawned, done])
+        self.write_batch_step(state, fence, key, &[spawned, done])
             .await
     }
 

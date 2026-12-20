@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex};
 use ecociel_agent_core::testing::ScriptedProvider;
 use ecociel_agent_core::tool::ToolSpec;
 use ecociel_agent_core::{
-    Agent, CallId, Clock, Delta, DeltaKind, Effect, Engine, Epoch, Event, FinishReason, Gate,
-    HarnessError, HookFuture, HookList, Hooks, IdemKey, Input, Journal, MemJournal, Message,
-    ModelContext, ModelError, ModelObserve, NoopWaker, Outcome, Part, PartKind, Pin, Recorded,
-    Request, Response, RevealPaths, Risk, Role, RunId, RunInput, RunState, Seq, Signal, StopReason,
-    Timestamp, Tool, ToolCall, ToolCallMeta, ToolError, ToolObserve, ToolRegistry, Usage, Wait,
-    WaitId, WrapModel, WrapTool, hook_ready,
+    Agent, CallId, CancelToken, Clock, Delta, DeltaKind, Effect, Engine, Epoch, Event,
+    FinishReason, Gate, HarnessError, HookFuture, HookList, Hooks, IdemKey, Input, Journal,
+    MemJournal, Message, ModelContext, ModelError, ModelObserve, NoopWaker, Outcome, Part,
+    PartKind, Pin, Recorded, Request, Response, RevealPaths, Risk, Role, RunId, RunInput, RunState,
+    Seq, Signal, StopReason, Timestamp, Tool, ToolCall, ToolCallMeta, ToolError, ToolObserve,
+    ToolRegistry, Usage, Wait, WaitId, WrapModel, WrapTool, hook_ready,
 };
 use ecociel_agent_redact::{MemVault, Pseudonymizer, Rules, TenantKey, Token, Vault, VaultError};
 
@@ -250,7 +250,7 @@ mod redact_proof {
     fn a_run_journals_tokens_and_a_replay_is_the_same_bytes() {
         let (input, mut worker) =
             secret_worker("redact-a", Pseudonymizer::new(MemVault::new(), key()));
-        ready(worker.run(&input)).unwrap();
+        ready(worker.run(&input, &CancelToken::new())).unwrap();
         let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
         let body = dump(&log);
         assert!(!leaked(&body) && body.contains("[redacted:api_key]") && body.contains("⟦email:"));
@@ -280,7 +280,7 @@ mod redact_proof {
         );
         let (other, mut again) =
             secret_worker("redact-b", Pseudonymizer::new(MemVault::new(), key()));
-        ready(again.run(&other)).unwrap();
+        ready(again.run(&other, &CancelToken::new())).unwrap();
         let second = ready(again.journal().read(&other.run, Seq::new(0))).unwrap();
         let start = |log: &[Recorded]| match &log[0].event {
             Event::RunStarted { input, .. } => input.messages[0].content.clone(),
@@ -292,13 +292,13 @@ mod redact_proof {
     #[test]
     fn a_failing_vault_ends_failed_with_nothing_raw() {
         let (input, mut worker) = secret_worker("redact-fail", Pseudonymizer::new(Down, key()));
-        let err = ready(worker.run(&input)).unwrap_err();
+        let err = ready(worker.run(&input, &CancelToken::new())).unwrap_err();
         assert_eq!(err.to_string(), "redaction failed");
         let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
         let body = dump(&log);
         assert!(!leaked(&body));
         let ended = log.iter().find_map(|rec| match &rec.event {
-            Event::RunEnded { reason, output } => Some((*reason, output.clone())),
+            Event::RunEnded { reason, output, .. } => Some((*reason, output.clone())),
             _ => None,
         });
         assert_eq!(ended, Some((StopReason::Failed, None)));
@@ -320,10 +320,22 @@ mod redact_proof {
         .with_hooks(await_hooks(wait))
         .with_guard(Pseudonymizer::new(MemVault::new(), key()));
         let input = input("sig-pii");
-        ready(worker.run(&input)).unwrap();
+        ready(worker.run(&input, &CancelToken::new())).unwrap();
         let signal = Signal::approved(Some("ada@b.ch".into()));
-        ready(worker.signal(&input.run, &WaitId::new("approve"), signal.clone())).unwrap();
-        ready(worker.signal(&input.run, &WaitId::new("approve"), signal)).unwrap();
+        ready(worker.signal(
+            &input.run,
+            &WaitId::new("approve"),
+            signal.clone(),
+            &CancelToken::new(),
+        ))
+        .unwrap();
+        ready(worker.signal(
+            &input.run,
+            &WaitId::new("approve"),
+            signal,
+            &CancelToken::new(),
+        ))
+        .unwrap();
         let log = ready(worker.journal().read(&input.run, Seq::new(0))).unwrap();
         let body = dump(&log);
         let n = log
@@ -396,7 +408,7 @@ fn a_declared_path_is_revealed_and_the_journal_keeps_the_token() {
     .with_tools(tools)
     .with_hooks(allow_hooks())
     .with_guard(Pseudonymizer::new(MemVault::new(), key()));
-    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     let got = seen.lock().unwrap().clone();
@@ -558,7 +570,7 @@ fn wrappers_observe_in_order_and_tool_after_sees_the_raw_result() {
         .with_tools(tools)
         .with_hooks(allow_hooks())
         .with_guard(Pseudonymizer::new(MemVault::new(), key()));
-    let Outcome::Done(_) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     let lines = log.lock().unwrap().clone();
@@ -628,7 +640,7 @@ fn a_missing_vault_entry_fails_the_call() {
     .with_tools(tools)
     .with_hooks(allow_hooks())
     .with_guard(Pseudonymizer::new(MemVault::new(), key()));
-    ready(worker.run(&input)).unwrap();
+    ready(worker.run(&input, &CancelToken::new())).unwrap();
     assert!(seen.lock().unwrap().is_null());
     let body = dump(&ready(worker.journal().read(&input.run, Seq::new(0))).unwrap());
     assert!(body.contains("reveal failed"));
@@ -653,7 +665,7 @@ fn rules_scrubs_multimodal_message_and_rejects_unreferenced_part() {
         Manual(Mutex::new(Timestamp::new(0))),
     )
     .with_guard(Rules::new());
-    let Outcome::Done(state) = ready(worker.run(&referenced)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&referenced, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     assert!(state.history[0].parts[0].bytes.is_empty());
@@ -683,7 +695,7 @@ fn rules_scrubs_multimodal_message_and_rejects_unreferenced_part() {
     )
     .with_guard(Rules::new());
     assert!(matches!(
-        ready(worker.run(&unreferenced)),
+        ready(worker.run(&unreferenced, &CancelToken::new())),
         Err(HarnessError::Redaction)
     ));
     assert_eq!(worker.model().requests().len(), 0);
@@ -719,7 +731,7 @@ fn a_secret_split_across_deltas_never_reaches_the_sink_in_clear_text() {
     )
     .with_guard(Rules::new())
     .with_delta_sink(sink);
-    let Outcome::Done(state) = ready(worker.run(&input)).unwrap() else {
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
 

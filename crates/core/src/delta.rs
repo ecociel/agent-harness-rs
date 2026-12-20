@@ -93,6 +93,13 @@ impl Deltas {
         }
     }
 
+    /// Drops later text and the held tail once the guard goes, so a call
+    /// that is cancelled or dropped streams nothing more. After `close` the
+    /// guard does nothing.
+    pub(crate) fn shut_on_drop(&self) -> ShutOnDrop {
+        ShutOnDrop(self.clone())
+    }
+
     fn piped(stream: Box<dyn TextStream>, f: impl Fn(&str) + Send + Sync + 'static) -> Self {
         let sink = move |delta: Delta| {
             let DeltaKind::Text(text) = delta.kind;
@@ -137,6 +144,16 @@ impl PartialEq for Deltas {
 }
 
 impl Eq for Deltas {}
+
+pub(crate) struct ShutOnDrop(Deltas);
+
+impl Drop for ShutOnDrop {
+    fn drop(&mut self) {
+        if let Some(tap) = &self.0.0 {
+            *tap.stream.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
+}
 
 struct Tap {
     sink: Arc<dyn DeltaSink>,

@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use ecociel_agent_harness::tool::ToolSpec;
 use ecociel_agent_harness::{
-    CallId, Clock, Effect, ErrorClass, Event, FinishReason, Gate, HookFuture, Hooks, IdemKey,
-    Input, Journal, MemJournal, Message, ModelContext, ModelError, ModelProvider, Outcome, Pin,
-    Request, Response, RevealPaths, Risk, Role, RunId, RunInput, RunState, Seq, State, Step,
+    CallId, CancelToken, Clock, Effect, ErrorClass, Event, FinishReason, Gate, HookFuture, Hooks,
+    IdemKey, Input, Journal, MemJournal, Message, ModelContext, ModelError, ModelProvider, Outcome,
+    Pin, Request, Response, RevealPaths, Risk, Role, RunId, RunInput, RunState, Seq, State, Step,
     StopReason, Timestamp, Tool, ToolCall, ToolError, ToolRegistry, Usage, default_agent, fold,
     hook_ready, next,
 };
@@ -216,7 +216,7 @@ fn default_agent_redacts_retries_and_allows_registered_behind_user_hooks() {
         },
     };
 
-    let Outcome::Done(done) = ready(agent.run(&input)).unwrap() else {
+    let Outcome::Done(done) = ready(agent.run(&input, &CancelToken::new())).unwrap() else {
         panic!("default_agent run did not finish");
     };
     let log = ready(agent.journal().read(&input.run, Seq::new(0))).unwrap();

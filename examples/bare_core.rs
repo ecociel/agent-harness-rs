@@ -15,9 +15,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ecociel_agent_harness::{
-    Agent, CallId, Decision, Effect, Engine, Event, Gate, HarnessError, HookFuture, Hooks, IdemKey,
-    Journal, MemJournal, Outcome, Recorded, RevealError, RevealPaths, Risk, RunState, Seq, Tool,
-    ToolCall, ToolError, ToolOutcome, ToolRegistry, hook_ready, tool::ToolSpec,
+    Agent, CallId, CancelToken, Decision, Effect, Engine, Event, Gate, HarnessError, HookFuture,
+    Hooks, IdemKey, Journal, MemJournal, Outcome, Recorded, RevealError, RevealPaths, Risk,
+    RunState, Seq, Tool, ToolCall, ToolError, ToolOutcome, ToolRegistry, hook_ready,
+    tool::ToolSpec,
 };
 use serde_json::Value;
 
@@ -40,7 +41,7 @@ fn fail_closed_without_hooks() {
     .with_tools(echo_tools(&hits));
 
     let input = support::input("bare-closed", "hi");
-    let Outcome::Done(_) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Done(_) = support::poll(agent.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
@@ -75,7 +76,7 @@ fn allow_hook_with_noop_engine() {
     .with_hook("allow_echo", AllowEcho);
 
     let input = support::input("bare-noop", "keep SECRET raw");
-    let Outcome::Done(_) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Done(_) = support::poll(agent.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
@@ -107,7 +108,7 @@ fn custom_engine_masks_secret() {
     .with_guard(MaskSecret);
 
     let input = support::input("bare-mask", "keep SECRET raw");
-    let Outcome::Done(_) = support::poll(agent.run(&input)).unwrap() else {
+    let Outcome::Done(_) = support::poll(agent.run(&input, &CancelToken::new())).unwrap() else {
         panic!("run did not finish");
     };
     let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();

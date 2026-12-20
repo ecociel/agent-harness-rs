@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 
 /// The journal format version every `Recorded` carries.
-pub const SCHEMA_VERSION: u16 = 5;
+pub const SCHEMA_VERSION: u16 = 6;
 
 /// Wall-clock time in unix milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -439,11 +439,18 @@ pub enum Event {
         /// Hook that stopped the run. Absent when `next` stops it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hook: Option<String>,
+        /// Why, in the stopper's words, such as a [`crate::CancelToken`]'s
+        /// detail. Absent before schema 6.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     RunEnded {
         reason: StopReason,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
+        /// The stop's detail, so the last event says why the run ended.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     ChildSpawned {
         child: RunId,
@@ -578,10 +585,14 @@ mod tests {
                 "signal": {"resolution": {"kind": "rejected", "reason": "denied by cfo"}, "by": "cfo"}})),
             (Event::OutputChecked { verdict: Verdict::Revise { output: "shorter".into() }, hook: None },
              json!({"kind": "output_checked", "verdict": {"kind": "revise", "output": "shorter"}})),
-            (Event::RunStopping { reason: StopReason::BudgetExhausted, hook: None },
+            (Event::RunStopping { reason: StopReason::BudgetExhausted, hook: None, detail: None },
              json!({"kind": "run_stopping", "reason": "budget_exhausted"})),
-            (Event::RunEnded { reason: StopReason::Completed, output: Some("ok".into()) },
+            (Event::RunStopping { reason: StopReason::Cancelled, hook: None, detail: Some("paused".into()) },
+             json!({"kind": "run_stopping", "reason": "cancelled", "detail": "paused"})),
+            (Event::RunEnded { reason: StopReason::Completed, output: Some("ok".into()), detail: None },
              json!({"kind": "run_ended", "reason": "completed", "output": "ok"})),
+            (Event::RunEnded { reason: StopReason::Cancelled, output: None, detail: Some("paused".into()) },
+             json!({"kind": "run_ended", "reason": "cancelled", "detail": "paused"})),
             (Event::ChildSpawned { child: kid.clone(), key: ChildKey::new("ck"),
                 task: ChildTask { prompt: "dig".into() } },
              json!({"kind": "child_spawned", "child": "kid", "key": "ck", "task": {"prompt": "dig"}})),
