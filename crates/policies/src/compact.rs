@@ -4,7 +4,7 @@ use std::future::Future;
 
 use ecociel_agent_core::{
     CompactionPlan, Compactor, Message, ModelContext, ModelError, ModelProvider, Part, PartKind,
-    Request, Response, Role, RunState,
+    Request, Response, Role, RunState, ToolCall,
 };
 
 /// Rough token cost counted for each non-text attachment in [`estimate`].
@@ -81,9 +81,9 @@ impl<M: ModelProvider> Compactor for SlidingCompactor<M> {
         let to_u32 = u32::try_from(to).ok()?;
         let request = Request {
             model: state
-                .pin
-                .as_ref()
-                .map(|p| p.model.clone())
+                .model_override
+                .clone()
+                .or_else(|| state.pin.as_ref().map(|p| p.model.clone()))
                 .unwrap_or_default(),
             messages: vec![
                 Message {
@@ -142,7 +142,7 @@ impl<M: ModelProvider> Compactor for SlidingCompactor<M> {
 }
 
 /// Rough token count: four bytes per token, plus one per message, plus a
-/// fixed cost and metadata length for each attachment part.
+/// fixed cost and metadata for each attachment part and tool call.
 pub fn estimate(history: &[Message]) -> u64 {
     estimate_with(history, PART_TOKENS)
 }
@@ -154,10 +154,21 @@ pub fn estimate_with(history: &[Message], part_tokens: u64) -> u64 {
             n.saturating_add(part_tokens)
                 .saturating_add(part_meta_tokens(part))
         });
+        let tools = message
+            .tool_calls
+            .iter()
+            .fold(0u64, |n, call| n.saturating_add(tool_call_tokens(call)));
         n.saturating_add(text)
             .saturating_add(parts)
+            .saturating_add(tools)
             .saturating_add(1)
     })
+}
+
+fn tool_call_tokens(call: &ToolCall) -> u64 {
+    let args = call.arguments.to_string();
+    let len = call.id.as_str().len() + call.name.len() + args.len();
+    u64::try_from(len).unwrap_or(u64::MAX) / 4
 }
 
 fn part_meta_tokens(part: &Part) -> u64 {
@@ -205,10 +216,23 @@ pub fn transcript(history: &[Message]) -> String {
                 line.push(' ');
                 line.push_str(&part_mark(part));
             }
+            for call in &message.tool_calls {
+                line.push(' ');
+                line.push_str(&tool_call_mark(call));
+            }
             line.push('\n');
             line
         })
         .collect()
+}
+
+fn tool_call_mark(call: &ToolCall) -> String {
+    format!(
+        "[tool_call {} {} {}]",
+        call.name,
+        call.id.as_str(),
+        call.arguments
+    )
 }
 
 fn part_mark(part: &Part) -> String {
@@ -223,7 +247,8 @@ fn part_mark(part: &Part) -> String {
 
 #[cfg(test)]
 mod tests {
-    use ecociel_agent_core::{FinishReason, PartKind, Pin, RunId, Usage};
+    use ecociel_agent_core::{CallId, FinishReason, PartKind, Pin, RunId, ToolCall, Usage};
+    use serde_json::json;
 
     use super::*;
 
@@ -253,6 +278,11 @@ mod tests {
             source: None,
             opaque: None,
         }
+    }
+
+    fn with_tools(mut message: Message, calls: Vec<ToolCall>) -> Message {
+        message.tool_calls = calls;
+        message
     }
 
     fn image(reference: &str) -> Part {
@@ -312,6 +342,22 @@ mod tests {
     }
 
     #[test]
+    fn estimate_and_transcript_count_tool_calls() {
+        let call = ToolCall {
+            id: CallId::new("c1"),
+            name: "search".into(),
+            arguments: json!({"q": "rust"}),
+            invalid: None,
+        };
+        let plain = msg(Role::Assistant, "go", Vec::new());
+        let with = with_tools(msg(Role::Assistant, "go", Vec::new()), vec![call]);
+        assert!(estimate(std::slice::from_ref(&with)) > estimate(&[plain]));
+        let out = transcript(&[with]);
+        assert!(out.contains("[tool_call search c1"));
+        assert!(out.contains("rust"));
+    }
+
+    #[test]
     fn sliding_compactor_respects_custom_settings_and_force() {
         let state = state_with(6, None);
         let default = SlidingCompactor::new(FixedModel);
@@ -348,5 +394,16 @@ mod tests {
         assert_eq!(finished.len(), 1);
         assert_eq!(finished[0].content, "PREFIX: facts");
         assert_eq!(finished[0].source.as_deref(), Some("compact"));
+    }
+
+    #[test]
+    fn plan_prefers_model_override_over_pin() {
+        let mut state = state_with(6, Some(1));
+        state.model_override = Some("override-model".into());
+        let plan = SlidingCompactor::new(FixedModel)
+            .with_keep(2)
+            .plan(&state, false)
+            .expect("plan");
+        assert_eq!(plan.request.model, "override-model");
     }
 }

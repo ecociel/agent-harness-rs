@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 
 /// The journal format version every `Recorded` carries.
-pub const SCHEMA_VERSION: u16 = 10;
+pub const SCHEMA_VERSION: u16 = 9;
 
 /// Wall-clock time in unix milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -217,12 +217,35 @@ pub struct Tag {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Wait {
-    Approval { id: WaitId, call: CallId },
-    Connector { id: WaitId, call: CallId },
-    User { id: WaitId },
-    Timer { id: WaitId, until: Timestamp },
-    UnknownOutcome { id: WaitId, call: CallId },
-    Child { id: WaitId, child: RunId },
+    Approval {
+        id: WaitId,
+        call: CallId,
+    },
+    Connector {
+        id: WaitId,
+        call: CallId,
+    },
+    User {
+        id: WaitId,
+    },
+    Timer {
+        id: WaitId,
+        until: Timestamp,
+        #[serde(default = "empty_call")]
+        call: CallId,
+    },
+    UnknownOutcome {
+        id: WaitId,
+        call: CallId,
+    },
+    Child {
+        id: WaitId,
+        child: RunId,
+    },
+}
+
+fn empty_call() -> CallId {
+    CallId::new("")
 }
 
 impl Wait {
@@ -231,8 +254,9 @@ impl Wait {
         match self {
             Wait::Approval { call, .. }
             | Wait::Connector { call, .. }
+            | Wait::Timer { call, .. }
             | Wait::UnknownOutcome { call, .. } => Some(call),
-            Wait::User { .. } | Wait::Timer { .. } | Wait::Child { .. } => None,
+            Wait::User { .. } | Wait::Child { .. } => None,
         }
     }
 
@@ -411,8 +435,8 @@ impl Signal {
     }
 }
 
-fn finished_normally() -> crate::model::FinishReason {
-    crate::model::FinishReason::Stop
+fn finish_is_stop(finish: &crate::model::FinishReason) -> bool {
+    *finish == crate::model::FinishReason::Stop
 }
 
 fn is_false(b: &bool) -> bool {
@@ -465,21 +489,19 @@ pub enum Event {
     },
     /// `request` holds what the journal before it does not. Rebuild the
     /// request with [`crate::RequestRecord::rebuild`] or [`crate::requests`].
-    /// Before schema 4 it held the whole request, which this version does
+    /// Before schema 3 it held the whole request, which this version does
     /// not read.
     ModelStarted {
         turn: u32,
         attempt: u32,
         request: crate::RequestRecord,
     },
-    /// `finish` decides how the run goes on. `Length` ends it `Truncated`
-    /// and `Refusal` or `ContentFilter` end it `Refused`, without running
-    /// the reply's tool calls. Absent before schema 3, read as `Stop`.
     ModelDone {
         turn: u32,
         reply: crate::model::Message,
         usage: crate::model::Usage,
-        #[serde(default = "finished_normally")]
+        /// Why the provider stopped. Absent in journals written before this field.
+        #[serde(default, skip_serializing_if = "finish_is_stop")]
         finish: crate::model::FinishReason,
     },
     ModelFailed {
@@ -494,7 +516,7 @@ pub enum Event {
         usage: crate::model::Usage,
         /// The provider's error text, redacted, then capped at 1000
         /// characters. A `GiveUp` hands it to `RunEnded` as the detail.
-        /// Absent when empty, and before schema 7.
+        /// Absent when empty, and before schema 6.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         message: String,
     },
@@ -510,7 +532,7 @@ pub enum Event {
         tags: Vec<Tag>,
         /// Arguments the tool runs with in place of the model's, redacted.
         /// The model's history keeps the arguments it asked for. Absent
-        /// before schema 9.
+        /// before schema 8.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         arguments: Option<serde_json::Value>,
     },
@@ -532,7 +554,7 @@ pub enum Event {
     /// A started call ended without a result because it needs `wait` first,
     /// such as a sign-in. `tags` describe the wait for a client, as a gate's
     /// tags describe its ruling. The run parks, and the resolution reruns or
-    /// settles the call as it would a gate's wait. Absent before schema 10.
+    /// settles the call as it would a gate's wait. Absent before schema 9.
     ToolAwaited {
         call: CallId,
         wait: Wait,
@@ -556,7 +578,7 @@ pub enum Event {
         hook: Option<String>,
         /// Why, in the stopper's words, such as a [`crate::CancelToken`]'s
         /// detail. Redacted, then capped at 1000 characters. Absent before
-        /// schema 6.
+        /// schema 5.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
@@ -606,7 +628,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::model::{ErrorClass, FinishReason, Message, Request, Role, Usage};
+    use crate::model::{ErrorClass, Message, Request, Role, Usage};
     use crate::tool::{Effect, ToolOutcome};
     use crate::{Params, RequestHash, RequestRecord, Splice};
 
@@ -681,9 +703,14 @@ mod tests {
                 "request": {"model": "m1", "params": {"max_tokens": 64}, "tools": [],
                     "edits": [{"from": 0, "to": 0, "with": [hi_json]}], "hash": hash.as_str()}})),
             (Event::ModelDone { turn: 1, reply: msg(Role::Assistant, "yo"),
-                usage: Usage { input: 3, output: 1, cached: 0, reasoning: 0 }, finish: FinishReason::Length },
+                usage: Usage { input: 3, output: 1, cached: 0, reasoning: 0 },
+                finish: crate::model::FinishReason::Stop },
              json!({"kind": "model_done", "turn": 1, "reply": {"role": "assistant", "content": "yo"},
-                "usage": {"input": 3, "output": 1}, "finish": "length"})),
+                "usage": {"input": 3, "output": 1}})),
+            (Event::ModelDone { turn: 2, reply: msg(Role::Assistant, "no"),
+                usage: Usage::default(), finish: crate::model::FinishReason::Refusal },
+             json!({"kind": "model_done", "turn": 2, "reply": {"role": "assistant", "content": "no"},
+                "usage": {"input": 0, "output": 0}, "finish": "refusal"})),
             (Event::ModelFailed { turn: 1, class: ErrorClass::RateLimit,
                 recovery: Recovery::Retry { after: Duration::from_millis(1500) }, hook: None,
                 usage: Usage::default(), message: "429 slow down".into() },
@@ -773,6 +800,7 @@ mod tests {
         let timer = Wait::Timer {
             id: WaitId::new("t1"),
             until: Timestamp::new(5),
+            call: CallId::new("c1"),
         };
         assert_eq!(approval.id(), &WaitId::new("w1"));
         assert_eq!(timer.id(), &WaitId::new("t1"));
@@ -798,14 +826,16 @@ mod tests {
     }
 
     #[test]
-    fn a_model_done_before_schema_3_reads_as_stop() {
-        let raw = json!({"schema": 2, "seq": 1, "at": 0, "kind": "model_done", "turn": 1,
-            "reply": {"role": "assistant", "content": "yo"}, "usage": {}});
-        let rec = serde_json::from_value::<Recorded>(raw).unwrap();
+    fn model_done_finish_defaults_on_old_journals() {
+        let raw = json!({"schema": SCHEMA_VERSION, "seq": 1, "at": 1_700_000_000_000u64,
+            "kind": "model_done", "turn": 1,
+            "reply": {"role": "assistant", "content": "yo"},
+            "usage": {"input": 1, "output": 1}});
+        let got = serde_json::from_value::<Recorded>(raw).unwrap();
         assert!(matches!(
-            rec.event,
+            got.event,
             Event::ModelDone {
-                finish: FinishReason::Stop,
+                finish: crate::model::FinishReason::Stop,
                 ..
             }
         ));

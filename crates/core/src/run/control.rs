@@ -15,6 +15,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         signal: Signal,
     ) -> Result<RunState, crate::HarnessError> {
         let state = self.load(run).await?;
+        if state.state == crate::State::Start {
+            return Err(crate::HarnessError::NoSuchRun);
+        }
         let signal = scrub::scrub_signal(&self.guard, signal).await?;
         let event = Event::WaitResolved {
             wait: wait.clone(),
@@ -71,7 +74,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     /// an ended run comes back unchanged with nothing written. A driven run
     /// stops through its [`CancelToken`]. A worker still driving a run this
     /// stopped ends with this stop at its next write. A run with an empty
-    /// journal has nothing to stop: [`Self::refuse`] it.
+    /// journal has nothing to stop (`NoSuchRun`): [`Self::refuse`] it.
     pub async fn stop(
         &mut self,
         run: &RunId,
@@ -159,7 +162,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             state = match self.write_batch_step(state, fence, key, &batch).await {
                 Ok(state) => state,
                 Err(WriteError::Conflict(s, _) | WriteError::Cancelled(s)) => *s,
-                Err(WriteError::Idempotency(s)) => self.sync(*s).await?,
+                Err(WriteError::Idempotency(s)) => {
+                    let after = s.seq;
+                    self.catch_up(*s, after).await?
+                }
                 Err(WriteError::Other(err)) => return Err(err),
             };
         }
@@ -187,12 +193,7 @@ fn stop_batch(
         S::Closing => vec![ended(state)],
         S::Start => match start {
             Some(input) => vec![started(input), stopping],
-            None => {
-                return Err(crate::HarnessError::IllegalTransition {
-                    from: S::Start,
-                    event: stopping.kind().as_str(),
-                });
-            }
+            None => return Err(crate::HarnessError::NoSuchRun),
         },
         S::Compose | S::Model | S::Gate | S::Tools | S::Verify | S::Suspended => {
             let mut batch: Vec<Event> = state

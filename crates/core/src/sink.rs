@@ -13,31 +13,28 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::task::Poll;
 
-use crate::Recorded;
+use crate::{Recorded, RunId};
 
 /// The future [`EventSink::emit`] returns.
 pub type SinkFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
 /// A consumer of recorded events. It must not change the run.
 pub trait EventSink: Send + Sync {
-    fn emit<'a>(&'a mut self, recorded: &'a Recorded) -> SinkFuture<'a>;
+    fn emit<'a>(&'a self, run: &'a RunId, recorded: &'a Recorded) -> SinkFuture<'a>;
 }
 
 /// Delivers one recorded event to each sink, in order.
 ///
 /// An `Err` or a panic from one sink, while building or polling its future,
 /// does not stop the rest and does not fail the run.
-pub async fn observe(sinks: &mut [&mut dyn EventSink], recorded: &Recorded) {
+pub async fn observe(sinks: &[&dyn EventSink], run: &RunId, recorded: &Recorded) {
     for sink in sinks {
-        deliver(&mut **sink, recorded).await;
+        deliver(*sink, run, recorded).await;
     }
 }
 
-async fn deliver(sink: &mut dyn EventSink, recorded: &Recorded) {
-    let Ok(fut) = catch_unwind(AssertUnwindSafe(move || {
-        let sink = sink;
-        sink.emit(recorded)
-    })) else {
+async fn deliver(sink: &dyn EventSink, run: &RunId, recorded: &Recorded) {
+    let Ok(fut) = catch_unwind(AssertUnwindSafe(|| sink.emit(run, recorded))) else {
         return;
     };
     let mut fut = Some(fut);
@@ -61,6 +58,8 @@ async fn deliver(sink: &mut dyn EventSink, recorded: &Recorded) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
     use crate::{Event, SCHEMA_VERSION, Seq, Timestamp};
 
@@ -85,6 +84,10 @@ mod tests {
         }
     }
 
+    fn run() -> RunId {
+        RunId::new("r1")
+    }
+
     /// Returns `Pending` once, then `Ready`.
     async fn yield_once() {
         let mut yielded = false;
@@ -102,18 +105,21 @@ mod tests {
 
     struct Fail;
     impl EventSink for Fail {
-        fn emit<'a>(&'a mut self, _: &'a Recorded) -> SinkFuture<'a> {
+        fn emit<'a>(&'a self, _: &'a RunId, _: &'a Recorded) -> SinkFuture<'a> {
             Box::pin(async { Err("down".into()) })
         }
     }
 
     /// Awaits before it records, as an exporting sink would.
-    struct Seen(Vec<u64>);
+    struct Seen(Mutex<Vec<(String, u64)>>);
     impl EventSink for Seen {
-        fn emit<'a>(&'a mut self, recorded: &'a Recorded) -> SinkFuture<'a> {
+        fn emit<'a>(&'a self, run: &'a RunId, recorded: &'a Recorded) -> SinkFuture<'a> {
             Box::pin(async move {
                 yield_once().await;
-                self.0.push(recorded.seq.as_u64());
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((run.as_str().to_owned(), recorded.seq.as_u64()));
                 Ok(())
             })
         }
@@ -121,23 +127,23 @@ mod tests {
 
     #[test]
     fn a_sink_may_await() {
-        let mut seen = Seen(Vec::new());
-        block(observe(&mut [&mut seen], &recorded()));
-        assert_eq!(seen.0, [4]);
+        let seen = Seen(Mutex::new(Vec::new()));
+        block(observe(&[&seen], &run(), &recorded()));
+        assert_eq!(seen.0.lock().unwrap().as_slice(), [("r1".into(), 4)]);
     }
 
     #[test]
     fn a_failed_sink_does_not_stop_the_next() {
-        let mut fail = Fail;
-        let mut seen = Seen(Vec::new());
-        block(observe(&mut [&mut fail, &mut seen], &recorded()));
-        assert_eq!(seen.0, [4]);
+        let fail = Fail;
+        let seen = Seen(Mutex::new(Vec::new()));
+        block(observe(&[&fail, &seen], &run(), &recorded()));
+        assert_eq!(seen.0.lock().unwrap().as_slice(), [("r1".into(), 4)]);
     }
 
     /// Panics while building its future.
     struct PanicEarly;
     impl EventSink for PanicEarly {
-        fn emit<'a>(&'a mut self, _: &'a Recorded) -> SinkFuture<'a> {
+        fn emit<'a>(&'a self, _: &'a RunId, _: &'a Recorded) -> SinkFuture<'a> {
             panic!("sink down");
         }
     }
@@ -145,7 +151,7 @@ mod tests {
     /// Panics on a later poll, after it has awaited.
     struct PanicLate;
     impl EventSink for PanicLate {
-        fn emit<'a>(&'a mut self, _: &'a Recorded) -> SinkFuture<'a> {
+        fn emit<'a>(&'a self, _: &'a RunId, _: &'a Recorded) -> SinkFuture<'a> {
             Box::pin(async {
                 yield_once().await;
                 panic!("sink down");
@@ -155,17 +161,17 @@ mod tests {
 
     #[test]
     fn a_sink_that_panics_building_its_future_does_not_stop_the_next() {
-        let mut boom = PanicEarly;
-        let mut seen = Seen(Vec::new());
-        block(observe(&mut [&mut boom, &mut seen], &recorded()));
-        assert_eq!(seen.0, [4]);
+        let boom = PanicEarly;
+        let seen = Seen(Mutex::new(Vec::new()));
+        block(observe(&[&boom, &seen], &run(), &recorded()));
+        assert_eq!(seen.0.lock().unwrap().as_slice(), [("r1".into(), 4)]);
     }
 
     #[test]
     fn a_sink_that_panics_while_polled_does_not_stop_the_next() {
-        let mut boom = PanicLate;
-        let mut seen = Seen(Vec::new());
-        block(observe(&mut [&mut boom, &mut seen], &recorded()));
-        assert_eq!(seen.0, [4]);
+        let boom = PanicLate;
+        let seen = Seen(Mutex::new(Vec::new()));
+        block(observe(&[&boom, &seen], &run(), &recorded()));
+        assert_eq!(seen.0.lock().unwrap().as_slice(), [("r1".into(), 4)]);
     }
 }
