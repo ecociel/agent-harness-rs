@@ -256,6 +256,7 @@ fn tool_reply(id: &str, name: &str, input_tokens: u64) -> Reply {
             id: CallId::new(id),
             name: name.into(),
             arguments: json!({}),
+            invalid: None,
         }],
         usage: support::tokens(input_tokens, 0),
     }

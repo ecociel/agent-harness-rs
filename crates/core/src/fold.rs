@@ -230,7 +230,10 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     decision: None,
                     granted: None,
                     started: None,
-                    outcome: None,
+                    outcome: call
+                        .invalid
+                        .clone()
+                        .map(|message| ToolOutcome::Failed { message }),
                 })
                 .collect();
             match finish_stop(*finish) {
@@ -641,7 +644,7 @@ pub(crate) mod tests {
             messages: vec![], tools: vec![], max_tokens: None, temperature: None, response_format: None } };
         let reply = |calls: &[&str]| Event::ModelDone { turn: 1, finish: FinishReason::ToolCalls, usage: Usage { input: 2, output: 1, ..Usage::default() },
             reply: Message { tool_calls: calls.iter().map(|id| ToolCall { id: CallId::new(*id), name: "grep".into(),
-                arguments: json!({}) }).collect(), ..msg(Role::Assistant, "ok") } };
+                arguments: json!({}), invalid: None }).collect(), ..msg(Role::Assistant, "ok") } };
         let gate = |call, decision| Event::ToolGated { call: CallId::new(call), decision, by: None, tags: vec![] };
         let ask = |call, wait| gate(call, Decision::Await { wait });
         let start = |call, effect| Event::ToolStarted { call: CallId::new(call), effect, key: IdemKey::new(call) };
@@ -773,6 +776,7 @@ pub(crate) mod tests {
                 id: CallId::new("c1"),
                 name: "grep".into(),
                 arguments: json!({}),
+                invalid: None,
             },
             decision: Some(Decision::Allow),
             granted: None,
@@ -826,6 +830,7 @@ pub(crate) mod tests {
                             id: CallId::new("c9"),
                             name: "grep".into(),
                             arguments: args,
+                            invalid: None,
                         }],
                         ..message(Role::Assistant, "again".into())
                     },
@@ -943,6 +948,7 @@ pub(crate) mod tests {
                         id: call.clone(),
                         name: "grep".into(),
                         arguments: json!({}),
+                        invalid: None,
                     }],
                     ..message(Role::Assistant, "ok".into())
                 },
@@ -1381,6 +1387,7 @@ pub(crate) mod tests {
                 id: call_id.clone(),
                 name: "grep".into(),
                 arguments: json!({}),
+                invalid: None,
             },
             decision: Some(Decision::Await {
                 wait: Wait::Approval {
@@ -1560,6 +1567,7 @@ pub(crate) mod tests {
                 id: CallId::new("c1"),
                 name: "grep".into(),
                 arguments: json!({}),
+                invalid: None,
             },
             decision: Some(Decision::Await { wait: wait.clone() }),
             granted: None,
@@ -1617,6 +1625,7 @@ pub(crate) mod tests {
                 id: call.clone(),
                 name: "await_child".into(),
                 arguments: json!({}),
+                invalid: None,
             },
             decision: None,
             granted: None,
@@ -1665,6 +1674,7 @@ pub(crate) mod tests {
                 id: call.clone(),
                 name: "grep".into(),
                 arguments: json!({}),
+                invalid: None,
             }],
             ..message(Role::Assistant, "ask".into())
         });
@@ -1673,6 +1683,7 @@ pub(crate) mod tests {
                 id: call.clone(),
                 name: "grep".into(),
                 arguments: json!({}),
+                invalid: None,
             },
             decision: Some(Decision::Await {
                 wait: Wait::User { id: wait.clone() },
@@ -1728,6 +1739,7 @@ pub(crate) mod tests {
                         id: CallId::new(*id),
                         name: "grep".into(),
                         arguments: json!({}),
+                        invalid: None,
                     })
                     .collect(),
                 ..message(Role::Assistant, "ok".into())

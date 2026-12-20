@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{CallId, ChildKey, Epoch, IdemKey, RunId, Seq};
 
 /// The journal format version every `Recorded` carries.
-pub const SCHEMA_VERSION: u16 = 3;
+pub const SCHEMA_VERSION: u16 = 4;
 
 /// Wall-clock time in unix milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

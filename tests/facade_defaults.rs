@@ -149,11 +149,13 @@ fn default_agent_redacts_retries_and_allows_registered_behind_user_hooks() {
                     id: CallId::new("c1"),
                     name: "lookup".into(),
                     arguments: serde_json::json!({}),
+                    invalid: None,
                 },
                 ToolCall {
                     id: CallId::new("c2"),
                     name: "blocked".into(),
                     arguments: serde_json::json!({}),
+                    invalid: None,
                 },
             ],
             finish: FinishReason::ToolCalls,

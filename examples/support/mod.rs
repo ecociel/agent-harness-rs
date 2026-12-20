@@ -156,6 +156,7 @@ pub fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> Response
             id: CallId::new(id),
             name: name.into(),
             arguments,
+            invalid: None,
         }],
         finish: FinishReason::ToolCalls,
         usage: Usage::default(),

@@ -219,6 +219,7 @@ fn call_with(id: &str, name: &str, arguments: serde_json::Value) -> Response {
             id: CallId::new(id),
             name: name.into(),
             arguments,
+            invalid: None,
         }],
         finish: FinishReason::ToolCalls,
         usage: Usage::default(),
@@ -452,6 +453,7 @@ fn compaction_keeps_a_tool_call_with_its_result() {
         id: CallId::new("c1"),
         name: "grep".into(),
         arguments: serde_json::json!({}),
+        invalid: None,
     }];
     let mut result = message(Role::Tool, "hit".into());
     result.tool_call_id = Some(CallId::new("c1"));

@@ -431,6 +431,7 @@ mod tests {
             id: CallId::new("c1"),
             name: "transfer".into(),
             arguments: json!({"amount": "ten"}),
+            invalid: None,
         };
         assert_eq!(
             ready(ValidateToolArgs.before_tool(&state, &bad, Some(&spec))),
@@ -446,6 +447,7 @@ mod tests {
             id: CallId::new("c2"),
             name: "transfer".into(),
             arguments: json!({"amount": 10}),
+            invalid: None,
         };
         assert_eq!(
             ready(ValidateToolArgs.before_tool(&state, &good, Some(&spec))),

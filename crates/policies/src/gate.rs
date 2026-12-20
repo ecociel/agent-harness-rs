@@ -190,6 +190,7 @@ mod tests {
             id: CallId::new("c1"),
             name: name.into(),
             arguments: serde_json::json!({}),
+            invalid: None,
         }
     }
 

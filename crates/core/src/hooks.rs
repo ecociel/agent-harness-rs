@@ -468,6 +468,7 @@ mod tests {
             id: CallId::new("c1"),
             name: "grep".into(),
             arguments: serde_json::json!({}),
+            invalid: None,
         };
         let event = block(list.before_tool(&state, &call, None)).unwrap();
         assert!(matches!(
@@ -596,6 +597,7 @@ mod tests {
             id: CallId::new("c1"),
             name: "grep".into(),
             arguments: serde_json::json!({}),
+            invalid: None,
         };
         let err = crate::ModelError {
             class: crate::ErrorClass::Transient,
@@ -687,6 +689,7 @@ mod tests {
             id: CallId::new("c1"),
             name: "grep".into(),
             arguments: serde_json::json!({}),
+            invalid: None,
         };
 
         let event = block(list.before_tool(&state, &call, None)).unwrap();

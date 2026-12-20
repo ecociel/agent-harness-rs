@@ -72,11 +72,18 @@ pub struct Part {
 
 /// A model's request to invoke one tool. `arguments` is the JSON the model
 /// produced and is not validated here.
+///
+/// `invalid` is set by a provider that could not read the model's arguments,
+/// which `arguments` then holds as a raw JSON string. The run never gates or
+/// runs such a call: it settles as `Failed` with `invalid` as the message the
+/// model reads.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: CallId,
     pub name: String,
     pub arguments: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid: Option<String>,
 }
 
 /// Advertises one tool to the model. `parameters` is a JSON Schema object.
@@ -287,6 +294,7 @@ mod tests {
             id: CallId::new("call-1"),
             name: "search".into(),
             arguments: json!({"q": "rust"}),
+            invalid: None,
         }
     }
 
@@ -433,6 +441,24 @@ mod tests {
             ..message(Role::Assistant, "calling")
         };
         assert_eq!(resp.message(), want);
+    }
+
+    #[test]
+    fn an_unreadable_call_keeps_its_raw_arguments_and_error_on_the_wire() {
+        let unreadable = ToolCall {
+            arguments: json!("{\"q\": "),
+            invalid: Some("invalid JSON in tool arguments: EOF".into()),
+            ..call()
+        };
+        round_trip(
+            &unreadable,
+            json!({
+                "id": "call-1",
+                "name": "search",
+                "arguments": "{\"q\": ",
+                "invalid": "invalid JSON in tool arguments: EOF",
+            }),
+        );
     }
 
     #[test]
