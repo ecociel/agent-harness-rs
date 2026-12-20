@@ -12,6 +12,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         signal: Signal,
     ) -> Result<RunState, crate::HarnessError> {
         let state = self.load(run).await?;
+        if state.state == crate::State::Start {
+            return Err(crate::HarnessError::NoSuchRun);
+        }
         let signal = scrub::scrub_signal(&self.guard, signal).await?;
         let event = Event::WaitResolved {
             wait: wait.clone(),
@@ -65,6 +68,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     /// records `RunEnded`. A driven run is cancelled through its [`CancelToken`].
     pub async fn cancel(&mut self, run: &RunId) -> Result<RunState, crate::HarnessError> {
         let mut state = self.load(run).await?;
+        if state.state == crate::State::Start {
+            return Err(crate::HarnessError::NoSuchRun);
+        }
         let event = Event::RunStopping {
             reason: StopReason::Cancelled,
             hook: None,
@@ -141,7 +147,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             state = match self.write_batch_step(state, fence, key, &batch).await {
                 Ok(state) => state,
                 Err(WriteError::Conflict(s, _) | WriteError::Cancelled(s)) => *s,
-                Err(WriteError::Idempotency(s)) => self.sync(*s).await?,
+                Err(WriteError::Idempotency(s)) => {
+                    let after = s.seq;
+                    self.catch_up(*s, after).await?
+                }
                 Err(WriteError::Other(err)) => return Err(err),
             };
         }

@@ -199,6 +199,52 @@ impl Journal for CrashJournal {
     }
 }
 
+/// Fails after `left` successful appends on `target` once that run has started.
+struct CrashOn {
+    inner: MemJournal,
+    target: RunId,
+    left: Mutex<Option<usize>>,
+}
+
+impl Journal for CrashOn {
+    fn append(
+        &self,
+        run: &RunId,
+        expected: Seq,
+        epoch: Epoch,
+        idem: &IdemKey,
+        at: Timestamp,
+        events: &[Event],
+    ) -> impl Future<Output = Result<Seq, HarnessError>> + Send {
+        let outcome = (|| {
+            if run == &self.target {
+                let started = !ready(self.inner.read(run, Seq::new(0)))?.is_empty();
+                if started {
+                    let mut left = self.left.lock().unwrap();
+                    if matches!(*left, Some(0)) {
+                        return Err(HarnessError::Unavailable("crash".into()));
+                    }
+                    let seq = ready(self.inner.append(run, expected, epoch, idem, at, events))?;
+                    if let Some(n) = left.as_mut() {
+                        *n -= 1;
+                    }
+                    return Ok(seq);
+                }
+            }
+            ready(self.inner.append(run, expected, epoch, idem, at, events))
+        })();
+        std::future::ready(outcome)
+    }
+
+    fn read(
+        &self,
+        run: &RunId,
+        after: Seq,
+    ) -> impl Future<Output = Result<Vec<Recorded>, HarnessError>> + Send {
+        self.inner.read(run, after)
+    }
+}
+
 struct AlwaysAwait(Wait);
 
 impl Hooks for AlwaysAwait {
@@ -338,7 +384,7 @@ fn fail(class: ErrorClass, retry_after: Option<Duration>) -> ModelError {
 struct Kinds(Arc<Mutex<Vec<EventKind>>>);
 
 impl EventSink for Kinds {
-    fn emit<'a>(&'a mut self, recorded: &'a Recorded) -> crate::SinkFuture<'a> {
+    fn emit<'a>(&'a self, _: &'a RunId, recorded: &'a Recorded) -> crate::SinkFuture<'a> {
         Box::pin(async move {
             self.0.lock().unwrap().push(recorded.event.kind());
             Ok(())
@@ -580,16 +626,26 @@ fn an_approval_granted_before_taint_is_refused_at_execution() {
     let refused = log.iter().any(|rec| {
         matches!(
             &rec.event,
-            Event::ToolDone {
+            Event::ToolGated {
                 call,
-                outcome: ToolOutcome::Failed { message },
+                decision: Decision::Deny { reason },
                 ..
-            } if call.as_str() == "c2" && message == "tainted run"
+            } if call.as_str() == "c2" && reason == "tainted run"
         )
     });
     let started = log
         .iter()
         .any(|rec| matches!(&rec.event, Event::ToolStarted { call, .. } if call.as_str() == "c2"));
+    let failed_done = log.iter().any(|rec| {
+        matches!(
+            &rec.event,
+            Event::ToolDone {
+                call,
+                outcome: ToolOutcome::Failed { .. },
+                ..
+            } if call.as_str() == "c2"
+        )
+    });
     assert_eq!(
         (
             state.tainted,
@@ -597,9 +653,90 @@ fn an_approval_granted_before_taint_is_refused_at_execution() {
             shell_hits.load(Ordering::Relaxed),
             refused,
             started,
+            failed_done,
         ),
-        (true, 1, 0, true, false)
+        (true, 1, 0, true, false, false)
     );
+}
+
+#[test]
+fn a_cut_off_or_refused_reply_stops_the_run_and_replays_the_same() {
+    let finished = |mut reply: Response, finish| {
+        reply.finish = finish;
+        reply
+    };
+    let hits = Arc::new(AtomicUsize::new(0));
+    for (run, reply, reason) in [
+        (
+            "length",
+            finished(text("half an"), FinishReason::Length),
+            StopReason::Truncated,
+        ),
+        (
+            "length-call",
+            finished(call("c1", "grep"), FinishReason::Length),
+            StopReason::Truncated,
+        ),
+        (
+            "refusal",
+            finished(text("no"), FinishReason::Refusal),
+            StopReason::Refused,
+        ),
+        (
+            "filter",
+            finished(text(""), FinishReason::ContentFilter),
+            StopReason::Refused,
+        ),
+    ] {
+        let input = input(run);
+        let finish = reply.finish;
+        let mut worker = agent(
+            vec![Ok(reply), Ok(text("unused"))],
+            grep(&hits),
+            HookList::new(),
+        );
+        let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
+            panic!("{run} did not finish");
+        };
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        let kinds: Vec<_> = log.iter().map(|rec| rec.event.kind()).collect();
+        assert_eq!(
+            kinds[kinds.len() - 2..],
+            [EventKind::ModelDone, EventKind::RunEnded],
+            "{run}"
+        );
+        assert!(matches!(
+            &log[log.len() - 2].event,
+            Event::ModelDone { finish: f, .. } if *f == finish
+        ));
+        assert_eq!(
+            log.last().unwrap().event,
+            Event::RunEnded {
+                reason,
+                output: None,
+                detail: None
+            },
+            "{run}"
+        );
+        assert_eq!(
+            (state.state, state.stop),
+            (State::Stopped, Some(reason)),
+            "{run}"
+        );
+        assert_eq!(worker.model.remaining(), 1, "{run}");
+        assert!(
+            state
+                .history
+                .iter()
+                .all(|m| m.tool_calls.iter().all(|c| state
+                    .history
+                    .iter()
+                    .any(|r| r.tool_call_id.as_ref() == Some(&c.id)))),
+            "{run}: every call is answered in the history"
+        );
+        assert_eq!(fold(&input.run, &log).unwrap(), state, "{run}");
+    }
+    assert_eq!(hits.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -832,86 +969,6 @@ fn a_text_run_claims_and_finishes() {
         (state.state, state.stop, answer(&state).as_deref()),
         (State::Done, Some(StopReason::Completed), Some("done"))
     );
-}
-
-#[test]
-fn a_cut_off_or_refused_reply_stops_the_run_and_replays_the_same() {
-    let finished = |mut reply: Response, finish| {
-        reply.finish = finish;
-        reply
-    };
-    let hits = Arc::new(AtomicUsize::new(0));
-    for (run, reply, reason) in [
-        (
-            "length",
-            finished(text("half an"), FinishReason::Length),
-            StopReason::Truncated,
-        ),
-        (
-            "length-call",
-            finished(call("c1", "grep"), FinishReason::Length),
-            StopReason::Truncated,
-        ),
-        (
-            "refusal",
-            finished(text("no"), FinishReason::Refusal),
-            StopReason::Refused,
-        ),
-        (
-            "filter",
-            finished(text(""), FinishReason::ContentFilter),
-            StopReason::Refused,
-        ),
-    ] {
-        let input = input(run);
-        let finish = reply.finish;
-        let mut worker = agent(
-            vec![Ok(reply), Ok(text("unused"))],
-            grep(&hits),
-            HookList::new(),
-        );
-        let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
-            panic!("{run} did not finish");
-        };
-        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
-        let kinds: Vec<_> = log.iter().map(|rec| rec.event.kind()).collect();
-        assert_eq!(
-            kinds[kinds.len() - 2..],
-            [EventKind::ModelDone, EventKind::RunEnded],
-            "{run}"
-        );
-        assert!(matches!(
-            &log[log.len() - 2].event,
-            Event::ModelDone { finish: f, .. } if *f == finish
-        ));
-        assert_eq!(
-            log.last().unwrap().event,
-            Event::RunEnded {
-                reason,
-                output: None,
-                detail: None
-            },
-            "{run}"
-        );
-        assert_eq!(
-            (state.state, state.stop),
-            (State::Stopped, Some(reason)),
-            "{run}"
-        );
-        assert_eq!(worker.model.remaining(), 1, "{run}");
-        assert!(
-            state
-                .history
-                .iter()
-                .all(|m| m.tool_calls.iter().all(|c| state
-                    .history
-                    .iter()
-                    .any(|r| r.tool_call_id.as_ref() == Some(&c.id)))),
-            "{run}: every call is answered in the history"
-        );
-        assert_eq!(fold(&input.run, &log).unwrap(), state, "{run}");
-    }
-    assert_eq!(hits.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -1301,12 +1358,14 @@ fn a_passed_deadline_expires_and_a_future_deadline_parks() {
     let timer = Wait::Timer {
         id: WaitId::new("timer"),
         until,
+        call: CallId::new("c1"),
     };
+    let hits = Arc::new(AtomicUsize::new(0));
     let mut hooks = HookList::new();
     hooks.push("timer", AlwaysAwait(timer));
     let mut worker = agent(
         vec![Ok(call("c1", "grep")), Ok(text("ticked"))],
-        grep(&Arc::new(AtomicUsize::new(0))),
+        grep(&hits),
         hooks,
     );
     assert!(matches!(
@@ -1329,6 +1388,13 @@ fn a_passed_deadline_expires_and_a_future_deadline_parks() {
             }
         } if wait.as_str() == "timer"
     )));
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+    assert!(
+        state
+            .history
+            .iter()
+            .any(|message| message.role == Role::Tool && message.content == "42")
+    );
     assert_eq!(answer(&state).as_deref(), Some("ticked"));
 }
 
@@ -1348,15 +1414,10 @@ fn cancel_while_parked_ends_cancelled() {
     let missing = RunId::new("missing");
     let err = ready(worker.cancel(&missing)).unwrap_err();
     assert!(
-        matches!(
-            err,
-            HarnessError::IllegalTransition {
-                from: State::Start,
-                event: "run_stopping",
-            }
-        ) && ready(worker.journal.read(&missing, Seq::new(0)))
-            .unwrap()
-            .is_empty()
+        matches!(err, HarnessError::NoSuchRun)
+            && ready(worker.journal.read(&missing, Seq::new(0)))
+                .unwrap()
+                .is_empty()
     );
     assert!(matches!(
         ready(worker.run(&input, &CancelToken::new())).unwrap(),
@@ -1628,51 +1689,6 @@ fn a_killed_child_resumes_to_the_same_end() {
     };
     assert_eq!(answer(&want).as_deref(), Some("child-done"));
 
-    struct CrashOn {
-        inner: MemJournal,
-        target: RunId,
-        left: Mutex<Option<usize>>,
-    }
-
-    impl Journal for CrashOn {
-        fn append(
-            &self,
-            run: &RunId,
-            expected: Seq,
-            epoch: Epoch,
-            idem: &IdemKey,
-            at: Timestamp,
-            events: &[Event],
-        ) -> impl Future<Output = Result<Seq, HarnessError>> + Send {
-            let outcome = (|| {
-                if run == &self.target {
-                    let started = !ready(self.inner.read(run, Seq::new(0)))?.is_empty();
-                    if started {
-                        let mut left = self.left.lock().unwrap();
-                        if matches!(*left, Some(0)) {
-                            return Err(HarnessError::Unavailable("crash".into()));
-                        }
-                        let seq = ready(self.inner.append(run, expected, epoch, idem, at, events))?;
-                        if let Some(n) = left.as_mut() {
-                            *n -= 1;
-                        }
-                        return Ok(seq);
-                    }
-                }
-                ready(self.inner.append(run, expected, epoch, idem, at, events))
-            })();
-            std::future::ready(outcome)
-        }
-
-        fn read(
-            &self,
-            run: &RunId,
-            after: Seq,
-        ) -> impl Future<Output = Result<Vec<Recorded>, HarnessError>> + Send {
-            self.inner.read(run, after)
-        }
-    }
-
     let want_log = ready(clean.journal.read(&child, Seq::new(0))).unwrap();
     // Crash after the durable start, on each later child append.
     let n = want_log.len().saturating_sub(1);
@@ -1744,6 +1760,83 @@ fn a_crash_before_the_parent_spawn_record_retries() {
         .filter(|rec| matches!(rec.event, Event::RunStarted { .. }))
         .count();
     assert_eq!((spawned, child_starts, state.children.len()), (1, 1, 1));
+}
+
+#[test]
+fn execute_background_reconciles_when_parent_usage_drifts() {
+    const THROUGH_CHILD_RUN_STARTED: usize = 8;
+    let journal = CrashJournal::after(THROUGH_CHILD_RUN_STARTED);
+    let mut spawn = spawn_call("c1", "look");
+    spawn.usage = Usage {
+        input: 10,
+        output: 0,
+        ..Usage::default()
+    };
+    let mut worker = test_agent(
+        journal,
+        ScriptedProvider::new(vec![Ok(spawn), Ok(text("done"))]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    );
+    let mut input = input_background("drift-parent");
+    input.pin.budget_tokens = Some(100);
+    assert!(ready(worker.run(&input, &CancelToken::new())).is_err());
+    let child = RunId::new("child:drift-parent:1:c1");
+    let child_pin = ready(worker.journal.read(&child, Seq::new(0)))
+        .unwrap()
+        .into_iter()
+        .find_map(|rec| match rec.event {
+            Event::RunStarted { pin, .. } => Some(pin),
+            _ => None,
+        })
+        .expect("child started");
+    assert_eq!(child_pin.budget_tokens, Some(90));
+    worker.journal.clear();
+    let parent_log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let after = parent_log.last().map(|rec| rec.seq).unwrap();
+    ready(worker.journal.append(
+        &input.run,
+        after,
+        Epoch::new(1),
+        &IdemKey::new("usage-drift"),
+        Timestamp::new(9),
+        &[Event::ChildCompleted {
+            completion: Completion {
+                child: RunId::new("sibling"),
+                end_seq: Seq::new(1),
+                reason: StopReason::Completed,
+                output: Some("x".into()),
+                usage: Usage {
+                    input: 20,
+                    output: 0,
+                    ..Usage::default()
+                },
+                untrusted: true,
+            },
+        }],
+    ))
+    .unwrap();
+    let drifted = fold(
+        &input.run,
+        &ready(worker.journal.read(&input.run, Seq::new(0))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!((drifted.usage.total(), drifted.tainted), (30, true));
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
+        panic!("drifted resume did not finish");
+    };
+    let again = fold(
+        &child,
+        &ready(worker.journal.read(&child, Seq::new(0))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            state.children.contains_key(&child),
+            again.pin.as_ref().and_then(|pin| pin.budget_tokens),
+            again.tainted,
+        ),
+        (true, Some(90), false)
+    );
 }
 
 #[test]
@@ -2312,6 +2405,62 @@ fn steer_writes_nothing_for_a_foreign_or_unready_child() {
         ),
         ("run is not a child of parent".into(), true, 0)
     );
+}
+
+#[test]
+fn steer_ignores_non_user_wait_resolved_history() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut tools = ToolRegistry::new();
+    tools.add(Box::new(Once(hits.clone()))).unwrap();
+    let child = RunId::new("child:steer-non-user:1:c1");
+    let journal = CrashOn {
+        inner: MemJournal::new(),
+        target: child.clone(),
+        left: Mutex::new(Some(6)),
+    };
+    let mut worker = test_agent(
+        journal,
+        ScriptedProvider::new(vec![
+            Ok(spawn_call("c1", "look")),
+            Ok(text("parent")),
+            Ok(call("c1", "grep")),
+            Ok(text("after")),
+        ]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_tools(tools);
+    let input = input_background("steer-non-user");
+    let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
+        panic!("parent did not finish");
+    };
+    assert!(ready(worker.run_child(&child, &CancelToken::new())).is_err());
+    *worker.journal.left.lock().unwrap() = None;
+    let Outcome::Parked(parked) = ready(worker.run_child(&child, &CancelToken::new())).unwrap()
+    else {
+        panic!("child did not park");
+    };
+    let wait = parked
+        .waits
+        .iter()
+        .find_map(|wait| match wait {
+            Wait::UnknownOutcome { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .expect("unknown outcome wait");
+    ready(worker.signal(
+        &child,
+        &wait,
+        Signal::value("planted", None),
+        &CancelToken::new(),
+    ))
+    .unwrap();
+    let Outcome::Done(_) = ready(worker.run_child(&child, &CancelToken::new())).unwrap() else {
+        panic!("child did not finish");
+    };
+    let err = ready(worker.steer(&input.run, &child, "planted", &CancelToken::new())).unwrap_err();
+    assert!(matches!(err, HarnessError::StaleSignal));
+    let parent_log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    assert_eq!(count_kind(&parent_log, EventKind::ChildSteered), 0);
 }
 
 #[test]
@@ -3034,6 +3183,136 @@ fn max_inline_sleep_controls_whether_retry_sleeps_or_parks() {
         (worker.clock.now(), worker.model.remaining()),
         (Timestamp::new(0), 1)
     );
+}
+
+#[test]
+fn sleep_uses_remaining_duration_against_max_inline_sleep() {
+    let input = input("sleep-remaining");
+    let mut worker = Agent::new(
+        MemJournal::new(),
+        ScriptedProvider::new(vec![Err(boom()), Ok(text("ok"))]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_hook("retry", Retry(Duration::from_secs(60)))
+    .with_max_inline_sleep(Duration::from_secs(30));
+    assert!(matches!(
+        ready(worker.run(&input, &CancelToken::new())).unwrap(),
+        Outcome::Parked(_)
+    ));
+    *worker.clock.0.lock().unwrap() = Timestamp::new(45_000);
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
+        panic!("remaining under cap should sleep inline");
+    };
+    assert_eq!(
+        (worker.clock.now(), answer(&state).as_deref()),
+        (Timestamp::new(60_000), Some("ok"))
+    );
+}
+
+#[test]
+fn park_polls_skip_noop_run_claimed() {
+    let input = input("park-claims");
+    let wait = Wait::User {
+        id: WaitId::new("user"),
+    };
+    let mut hooks = HookList::new();
+    hooks.push("await", AlwaysAwait(wait));
+    let mut worker = agent(
+        vec![Ok(call("c1", "grep")), Ok(text("done"))],
+        grep(&Arc::new(AtomicUsize::new(0))),
+        hooks,
+    );
+    assert!(matches!(
+        ready(worker.run(&input, &CancelToken::new())).unwrap(),
+        Outcome::Parked(_)
+    ));
+    let after_first = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let claims_first = count_kind(&after_first, EventKind::RunClaimed);
+    assert!(matches!(
+        ready(worker.run(&input, &CancelToken::new())).unwrap(),
+        Outcome::Parked(_)
+    ));
+    assert!(matches!(
+        ready(worker.run(&input, &CancelToken::new())).unwrap(),
+        Outcome::Parked(_)
+    ));
+    let after_polls = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    assert_eq!(
+        (
+            claims_first,
+            count_kind(&after_polls, EventKind::RunClaimed)
+        ),
+        (1, 1)
+    );
+}
+
+#[test]
+fn model_started_is_scrubbed_once_for_journal_and_provider() {
+    struct Stamp;
+    impl Engine for Stamp {
+        fn text<'a>(
+            &'a self,
+            input: &'a str,
+        ) -> impl Future<Output = Result<String, HarnessError>> + Send {
+            std::future::ready(Ok(format!("{input}|")))
+        }
+
+        fn value<'a>(
+            &'a self,
+            _: &'a mut serde_json::Value,
+        ) -> impl Future<Output = Result<(), HarnessError>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn reveal<'a>(
+            &'a self,
+            _: &'a crate::RevealPaths,
+            args: &'a serde_json::Value,
+        ) -> impl Future<Output = Result<serde_json::Value, crate::RevealError>> + Send {
+            std::future::ready(Ok(args.clone()))
+        }
+    }
+
+    let mut input = input("scrub-once");
+    input.input.messages[0].content = "hi".into();
+    input.input.messages[0].parts.push(Part {
+        kind: PartKind::Image,
+        media_type: "image/png".into(),
+        name: None,
+        reference: Some("blob:1".into()),
+        text: Some("note".into()),
+        bytes: b"raw-bytes".to_vec(),
+    });
+    let mut worker = Agent::new(
+        MemJournal::new(),
+        ScriptedProvider::new(vec![Ok(text("done"))]),
+        Manual(Mutex::new(Timestamp::new(0))),
+    )
+    .with_guard(Stamp);
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
+        panic!("scrub-once run did not finish");
+    };
+    let seen = worker.model.requests();
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let journaled = crate::requests(&input.run, &log).unwrap();
+    let (_, request) = journaled.first().expect("model started");
+    assert_eq!(seen.len(), 1);
+    assert_eq!(&seen[0], request);
+    let user = request
+        .messages
+        .iter()
+        .find(|message| message.role == Role::User)
+        .expect("user message");
+    assert_eq!(user.content.matches('|').count(), 1);
+    assert!(user.parts.iter().all(|part| part.bytes.is_empty()));
+    assert_eq!(
+        user.parts[0]
+            .text
+            .as_deref()
+            .map(|text| text.matches('|').count()),
+        Some(1)
+    );
+    assert!(state.history[0].parts[0].bytes.is_empty());
 }
 
 #[test]
@@ -4145,6 +4424,43 @@ fn an_illegal_history_edit_is_not_journaled() {
     assert!(fold(&input.run, &log).is_ok());
 }
 
+struct AlwaysEdit;
+
+impl Hooks for AlwaysEdit {
+    fn context<'a>(
+        &'a self,
+        _: &'a RunState,
+        _: &'a [crate::Message],
+    ) -> HookFuture<'a, Option<HistoryEdit>> {
+        hook_ready(Some(HistoryEdit {
+            from: 0,
+            to: 0,
+            insert: vec![message(Role::System, "note".into())],
+            source: None,
+            usage: Usage::default(),
+        }))
+    }
+}
+
+#[test]
+fn context_edits_stop_after_the_per_turn_cap() {
+    let input = input("context-cap");
+    let mut hooks = HookList::new();
+    hooks.push("loop", AlwaysEdit);
+    let mut worker = agent(vec![Ok(text("done"))], ToolRegistry::new(), hooks);
+    let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
+        panic!("capped context edits did not finish");
+    };
+    let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+    let edits = log
+        .iter()
+        .filter(|rec| matches!(&rec.event, Event::HistoryEdited { hook, .. } if hook == "loop"))
+        .count();
+    assert_eq!(edits, crate::MAX_CONTEXT_EDITS_PER_TURN as usize);
+    assert_eq!(state.context_edits, 0);
+    assert_eq!(answer(&state).as_deref(), Some("done"));
+}
+
 #[test]
 fn a_taint_race_before_tool_started_does_not_start_the_tool() {
     let hits = Arc::new(AtomicUsize::new(0));
@@ -4180,10 +4496,10 @@ fn a_taint_race_before_tool_started_does_not_start_the_tool() {
     let refused = log.iter().any(|rec| {
         matches!(
             &rec.event,
-            Event::ToolDone {
-                outcome: ToolOutcome::Failed { message },
+            Event::ToolGated {
+                decision: Decision::Deny { reason },
                 ..
-            } if message == "tainted run"
+            } if reason == "tainted run"
         )
     });
     assert_eq!(
@@ -4238,7 +4554,7 @@ type Lines = Arc<Mutex<Vec<String>>>;
 struct KindLines(Lines);
 
 impl EventSink for KindLines {
-    fn emit<'a>(&'a mut self, recorded: &'a Recorded) -> crate::SinkFuture<'a> {
+    fn emit<'a>(&'a self, _: &'a RunId, recorded: &'a Recorded) -> crate::SinkFuture<'a> {
         Box::pin(async move {
             let kind = format!("{:?}", recorded.event.kind());
             self.0.lock().unwrap().push(kind);

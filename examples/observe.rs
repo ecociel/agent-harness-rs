@@ -22,8 +22,8 @@ use ecociel_agent_harness::{
     Agent, CallId, CancelToken, Effect, Engine, Event, EventKind, EventSink, FinishReason, Gate,
     HarnessError, HookFuture, Hooks, IdemKey, Journal, MemJournal, ModelContext, ModelError,
     ModelObserve, Outcome, Recorded, Request, Response, RevealError, RevealPaths, Risk, Role,
-    RunMeta, RunState, Seq, SinkFuture, Tool, ToolCall, ToolCallMeta, ToolError, ToolObserve,
-    ToolOutcome, ToolRegistry, Usage, WrapModel, WrapTool, hook_ready, tool::ToolSpec,
+    RunId, RunMeta, RunState, Seq, SinkFuture, Tool, ToolCall, ToolCallMeta, ToolError,
+    ToolObserve, ToolOutcome, ToolRegistry, Usage, WrapModel, WrapTool, hook_ready, tool::ToolSpec,
 };
 use serde_json::{Value, json};
 
@@ -131,7 +131,7 @@ fn main() {
     }
 
     let log = support::block_on(agent.journal().read(&input.run, Seq::new(0))).unwrap();
-    let journaled: Vec<String> = log.iter().map(event_line).collect();
+    let journaled: Vec<String> = log.iter().map(|rec| event_line(&input.run, rec)).collect();
     let exported: Vec<String> = lines
         .iter()
         .filter(|line| line.starts_with("event "))
@@ -265,9 +265,10 @@ impl Exporter {
     }
 }
 
-fn event_line(recorded: &Recorded) -> String {
+fn event_line(run: &RunId, recorded: &Recorded) -> String {
     format!(
-        "event {} {}",
+        "event {} {} {}",
+        run.as_str(),
         recorded.seq.as_u64(),
         recorded.event.kind().as_str()
     )
@@ -276,9 +277,9 @@ fn event_line(recorded: &Recorded) -> String {
 struct Events(Exporter);
 
 impl EventSink for Events {
-    fn emit<'a>(&'a mut self, recorded: &'a Recorded) -> SinkFuture<'a> {
+    fn emit<'a>(&'a self, run: &'a RunId, recorded: &'a Recorded) -> SinkFuture<'a> {
         Box::pin(async move {
-            self.0.send(event_line(recorded)).await;
+            self.0.send(event_line(run, recorded)).await;
             Ok(())
         })
     }

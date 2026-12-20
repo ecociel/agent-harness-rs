@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "ecociel-agent-anthropic"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64",
  "ecociel-agent-core",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "ecociel-agent-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "ecociel-agent-eval"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ecociel-agent-core",
  "ecociel-agent-policies",
@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "ecociel-agent-harness"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ecociel-agent-anthropic",
  "ecociel-agent-core",
@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "ecociel-agent-openai"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64",
  "ecociel-agent-core",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "ecociel-agent-policies"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ecociel-agent-core",
  "serde_json",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "ecociel-agent-redact"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aho-corasick",
  "ecociel-agent-core",

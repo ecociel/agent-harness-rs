@@ -15,6 +15,9 @@ use crate::{
     Tag, ToolCall, ToolOutcome, Verdict, Wait,
 };
 
+/// Cap on non-compact `Hooks::context` edits applied in one turn.
+pub const MAX_CONTEXT_EDITS_PER_TURN: u32 = 8;
+
 /// Boxed future returned by [`Hooks`] methods.
 pub type HookFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
