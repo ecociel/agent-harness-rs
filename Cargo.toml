@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -38,11 +38,11 @@ eval = ["dep:ecociel-agent-eval"]
 testing = ["ecociel-agent-core/testing"]
 
 [dependencies]
-ecociel-agent-core = { version = "0.2.0", path = "crates/core" }
-ecociel-agent-policies = { version = "0.2.0", path = "crates/policies", optional = true }
-ecociel-agent-redact = { version = "0.2.0", path = "crates/redact", optional = true }
-ecociel-agent-anthropic = { version = "0.2.0", path = "crates/anthropic", optional = true }
-ecociel-agent-eval = { version = "0.2.0", path = "crates/eval", optional = true }
+ecociel-agent-core = { version = "0.3.0", path = "crates/core" }
+ecociel-agent-policies = { version = "0.3.0", path = "crates/policies", optional = true }
+ecociel-agent-redact = { version = "0.3.0", path = "crates/redact", optional = true }
+ecociel-agent-anthropic = { version = "0.3.0", path = "crates/anthropic", optional = true }
+ecociel-agent-eval = { version = "0.3.0", path = "crates/eval", optional = true }
 
 [dev-dependencies]
 serde_json = "1"
