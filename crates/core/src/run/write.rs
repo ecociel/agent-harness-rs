@@ -82,6 +82,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         for _ in 0..32 {
             let expected = state.seq;
             let at = self.clock.now();
+            fold_events(&state, events, at).map_err(WriteError::Other)?;
             match self
                 .journal
                 .append(&state.id, expected, epoch, &key, at, events)
@@ -98,10 +99,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                                 event: event.clone(),
                             });
                         }
-                        emit(&mut self.sinks, &fresh).await;
-                        for rec in fresh {
-                            state = fold_one(state, &rec).map_err(WriteError::Other)?;
+                        for rec in &fresh {
+                            state = fold_one(state, rec).map_err(WriteError::Other)?;
                         }
+                        emit(&mut self.sinks, &fresh).await;
                         return Ok(state);
                     }
                     return self
@@ -110,11 +111,19 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                         .map_err(WriteError::Other);
                 }
                 Err(crate::HarnessError::Conflict(seq)) => {
+                    let prior_tainted = state.tainted;
+                    let prior_usage = state.usage;
                     state = self
                         .catch_up(state, expected)
                         .await
                         .map_err(WriteError::Other)?;
-                    if !still_legal(&state, events, at) {
+                    if conflict_start_after_guardrail_flip(
+                        events,
+                        prior_tainted,
+                        prior_usage,
+                        &state,
+                    ) || !still_legal(&state, events, at)
+                    {
                         return Err(WriteError::Conflict(Box::new(state), seq));
                     }
                 }
@@ -134,10 +143,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         after: Seq,
     ) -> Result<RunState, crate::HarnessError> {
         let fresh = self.journal.read(&state.id, after).await?;
-        emit(&mut self.sinks, &fresh).await;
-        for rec in fresh {
-            state = fold_one(state, &rec)?;
+        for rec in &fresh {
+            state = fold_one(state, rec)?;
         }
+        emit(&mut self.sinks, &fresh).await;
         Ok(state)
     }
 
@@ -152,15 +161,24 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     }
 }
 
-/// True when `events` can still be recorded, in order, from `state`.
-pub(super) fn still_legal(state: &RunState, events: &[Event], at: Timestamp) -> bool {
+pub(super) fn fold_events(
+    state: &RunState,
+    events: &[Event],
+    at: Timestamp,
+) -> Result<RunState, crate::HarnessError> {
     let mut cursor = state.clone();
     for event in events {
         if !legal(cursor.state, event) {
-            return false;
+            return Err(crate::HarnessError::IllegalTransition {
+                from: cursor.state,
+                event: event.kind().as_str(),
+            });
         }
         let Some(seq) = cursor.seq.as_u64().checked_add(1) else {
-            return false;
+            return Err(crate::HarnessError::IllegalTransition {
+                from: cursor.state,
+                event: event.kind().as_str(),
+            });
         };
         let recorded = Recorded {
             schema: crate::SCHEMA_VERSION,
@@ -168,12 +186,28 @@ pub(super) fn still_legal(state: &RunState, events: &[Event], at: Timestamp) -> 
             at,
             event: event.clone(),
         };
-        cursor = match fold_one(cursor, &recorded) {
-            Ok(next) => next,
-            Err(_) => return false,
-        };
+        cursor = fold_one(cursor, &recorded)?;
     }
-    true
+    Ok(cursor)
+}
+
+pub(super) fn still_legal(state: &RunState, events: &[Event], at: Timestamp) -> bool {
+    fold_events(state, events, at).is_ok()
+}
+
+fn conflict_start_after_guardrail_flip(
+    events: &[Event],
+    prior_tainted: bool,
+    prior_usage: crate::Usage,
+    state: &RunState,
+) -> bool {
+    let starts = events.iter().any(|event| {
+        matches!(
+            event,
+            Event::ToolStarted { .. } | Event::ModelStarted { .. }
+        )
+    });
+    starts && (state.tainted != prior_tainted || state.usage != prior_usage)
 }
 
 pub(super) fn failure_batch(state: &RunState, failed: &[Event]) -> Vec<Event> {

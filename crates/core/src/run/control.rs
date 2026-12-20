@@ -61,32 +61,50 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
 
     /// Requests a cancel. The next [`Self::run`] records `RunEnded`.
     pub async fn cancel(&mut self, run: &RunId) -> Result<RunState, crate::HarnessError> {
-        let state = self.load(run).await?;
+        let mut state = self.load(run).await?;
         let event = Event::RunStopping {
             reason: StopReason::Cancelled,
             hook: None,
         };
-        if !legal(state.state, &event) {
-            return if matches!(
-                state.state,
-                crate::State::Done
-                    | crate::State::Stopped
-                    | crate::State::Failed
-                    | crate::State::Closing
-            ) {
-                Ok(state)
-            } else {
-                Err(crate::HarnessError::IllegalTransition {
+        let key = cancel_key(run);
+        for _ in 0..32 {
+            if !legal(state.state, &event) {
+                return if matches!(
+                    state.state,
+                    crate::State::Done
+                        | crate::State::Stopped
+                        | crate::State::Failed
+                        | crate::State::Closing
+                ) {
+                    Ok(state)
+                } else {
+                    Err(crate::HarnessError::IllegalTransition {
+                        from: state.state,
+                        event: event.kind().as_str(),
+                    })
+                };
+            }
+            let at = self.clock.now();
+            if !still_legal(&state, std::slice::from_ref(&event), at) {
+                return Err(crate::HarnessError::IllegalTransition {
                     from: state.state,
                     event: event.kind().as_str(),
-                })
-            };
+                });
+            }
+            let epoch = state.epoch;
+            match self
+                .write_step(state, epoch, key.clone(), event.clone())
+                .await
+            {
+                Ok(state) => return Ok(state),
+                Err(WriteError::Idempotency(_)) => return self.load(run).await,
+                Err(WriteError::Conflict(s, _)) => {
+                    state = *s;
+                    continue;
+                }
+                Err(WriteError::Other(err)) => return Err(err),
+            }
         }
-        let (epoch, key) = (state.epoch, cancel_key(run));
-        match self.write(state, epoch, key, event).await {
-            Ok(state) => Ok(state),
-            Err(crate::HarnessError::Idempotency) => self.load(run).await,
-            Err(err) => Err(err),
-        }
+        Err(crate::HarnessError::Conflict(state.seq))
     }
 }
