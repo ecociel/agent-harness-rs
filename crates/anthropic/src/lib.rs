@@ -158,6 +158,27 @@ mod tests {
     }
 
     #[test]
+    fn every_stop_reason_maps_to_a_finish() {
+        let call = json!({"type": "tool_use", "id": "toolu_1", "name": "grep", "input": {}});
+        for (stop, content, finish) in [
+            ("end_turn", json!([]), FinishReason::Stop),
+            ("stop_sequence", json!([]), FinishReason::Stop),
+            ("tool_use", json!([call]), FinishReason::ToolCalls),
+            ("max_tokens", json!([]), FinishReason::Length),
+            ("max_tokens", json!([call]), FinishReason::Length),
+            (
+                "model_context_window_exceeded",
+                json!([]),
+                FinishReason::Length,
+            ),
+            ("refusal", json!([]), FinishReason::Refusal),
+        ] {
+            let body = json!({"stop_reason": stop, "content": content});
+            assert_eq!(parse_response(&body).unwrap().finish, finish, "{stop}");
+        }
+    }
+
+    #[test]
     fn error_classes() {
         let long = json!({"error":{"message":"prompt is too long: 200000 tokens"}});
         for (status, body, class) in [

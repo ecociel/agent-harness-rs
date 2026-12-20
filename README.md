@@ -22,6 +22,7 @@ This workspace includes no database driver, no HTTP client, and no async runtime
 - `Agent::resolve_wait` records a wait resolution without resuming execution so a later `Agent::run` can drive the next turn.
 - `RunMeta` pins `owner`, `tenant`, and `tags` on `Pin`, passes them to `ModelContext`, and inherits them into child runs.
 - `ResponseFormat` pins a JSON Schema on `Pin` and forwards it on every `Request`.
+- `Event::ModelDone` journals the provider's `FinishReason`. A `Length` reply ends the run `Truncated` and runs none of its tool calls. A `Refusal` or `ContentFilter` reply ends it `Refused`.
 - `Event::CompletionDelivered` appends finished child output into a resumed parent's history.
 - Consecutive `Effect::Read` tool calls run concurrently and record `ToolStarted` and `ToolDone` in batch order.
 

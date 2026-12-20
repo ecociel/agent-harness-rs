@@ -234,33 +234,33 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             s.fallback_index = None;
             s.history.push(reply.clone());
             track_repeat(&mut s, &reply.tool_calls);
-            match finish {
-                FinishReason::Refusal | FinishReason::ContentFilter => {
-                    s.stop = Some(StopReason::Refused);
+            s.calls = reply
+                .tool_calls
+                .iter()
+                .map(|call| CallState {
+                    call: call.clone(),
+                    decision: None,
+                    granted: None,
+                    started: None,
+                    outcome: None,
+                })
+                .collect();
+            let stop = match finish {
+                FinishReason::Refusal | FinishReason::ContentFilter => Some(StopReason::Refused),
+                FinishReason::Length => Some(StopReason::Truncated),
+                FinishReason::Stop | FinishReason::ToolCalls => None,
+            };
+            match stop {
+                // A cut-off reply's calls may carry partial arguments, so none
+                // runs. Each is answered "skipped" to keep the history valid.
+                Some(reason) => {
+                    s.stop = Some(reason);
+                    s.waits.clear();
+                    close_batch(&mut s);
                     State::Closing
                 }
-                FinishReason::Length => {
-                    s.stop = Some(StopReason::Truncated);
-                    State::Closing
-                }
-                FinishReason::Stop | FinishReason::ToolCalls => {
-                    if reply.tool_calls.is_empty() {
-                        State::Verify
-                    } else {
-                        s.calls = reply
-                            .tool_calls
-                            .iter()
-                            .map(|call| CallState {
-                                call: call.clone(),
-                                decision: None,
-                                granted: None,
-                                started: None,
-                                outcome: None,
-                            })
-                            .collect();
-                        settle(&mut s)
-                    }
-                }
+                None if s.calls.is_empty() => State::Verify,
+                None => settle(&mut s),
             }
         }
         Event::ModelFailed {

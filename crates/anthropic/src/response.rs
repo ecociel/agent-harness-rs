@@ -33,7 +33,7 @@ pub fn parse_response(body: &Value) -> Result<Response, ModelError> {
     }
     let finish = match body.get("stop_reason").and_then(Value::as_str) {
         Some("tool_use") => FinishReason::ToolCalls,
-        Some("max_tokens") => FinishReason::Length,
+        Some("max_tokens" | "model_context_window_exceeded") => FinishReason::Length,
         Some("refusal") => FinishReason::Refusal,
         _ if tool_calls.is_empty() => FinishReason::Stop,
         _ => FinishReason::ToolCalls,
