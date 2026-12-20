@@ -178,6 +178,11 @@ pub(crate) async fn scrub_event<G: Engine>(
             }
         }
         Event::ToolDone { outcome, .. } => outcome_text(guard, outcome).await?,
+        Event::ToolAwaited { tags, .. } => {
+            for tag in tags {
+                slot(guard, &mut tag.value).await?;
+            }
+        }
         Event::WaitResolved { signal, .. } => {
             scrub_signal_mut(guard, signal).await?;
         }
@@ -412,6 +417,26 @@ mod tests {
             text: Some("see ada@b.ch".into()),
             bytes: bytes.to_vec(),
         }
+    }
+
+    #[test]
+    fn the_card_of_a_wait_a_tool_asked_for_passes_the_guard() {
+        let tag = |value: &str| crate::Tag {
+            key: "context".into(),
+            value: value.into(),
+        };
+        let awaited = |value: &str| Event::ToolAwaited {
+            call: crate::CallId::new("c1"),
+            wait: crate::Wait::Connector {
+                id: crate::WaitId::new("sign-in"),
+                call: crate::CallId::new("c1"),
+            },
+            tags: vec![tag(value)],
+        };
+        assert_eq!(
+            ready(scrub_event(&MaskEngine, &awaited("sign in as ada@b.ch"))).unwrap(),
+            awaited("sign in as [masked]")
+        );
     }
 
     #[test]

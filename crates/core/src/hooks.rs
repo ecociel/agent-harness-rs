@@ -137,8 +137,10 @@ pub trait Hooks: Send + Sync {
 
     /// Rules on `call` as the model made it. The runner asks when it gates
     /// the call, again before an allowed call runs, and for each sibling a
-    /// read batch considers. A call the gate settled, such as one it denied
-    /// or proposed, is never ruled on again, and replay asks nothing.
+    /// read batch considers. A call whose tool asked for a sign-in is gated
+    /// again when the sign-in resolves. A call the gate settled, such as one
+    /// it denied or proposed, is never ruled on again, and replay asks
+    /// nothing.
     ///
     /// A worker that dies, or loses a write race, after the hook answers and
     /// before the ruling is journaled asks again on the next drive. A hook

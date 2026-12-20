@@ -4,7 +4,10 @@
 use super::*;
 
 impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
-    /// Resolves an open wait without resuming the run.
+    /// Resolves an open wait without resuming the run. Repeating a signal
+    /// that already resolved `wait` returns the run and writes nothing. Any
+    /// other signal for a wait that is not open is
+    /// [`crate::HarnessError::StaleSignal`].
     pub async fn resolve_wait(
         &mut self,
         run: &RunId,
@@ -21,29 +24,29 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             if !still_legal(&state, std::slice::from_ref(&event), self.clock.now()) {
                 return Err(crate::HarnessError::StaleSignal);
             }
-            let (epoch, key) = (state.epoch, wait_key(run, state.turn, wait));
-            return match self.write(state, epoch, key, event).await {
-                Ok(state) => Ok(state),
-                Err(crate::HarnessError::Idempotency) => Err(crate::HarnessError::StaleSignal),
-                Err(err) => Err(err),
-            };
+            let (epoch, key) = (state.epoch, wait_key(run, state.seq, wait));
+            match self.write(state, epoch, key, event).await {
+                Ok(state) => return Ok(state),
+                Err(crate::HarnessError::Idempotency) => {
+                    return Err(crate::HarnessError::StaleSignal);
+                }
+                // Another writer moved the run first, such as one that resolved the wait.
+                Err(crate::HarnessError::Conflict(_)) => {}
+                Err(err) => return Err(err),
+            }
         }
-        let same = self
-            .journal
-            .read(run, Seq::new(0))
-            .await?
-            .iter()
-            .any(|rec| {
-                matches!(
-                    &rec.event,
-                    Event::WaitResolved {
-                        wait: id,
-                        signal: prev,
-                    } if id == wait && prev == &signal
-                )
-            });
+        let log = self.journal.read(run, Seq::new(0)).await?;
+        let same = log.iter().any(|rec| {
+            matches!(
+                &rec.event,
+                Event::WaitResolved {
+                    wait: id,
+                    signal: prev,
+                } if id == wait && prev == &signal
+            )
+        });
         if same {
-            Ok(state)
+            fold(run, &log)
         } else {
             Err(crate::HarnessError::StaleSignal)
         }

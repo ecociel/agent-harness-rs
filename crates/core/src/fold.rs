@@ -30,8 +30,11 @@ pub struct PendingRetry {
 pub struct CallState {
     /// The call as the model made it. Gate hooks rule on this.
     pub call: ToolCall,
+    /// The latest ruling. A tool that asked for a wait leaves `Await` here,
+    /// as a gate's wait does.
     pub decision: Option<Decision>,
-    /// Tags of the latest gate ruling on this call.
+    /// Tags of the latest gate ruling on this call, or of the wait its tool
+    /// asked for.
     pub tags: Vec<Tag>,
     /// Arguments of the latest gate ruling, which the tool runs with in
     /// place of the model's. `None` runs the model's.
@@ -357,19 +360,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     let approval = approval.clone();
                     c.outcome = Some(ToolOutcome::Proposed { approval });
                 }
-                Decision::Await { wait } => {
-                    let child_done = match wait {
-                        Wait::Child { child, .. } => s
-                            .undelivered
-                            .iter()
-                            .chain(s.delivered.iter())
-                            .any(|have| &have.child == child),
-                        _ => false,
-                    };
-                    if !child_done {
-                        s.waits.push(wait.clone());
-                    }
-                }
+                Decision::Await { wait } => open_wait(&mut s, wait),
                 Decision::Allow | Decision::Halt { .. } => {}
             }
             if let Decision::Halt { reason } = decision {
@@ -405,6 +396,16 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     call: call.clone(),
                 }),
             }
+            settle(&mut s)
+        }
+        Event::ToolAwaited { call, wait, tags } => {
+            let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
+            if c.started.take().is_none() {
+                return Err(illegal());
+            }
+            c.decision = Some(Decision::Await { wait: wait.clone() });
+            c.tags = tags.clone();
+            open_wait(&mut s, wait);
             settle(&mut s)
         }
         Event::WaitResolved { wait, signal } => {
@@ -620,6 +621,22 @@ fn note_completion(s: &mut RunState, from: State, completion: &Completion) -> St
         settle(s)
     } else {
         from
+    }
+}
+
+/// Holds the run on `wait`, unless it waits for a child that has already
+/// completed.
+fn open_wait(s: &mut RunState, wait: &Wait) {
+    let child_done = match wait {
+        Wait::Child { child, .. } => s
+            .undelivered
+            .iter()
+            .chain(s.delivered.iter())
+            .any(|have| &have.child == child),
+        _ => false,
+    };
+    if !child_done {
+        s.waits.push(wait.clone());
     }
 }
 

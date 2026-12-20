@@ -53,6 +53,7 @@ pub enum EventKind {
     ToolStarted,
     ToolDone,
     ToolLost,
+    ToolAwaited,
     WaitResolved,
     OutputChecked,
     RunStopping,
@@ -80,6 +81,7 @@ impl EventKind {
             EventKind::ToolStarted => "tool_started",
             EventKind::ToolDone => "tool_done",
             EventKind::ToolLost => "tool_lost",
+            EventKind::ToolAwaited => "tool_awaited",
             EventKind::WaitResolved => "wait_resolved",
             EventKind::OutputChecked => "output_checked",
             EventKind::RunStopping => "run_stopping",
@@ -108,6 +110,7 @@ impl Event {
             Event::ToolStarted { .. } => EventKind::ToolStarted,
             Event::ToolDone { .. } => EventKind::ToolDone,
             Event::ToolLost { .. } => EventKind::ToolLost,
+            Event::ToolAwaited { .. } => EventKind::ToolAwaited,
             Event::WaitResolved { .. } => EventKind::WaitResolved,
             Event::OutputChecked { .. } => EventKind::OutputChecked,
             Event::RunStopping { .. } => EventKind::RunStopping,
@@ -158,6 +161,7 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Tools, E::ToolStarted, &[S::Tools]),
     (S::Tools, E::ToolDone, &[S::Tools, S::Gate, S::Compose, S::Suspended, S::Closing]),
     (S::Tools, E::ToolLost, &[S::Tools, S::Gate, S::Compose, S::Suspended]),
+    (S::Tools, E::ToolAwaited, &[S::Tools, S::Suspended]),
     (S::Tools, E::ChildSpawned, &[S::Tools]),
     (S::Tools, E::ChildCompleted, &[S::Tools]),
     (S::Tools, E::ChildSteered, &[S::Tools]),
@@ -237,6 +241,7 @@ mod tests {
             | E::ToolStarted
             | E::ToolDone
             | E::ToolLost
+            | E::ToolAwaited
             | E::WaitResolved
             | E::OutputChecked
             | E::RunStopping

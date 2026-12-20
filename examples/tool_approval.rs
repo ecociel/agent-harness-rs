@@ -11,6 +11,9 @@
 //! `Pin::texts` sets what the model reads for calls that returned nothing.
 //! `Gate::propose` settles a call as proposed without running it, and
 //! `Gate::with_arguments` runs a call with the arguments the gate resolved.
+//! A connector tool returns `ToolError::Await` to ask for a sign-in. The run
+//! journals `ToolAwaited` with the card's tags, parks, and runs the call
+//! again after `Signal::rerun`. A dismissed sign-in reads `Pin::texts`.
 //!
 //! Run `cargo run --no-default-features --example tool_approval`.
 
@@ -22,8 +25,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ecociel_agent_harness::{
     Agent, CancelToken, Decision, Effect, Event, Gate, HookFuture, Hooks, Journal, MemJournal,
-    Outcome, Resolution, RevealPaths, Risk, Role, RunState, Seq, Signal, State, StopReason, Tool,
-    ToolCall, ToolCtx, ToolFuture, ToolRegistry, Wait, WaitId, hook_ready, tool::ToolSpec,
+    Outcome, Resolution, RevealPaths, Risk, Role, RunState, Seq, Signal, State, StopReason, Tag,
+    Tool, ToolCall, ToolCtx, ToolError, ToolFuture, ToolRegistry, Wait, WaitId, hook_ready,
+    tool::ToolSpec,
 };
 
 fn main() {
@@ -34,6 +38,126 @@ fn main() {
     proposal_and_resolved_arguments();
     resolve_wait_then_resume();
     cancel_a_running_tool();
+    sign_in_then_rerun();
+}
+
+fn sign_in_then_rerun() {
+    for (signal, reads) in [
+        (Signal::rerun(Some("ada".into())), "3 unread"),
+        (
+            Signal::rejected("closed the card", Some("ada".into())),
+            "the person dismissed the connector",
+        ),
+    ] {
+        let mut tools = ToolRegistry::new();
+        tools.add(Box::new(Inbox(inbox_spec()))).unwrap();
+        let replies = vec![
+            support::tool_call("c1", "inbox", serde_json::json!({})),
+            support::reply("read the inbox"),
+        ];
+        let mut agent = Agent::new(
+            MemJournal::new(),
+            support::Script::new(replies.into_iter().map(Ok).collect()),
+            support::Fixed,
+        )
+        .with_tools(tools)
+        .with_hook("open", Open);
+        let mut input = support::input("mailbox", "hi");
+        input.pin.texts.dismissed = Some("the person dismissed the connector".into());
+        let Outcome::Parked(parked) =
+            support::poll(agent.run(&input, &CancelToken::new())).unwrap()
+        else {
+            panic!("run did not park");
+        };
+        let log = support::poll(agent.journal().read(&input.run, Seq::new(0))).unwrap();
+        let card = log.iter().find_map(|rec| match &rec.event {
+            Event::ToolAwaited { tags, .. } => Some(tags.clone()),
+            _ => None,
+        });
+        let card: Vec<_> = card
+            .unwrap()
+            .iter()
+            .map(|t| format!("{}={}", t.key, t.value))
+            .collect();
+        println!(
+            "sign-in parked wait {} card {}",
+            parked.waits[0].id().as_str(),
+            card.join(",")
+        );
+        let done = support::poll(agent.signal(
+            &input.run,
+            parked.waits[0].id(),
+            signal,
+            &CancelToken::new(),
+        ))
+        .unwrap();
+        println!(
+            "sign-in tool {} state {}",
+            tool_message(&done, "inbox"),
+            done.state.as_str()
+        );
+        assert_eq!(tool_message(&done, "inbox"), reads);
+        assert_eq!(done.state, State::Done);
+    }
+}
+
+/// Allows every call.
+struct Open;
+
+impl Hooks for Open {
+    fn before_tool<'a>(
+        &'a self,
+        _: &'a RunState,
+        _: &'a ToolCall,
+        _: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        hook_ready(Some(Gate::allow()))
+    }
+}
+
+/// Reads a mailbox through a connector. Until the person has signed in, it
+/// asks them to, under a wait id made from the call's key, so each ask has
+/// its own id.
+struct Inbox(ToolSpec);
+
+impl Tool for Inbox {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+
+    fn call<'a>(&'a self, ctx: ToolCtx<'a>, _: &'a serde_json::Value) -> ToolFuture<'a> {
+        let signed_in = ctx
+            .resolved
+            .iter()
+            .any(|r| matches!(r.wait, Wait::Connector { .. }));
+        let tag = |key: &str, value: &str| Tag {
+            key: key.into(),
+            value: value.into(),
+        };
+        Box::pin(std::future::ready(if signed_in {
+            Ok("3 unread".into())
+        } else {
+            Err(ToolError::Await {
+                wait: Wait::Connector {
+                    id: WaitId::new(format!("sign-in:{}", ctx.key)),
+                    call: ctx.call.id.clone(),
+                },
+                tags: vec![tag("connector_id", "mail"), tag("title", "Mail")],
+            })
+        }))
+    }
+}
+
+fn inbox_spec() -> ToolSpec {
+    ToolSpec {
+        name: "inbox".into(),
+        description: "Read the inbox.".into(),
+        parameters: Some(serde_json::json!({"type": "object", "properties": {}})),
+        risk: Risk::Read,
+        effect: Effect::Read,
+        reveal: RevealPaths::default(),
+        untrusted: false,
+    }
 }
 
 fn rejection_ends_the_run() {

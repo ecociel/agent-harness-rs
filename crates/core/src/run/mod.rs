@@ -272,7 +272,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 }
                 Step::Park => {
                     if let Some(wait) = due_timer(&state, self.clock.now()) {
-                        let key = wait_key(&state.id, state.turn, &wait);
+                        let key = wait_key(&state.id, state.seq, &wait);
                         let event = Event::WaitResolved {
                             wait,
                             signal: Signal::expired(),
