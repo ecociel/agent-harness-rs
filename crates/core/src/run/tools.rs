@@ -73,15 +73,16 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         }
         match gate_now(&state, &id, fresh.as_ref()) {
             GateNow::Run => {}
-            GateNow::Refuse(reason) => {
-                return self
-                    .reject_tool(state, fence, &first.call, &id, &reason)
-                    .await;
-            }
-            GateNow::Rule => {
-                let Some(event) = fresh else {
-                    return Ok(state);
-                };
+            GateNow::Refuse | GateNow::Rule => {
+                let event = fresh.unwrap_or_else(|| Event::ToolGated {
+                    call: id.clone(),
+                    decision: Decision::Deny {
+                        reason: format!("tool not allowed: {}", first.call.name),
+                    },
+                    by: None,
+                    tags: Vec::new(),
+                    arguments: None,
+                });
                 return self.record_step(state, fence, event).await;
             }
         }
@@ -401,17 +402,16 @@ pub(super) async fn join_all<T: Send>(
     .await
 }
 
-/// The journaled `Allow` still runs, with the journaled ruling's arguments,
-/// when the hook abstains, allows, or repeats an approval wait that fold
-/// already resolved. Anything else is a new ruling.
+/// The journaled `Allow` runs, with the journaled ruling's arguments, when
+/// the hook allows or repeats a wait fold already granted. A hook that
+/// abstains refuses. Anything else is a new ruling.
 pub(super) fn gate_now(state: &RunState, call: &CallId, event: Option<&Event>) -> GateNow {
     let Some(Event::ToolGated { decision, .. }) = event else {
-        return GateNow::Run;
+        return GateNow::Refuse;
     };
     match decision {
-        Decision::Allow => GateNow::Run,
-        Decision::Deny { reason } => GateNow::Refuse(reason.clone()),
         Decision::Halt { .. } | Decision::Propose { .. } => GateNow::Rule,
+        Decision::Deny { .. } => GateNow::Refuse,
         Decision::Await { wait } => {
             if granted(state, call, wait.id()) {
                 GateNow::Run
@@ -419,6 +419,7 @@ pub(super) fn gate_now(state: &RunState, call: &CallId, event: Option<&Event>) -
                 GateNow::Rule
             }
         }
+        Decision::Allow => GateNow::Run,
     }
 }
 
@@ -470,7 +471,7 @@ pub(super) fn tool_key(run: &RunId, seq: Seq, call: &CallId) -> IdemKey {
 
 pub(super) enum GateNow {
     Run,
-    Refuse(String),
+    Refuse,
     /// A new ruling to journal: ask, halt, or propose.
     Rule,
 }
