@@ -1,6 +1,6 @@
 # Examples
 
-All 16 examples compile against the root facade crate and run with no API key.
+All 17 examples compile against the root facade crate and run with no API key.
 `examples/support` holds shared clocks, poll helpers, a parking executor, and scripted models, one of which streams its reply.
 
 ## Core with no default features
@@ -43,3 +43,4 @@ Run these examples with the default Cargo features.
 
 - [`one_turn`](one_turn.rs) runs one turn through `default_agent` and folds the journal back to the same `RunState`. `cargo run --example one_turn`
 - [`demo`](demo.rs) runs `default_agent` end-to-end with redaction, transient retry, approval gate, background child rollup, and replay traces. `cargo run --example demo`
+- [`chat`](chat.rs) runs an interactive and scripted terminal chat with conversation output on STDOUT and single-line state and callback traces on STDERR. `cargo run --example chat` or `cargo run --example chat 2> chat.log`

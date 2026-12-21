@@ -103,7 +103,7 @@ assert!(matches!(next(&folded, Timestamp::new(0)), Step::End));
 
 ## Examples
 
-All 16 runnable programs are indexed in [examples/README.md](https://github.com/ecociel/agent-harness-rs/blob/main/examples/README.md).
+All 17 runnable programs are indexed in [examples/README.md](https://github.com/ecociel/agent-harness-rs/blob/main/examples/README.md).
 Every example runs with no API key.
 
 Run either command to get started.

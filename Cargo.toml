@@ -63,6 +63,10 @@ name = "bare_core"
 required-features = []
 
 [[example]]
+name = "chat"
+required-features = ["policies", "redact"]
+
+[[example]]
 name = "compaction"
 required-features = ["policies"]
 
