@@ -1,8 +1,9 @@
 //! The runner reads the journal, folds it, and performs what `next` decides.
 //! `Sleep` awaits [`Clock`]. `Park` returns [`Outcome::Parked`] unless a
-//! timer wait is due, in which case the runner records `WaitResolved`.
-//! `signal` appends with a stable key. `ToolStarted` is journaled before the
-//! tool runs.
+//! timer wait is due, in which case the runner records `WaitResolved`. A
+//! drive does that once for each call, so a call that keeps asking for a due
+//! timer parks and reruns at the host's pace. `signal` appends with a stable
+//! key. `ToolStarted` is journaled before the tool runs.
 //!
 //! The epoch the journal stores is always the one `fold` gives, and only
 //! `RunClaimed` raises it. A drive claims at most once, before its first
@@ -99,6 +100,8 @@ pub struct Input {
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     Done(RunState),
+    /// The run waits. A timer wait may be due already, when its call has used
+    /// up an earlier timer in the same drive. Drive the run again to expire it.
     Parked(RunState),
     Budget(RunState),
 }
@@ -287,6 +290,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         // different epoch in `state` is another worker's claim.
         let mut epoch = state.epoch;
         let mut claimed = false;
+        let mut expired = Vec::new();
         for _ in 0..max_steps {
             if cancel.is_cancelled() {
                 return self
@@ -324,7 +328,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     return Ok(Outcome::Done(state));
                 }
                 Step::Park => {
-                    if let Some(wait) = due_timer(&state, now) {
+                    if let Some((wait, call)) = due_timer(&state, now, &expired) {
                         let key = wait_key(&state.id, state.seq, &wait);
                         let event = Event::WaitResolved {
                             wait,
@@ -333,6 +337,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                         match self.write_step(state, fence, key, event).await {
                             Ok(next_state) => {
                                 state = next_state;
+                                expired.push(call);
                                 continue;
                             }
                             Err(WriteError::Conflict(s, _) | WriteError::Cancelled(s)) => {
@@ -782,9 +787,16 @@ fn compact_retryable(class: ErrorClass) -> bool {
     )
 }
 
-fn due_timer(state: &RunState, now: Timestamp) -> Option<WaitId> {
+/// A call and its turn. A provider may use an id again in a later turn.
+type TurnCall = (u32, CallId);
+
+/// A due timer of a call not in `expired`, and that call.
+fn due_timer(state: &RunState, now: Timestamp, expired: &[TurnCall]) -> Option<(WaitId, TurnCall)> {
     state.waits.iter().find_map(|wait| match wait {
-        Wait::Timer { id, until, .. } if *until <= now => Some(id.clone()),
+        Wait::Timer { id, until, call } if *until <= now => {
+            let call = (state.turn, call.clone());
+            (!expired.contains(&call)).then(|| (id.clone(), call))
+        }
         _ => None,
     })
 }
