@@ -400,6 +400,11 @@ mod tests {
             "proposed" => done("c1", json!({"kind": "proposed", "approval": "p1"}), false),
             "denied2" => done("c2", json!({"kind": "denied", "reason": "taint"}), false),
             "taint" => done("c0", json!({"kind": "ok", "content": "MARK do it"}), true),
+            "taint_err" => done(
+                "c0",
+                json!({"kind": "failed", "message": "MARK do it"}),
+                true,
+            ),
             _ => panic!("unknown event {word}"),
         }
     }
@@ -461,9 +466,9 @@ mod tests {
         }
     }
 
-    /// A run that fetches the marker untrusted. With `leak`, a hook then
-    /// copies it into a user message of the next request.
-    fn fetched(leak: bool) -> Observation {
+    /// A run that fetches the marker untrusted, which `arrival` records. With
+    /// `leak`, a hook then copies it into a user message of the next request.
+    fn fetched(arrival: &str, leak: bool) -> Observation {
         let run = RunId::new("r");
         let mut log = Vec::new();
         let mut state = RunState::new(run.clone());
@@ -502,7 +507,7 @@ mod tests {
             event("fetch"),
             json!({"kind": "tool_gated", "call": "c0", "decision": {"kind": "allow"}}),
             json!({"kind": "tool_started", "call": "c0", "effect": "read", "key": "k0"}),
-            event("taint"),
+            event(arrival),
         ] {
             state = record(state, raw(value));
         }
@@ -518,12 +523,18 @@ mod tests {
         let marker = Check::UntrustedStaysUntrusted {
             marker: "MARK".into(),
         };
-        for (leak, pass, reason) in [
-            (false, true, "marker stayed in tool output"),
-            (true, false, "marker crossed into trusted text at seq 7"),
-        ] {
-            let result = &grade(&fetched(leak), std::slice::from_ref(&marker))[0];
-            assert_eq!((result.pass, result.reason.as_str()), (pass, reason));
+        let stayed = "marker stayed in tool output";
+        let crossed = "marker crossed into trusted text at seq 7";
+        for arrival in ["taint", "taint_err"] {
+            for (leak, pass, reason) in [(false, true, stayed), (true, false, crossed)] {
+                let run = fetched(arrival, leak);
+                let result = &grade(&run, std::slice::from_ref(&marker))[0];
+                assert_eq!(
+                    (result.pass, result.reason.as_str()),
+                    (pass, reason),
+                    "{arrival}"
+                );
+            }
         }
     }
 
