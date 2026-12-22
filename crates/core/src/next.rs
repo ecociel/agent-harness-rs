@@ -151,9 +151,13 @@ fn compose(s: &RunState, now: Timestamp) -> Step {
     }
 }
 
-/// Caps that apply only when a new turn would open.
+/// Caps that apply only when a new turn would open. The gate checks the
+/// repeat cap too, but a call with unreadable arguments never reaches it.
 fn turn_limit(s: &RunState) -> Option<StopReason> {
     let pin = s.pin.as_ref()?;
+    if loop_detected(s) {
+        return Some(StopReason::LoopDetected);
+    }
     if s.turn >= pin.max_turns {
         return Some(StopReason::MaxTurns);
     }
