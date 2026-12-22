@@ -49,7 +49,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 hook.unwrap_or_else(|| denied(&id, format!("tool not allowed: {}", call.name)))
             }
         };
-        let event = allow_if_granted(&state, event);
+        let event = keep_arguments(&state, allow_if_granted(&state, event));
         self.record_step(state, fence, event).await
     }
 
@@ -90,6 +90,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     tags: Vec::new(),
                     arguments: None,
                 });
+                let event = keep_arguments(&state, event);
                 return self.record_step(state, fence, event).await;
             }
         }
@@ -476,6 +477,18 @@ fn allow_if_granted(state: &RunState, event: Event) -> Event {
         },
         other => other,
     }
+}
+
+/// A ruling on a call whose arguments are fixed carries those arguments.
+fn keep_arguments(state: &RunState, mut event: Event) -> Event {
+    if let Event::ToolGated {
+        call, arguments, ..
+    } = &mut event
+        && let Some(c) = state.calls.iter().find(|c| c.fixed && c.call.id == *call)
+    {
+        *arguments = c.arguments.clone();
+    }
+    event
 }
 
 fn find_call(state: &RunState, id: &CallId) -> Result<CallState, crate::HarnessError> {

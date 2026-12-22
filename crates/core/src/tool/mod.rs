@@ -199,9 +199,9 @@ pub struct ToolCtx<'a> {
     /// it runs under, redacted as journaled.
     pub call: &'a ToolCall,
     /// The idempotency key on `ToolStarted`. A call that a crash cut off keeps
-    /// it for every rerun, unless a new gate ruling changes the arguments. Any
-    /// other rerun after a wait the tool asked for, and a rerun of an
-    /// [`Effect::Once`] call whose outcome was unknown, gets a new one.
+    /// it for every rerun. Any other rerun after a wait the tool asked for,
+    /// and a rerun of an [`Effect::Once`] call whose outcome was unknown, gets
+    /// a new one.
     pub key: &'a IdemKey,
     /// The tags of the gate ruling the call runs under, or of the approval
     /// its tool asked for.
