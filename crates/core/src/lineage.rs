@@ -88,11 +88,14 @@ pub struct Started {
     pub spawned: Event,
 }
 
-/// Writes only the child's `RunStarted { parent }`.
+/// Writes only the child's `RunStarted { parent }`, and only to an empty
+/// child journal.
 ///
 /// Returns the child id after that start is durable, plus the `ChildSpawned`
 /// event the caller must append on the parent. The same call again is a
-/// no-op on the child journal and returns the same values.
+/// no-op on the child journal and returns the same values, however far the
+/// child has run. A child that started another way is
+/// [`HarnessError::Idempotency`].
 pub async fn start_child<J: Journal>(
     journal: &J,
     parent: &RunId,
@@ -128,19 +131,29 @@ pub async fn start_child<J: Journal>(
         tainted: child_pin.tainted,
         stored: None,
     };
-    let child_log = journal.read(&child, Seq::new(0)).await?;
-    let expected = child_log.last().map(|rec| rec.seq).unwrap_or(Seq::new(0));
-    journal
-        .append(
-            &child,
-            expected,
-            Epoch::new(0),
-            &IdemKey::new(format!("{child}:start")),
-            at,
-            &[started],
-        )
-        .await?;
-    Ok(Started { child, spawned })
+    let key = IdemKey::new(format!("{child}:start"));
+    let events = [started];
+    for _ in 0..32 {
+        if let Some(first) = journal.read(&child, Seq::new(0)).await?.first() {
+            return if first.event == events[0] {
+                Ok(Started { child, spawned })
+            } else {
+                Err(HarnessError::Idempotency)
+            };
+        }
+        match journal
+            .append(&child, Seq::new(0), Epoch::new(0), &key, at, &events)
+            .await
+        {
+            Ok(_) => return Ok(Started { child, spawned }),
+            // Another worker started the child first. Read what it wrote.
+            Err(HarnessError::Conflict(_) | HarnessError::Fenced(_)) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(HarnessError::Unavailable(
+        "child start kept losing races".into(),
+    ))
 }
 
 /// Lists the children of a parent in spawn order.
