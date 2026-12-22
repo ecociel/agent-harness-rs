@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+Fixes from an audit of the agent loop and its callbacks. `SCHEMA_VERSION` stays `10`, and journals written by 0.5.0 fold.
+
+### Fixed
+
+- Two workers that read the same journal no longer both claim the run and run an `Effect::Once` tool twice. A drive claims at most once, and a drive that finds another worker's claim returns `HarnessError::Fenced`. A worker that wakes from a retry sleep no longer claims the run back.
+- A run can be resolved, stopped and cancelled after a due timer expired beside an open approval, and after its worker died between `RunStarted` and its claim. Both writes now go in at the journal's epoch.
+- `RequireApproval` names its wait `approve-{turn}-{call id}`, so a redelivered approval cannot approve a later call that reuses the id.
+- A parent recovers a child that ran before the parent recorded it. `unfinished_children` also returns an ended child whose parent never recorded the end, and `run_child` on it delivers the report. A child that reports before its `ChildSpawned` is billed once.
+- A token that fires during `start_background` leaves no child the parent does not name.
+- A cancel that waits for an unknown outcome is journaled on `ToolLost`. The run ends `Cancelled` once the host answers, whichever worker drives it.
+- A reply with an empty or a repeated tool call id is a failed model call of class `Invalid`. Its usage counts, and the run ends unless a `recover` hook retries. It returned `IllegalTransition` on every drive and billed each one.
+- A tool may wait on a child that has already finished. It failed with `IllegalTransition`.
+- A `Read`, `Idempotent` or `Atomic` call that runs again after a crash keeps its idempotency key, as `Effect` documents. It keeps the key when that rerun has to wait for a sign-in first.
+- A compaction whose `recover` hook always answers `Fallback` ends after the pinned model's attempts plus one call for each fallback model.
+- `DefaultRecover` asks the compactor whether a long history can shrink, so a `SlidingCompactor` with its own `keep` compacts.
+- `Pin::max_repeat_calls` counts calls with unreadable arguments. A context hook named `compact` has the edit cap of any other hook.
+- A call that may have run reads as an unknown outcome, not as skipped, when the run stops before its result is recorded.
+- A call that keeps asking for a timer that is already due reruns once per drive, then the run parks. A retry runs after its sleep even when the host's clock stands still.
+- Each steer of a reopened wait is recorded on the parent. Repeating a steer of a wait that a tool opened is `Ok`. A repeated steer no longer drives the child, so it leaves the child to its worker.
+- A token that fires in a drive that has not claimed the run ends it for the worker that drives it, which got `HarnessError::Idempotency`. A replaced worker's panic in `run_child` no longer ends the child its takeover drives.
+
+### Breaking
+
+- `Event::ToolLost` has a `cancelled` field, `CallState` has `key` and `lost`, and `RunState` has `cancelled`.
+- `run`, `signal`, `steer` and `run_child` return `HarnessError::Fenced` when another worker claims the run. They claimed it back before.
+- `Outcome::Parked` can hold a timer wait that is already due. Drive the run again to expire it.
+- A host that builds the wait id `approve-{call id}` itself must add the turn, or read the id from the wait. A run that parked on an old id asks for its approval once more.
+
+### Repair
+
+0.5.0 could leave a parked run that nobody can resolve or stop: `resolve` returns `Unavailable` and `stop` returns `Fenced(n)`. Append `RunClaimed { epoch: n }` to its journal at epoch `n`, and the run goes on.
+
 ## 0.5.0
 
 Features a host needs to run every agent turn through `Agent::run` (longshift#1053): streaming, cancellation, host stops, per-step tools, proposals, tool-opened waits, and an OpenAI-compatible provider.
