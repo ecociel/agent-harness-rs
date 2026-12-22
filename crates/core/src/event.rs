@@ -104,7 +104,9 @@ pub struct Pin {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_repeat_calls: Option<u32>,
     /// Model calls allowed on the pinned model before a recovery policy
-    /// gives up or falls back. `None` defers to the policy's default.
+    /// gives up or falls back. `None` defers to the policy's default. The
+    /// runner holds a compaction to this many calls, or 3 for `None`, plus
+    /// one for each of `fallback_models`, whatever the policy asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_model_attempts: Option<u32>,
     /// Models tried in order after the pinned model's attempts are spent.

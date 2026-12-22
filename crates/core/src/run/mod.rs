@@ -597,6 +597,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             .as_ref()
             .and_then(|pin| pin.max_model_attempts)
             .unwrap_or(3);
+        // Each fallback model gets one call on top of the pinned model's.
+        let fallbacks = state.pin.as_ref().map_or(0, |p| p.fallback_models.len());
+        let max_calls = max_attempts.saturating_add(u32::try_from(fallbacks).unwrap_or(u32::MAX));
         let mut billed = Usage::default();
         let mut attempts = 0u32;
         let mut model_override = state.model_override.clone();
@@ -640,12 +643,12 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                                 }
                             }
                         }
-                        Recovery::Fallback { model, at } => {
+                        Recovery::Fallback { model, at } if attempts < max_calls => {
                             plan.request.model = model.clone();
                             model_override = Some(model);
                             fallback_index = at;
                         }
-                        Recovery::Retry { .. } | Recovery::GiveUp => {
+                        Recovery::Retry { .. } | Recovery::Fallback { .. } | Recovery::GiveUp => {
                             let detail = format!("compaction failed: {err}");
                             return self.fail_compact(state, fence, billed, detail).await;
                         }
