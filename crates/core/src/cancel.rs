@@ -14,13 +14,23 @@ use std::thread::{self, ThreadId};
 /// run's epoch: `ToolDone` `Cancelled` for each running tool, then
 /// `RunStopping` and `RunEnded` with reason `Cancelled` and the token's
 /// detail. A running `Effect::Once` tool gets `ToolLost`, as after a crash,
-/// and the run parks on that unknown outcome until the host answers it.
+/// and the run parks on that unknown outcome. `ToolLost` keeps the cancel, so
+/// once the host answers, the next drive ends the run `Cancelled`, with any
+/// token, and runs nothing more.
+///
+/// Fired on a run already parked on an unknown outcome, a token writes
+/// nothing. [`crate::Agent::stop`] ends such a run.
+///
+/// A `start_background` call that sees the token before it starts its child
+/// starts none. One that has started its child in this drive first records
+/// `ChildSpawned` and the call's `ToolDone`, so the parent names the child.
 ///
 /// Once `cancel` returns, the call's text no longer reaches the delta sink,
 /// whether or not the runner has seen the cancel yet.
 ///
-/// A token stays fired. It is not journaled: a worker that crashes before the
-/// stop is written leaves the run as a crash does.
+/// A token stays fired. It is not journaled until the runner writes the stop
+/// or that `ToolLost`. A worker that crashes before then leaves the run as
+/// any crash does.
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken(Arc<Inner>);
 

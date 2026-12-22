@@ -2,12 +2,15 @@
 //!
 //! [`undelivered_parents`] returns runs whose folded `undelivered` list is
 //! not empty. The host supplies the run list. The scan does not discover runs.
+//! It does not see a completion the parent never recorded.
+//! [`crate::unfinished_children`] returns the child of such a completion.
 
 use std::future::Future;
 
 use crate::{Completion, HarnessError, Journal, RunId, Seq, fold};
 
-/// A hint that a parent has a new completion. Loss is recovered by the scan.
+/// A hint that a parent has a new completion. [`undelivered_parents`] recovers
+/// a lost one.
 pub trait Waker: Send + Sync {
     fn wake(&self, parent: &RunId, completion: &Completion) -> impl Future<Output = ()> + Send;
 }

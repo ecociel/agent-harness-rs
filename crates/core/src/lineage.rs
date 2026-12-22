@@ -5,14 +5,14 @@
 //! and no randomness. Only the child's journal is written here. The runner
 //! records `ChildSpawned` on the parent.
 //!
-//! [`unfinished_children`] returns every non-terminal run whose `RunStarted`
-//! named a parent. The host supplies the run list.
+//! [`unfinished_children`] returns child runs that have not ended, or whose
+//! end the parent has not recorded. The host supplies the run list.
 
 use std::future::Future;
 
 use crate::{
-    CallId, ChildKey, ChildTask, Epoch, Event, HarnessError, IdemKey, Journal, Message, ParentRef,
-    Pin, Role, RunId, RunInput, Seq, State, Timestamp, fold,
+    CallId, ChildKey, ChildTask, Completion, Epoch, Event, HarnessError, IdemKey, Journal, Message,
+    ParentRef, Pin, Role, RunId, RunInput, RunState, Seq, State, Timestamp, fold,
 };
 
 /// Caps a spawn may ask for. Absent fields inherit the parent.
@@ -88,11 +88,14 @@ pub struct Started {
     pub spawned: Event,
 }
 
-/// Writes only the child's `RunStarted { parent }`.
+/// Writes only the child's `RunStarted { parent }`, and only to an empty
+/// child journal.
 ///
 /// Returns the child id after that start is durable, plus the `ChildSpawned`
 /// event the caller must append on the parent. The same call again is a
-/// no-op on the child journal and returns the same values.
+/// no-op on the child journal and returns the same values, however far the
+/// child has run. If the child's journal starts with any other event, this
+/// returns [`HarnessError::Idempotency`].
 pub async fn start_child<J: Journal>(
     journal: &J,
     parent: &RunId,
@@ -128,19 +131,29 @@ pub async fn start_child<J: Journal>(
         tainted: child_pin.tainted,
         stored: None,
     };
-    let child_log = journal.read(&child, Seq::new(0)).await?;
-    let expected = child_log.last().map(|rec| rec.seq).unwrap_or(Seq::new(0));
-    journal
-        .append(
-            &child,
-            expected,
-            Epoch::new(0),
-            &IdemKey::new(format!("{child}:start")),
-            at,
-            &[started],
-        )
-        .await?;
-    Ok(Started { child, spawned })
+    let key = IdemKey::new(format!("{child}:start"));
+    let events = [started];
+    for _ in 0..32 {
+        if let Some(first) = journal.read(&child, Seq::new(0)).await?.first() {
+            return if first.event == events[0] {
+                Ok(Started { child, spawned })
+            } else {
+                Err(HarnessError::Idempotency)
+            };
+        }
+        match journal
+            .append(&child, Seq::new(0), Epoch::new(0), &key, at, &events)
+            .await
+        {
+            Ok(_) => return Ok(Started { child, spawned }),
+            // Another worker started the child first. Read what it wrote.
+            Err(HarnessError::Conflict(_) | HarnessError::Fenced(_)) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(HarnessError::Unavailable(
+        "child start kept losing races".into(),
+    ))
 }
 
 /// Lists the children of a parent in spawn order.
@@ -151,7 +164,10 @@ pub trait LineageReader: Journal {
     ) -> impl Future<Output = Result<Vec<RunId>, HarnessError>> + Send;
 }
 
-/// Non-terminal runs whose `RunStarted` named a parent.
+/// Child runs that have not ended, and ended ones whose end the parent has
+/// not recorded, as when a worker died in between. [`crate::Agent::run_child`]
+/// on an ended child runs nothing and delivers that report. A child whose
+/// parent has no journal is left out, because its report has nowhere to go.
 ///
 /// The host passes every run id it can see (for example [`crate::MemJournal::run_ids`]).
 /// This function does not discover runs. A Postgres journal will plug the same
@@ -163,19 +179,34 @@ pub async fn unfinished_children<J: Journal>(
     let mut unfinished = Vec::new();
     for run in runs {
         let log = journal.read(run, Seq::new(0)).await?;
-        let state = fold(run, &log)?;
-        if state.parent.is_none() {
+        let Some(link) = fold(run, &log)?.parent else {
             continue;
+        };
+        let parent = fold(&link.run, &journal.read(&link.run, Seq::new(0)).await?)?;
+        let heard = log
+            .iter()
+            .find(|rec| matches!(rec.event, Event::RunEnded { .. }))
+            .is_some_and(|end| reported(&parent, run, end.seq).is_some());
+        if parent.state != State::Start && !heard {
+            unfinished.push(run.clone());
         }
-        if matches!(
-            state.state,
-            State::Done | State::Stopped | State::Failed | State::Start
-        ) {
-            continue;
-        }
-        unfinished.push(run.clone());
     }
     Ok(unfinished)
+}
+
+/// The completion `parent` holds for `child` at `seq` of the child's journal,
+/// or at a later one. An ended child's journal still grows when a child of its
+/// own reports to it.
+pub(crate) fn reported<'a>(
+    parent: &'a RunState,
+    child: &RunId,
+    seq: Seq,
+) -> Option<&'a Completion> {
+    parent
+        .undelivered
+        .iter()
+        .chain(&parent.delivered)
+        .find(|have| &have.child == child && have.end_seq >= seq)
 }
 
 #[cfg(test)]

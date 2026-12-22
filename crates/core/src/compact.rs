@@ -6,6 +6,10 @@ use crate::{
     ErrorClass, Message, ModelContext, ModelError, Request, Response, Role, RunState, Usage,
 };
 
+/// Marks the runner's own compaction when it is both the hook name and the
+/// edit source. [`crate::HookList::context`] strips it from a hook's edit.
+pub(crate) const COMPACT: &str = "compact";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompactionPlan {
     pub from: u32,

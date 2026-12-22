@@ -9,6 +9,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::compact::COMPACT;
 use crate::tool::ToolSpec;
 use crate::{
     Decision, Event, HistoryEdit, Message, ModelError, Request, RunInput, RunState, StopReason,
@@ -121,7 +122,9 @@ pub trait Hooks: Send + Sync {
     }
 
     /// Mutates the reply in place. The runner journals the final reply
-    /// on `ModelDone`, not a separate hook event.
+    /// on `ModelDone`, not a separate hook event. A final reply with an empty
+    /// or a repeated tool call id is a failed model call instead: `recover`
+    /// rules on it as [`crate::ErrorClass::Invalid`], and its usage counts.
     fn after_model<'a>(
         &'a self,
         _state: &'a RunState,
@@ -228,7 +231,8 @@ impl HookList {
 
     pub async fn context(&self, state: &RunState, history: &[Message]) -> Option<Event> {
         for (hook, entry) in self.iter() {
-            if let Some(edit) = entry.context(state, history).await {
+            if let Some(mut edit) = entry.context(state, history).await {
+                edit.source.take_if(|source| source == COMPACT);
                 return Some(Event::HistoryEdited {
                     hook: hook.to_owned(),
                     edit,
@@ -722,6 +726,8 @@ mod tests {
             tags: Vec::new(),
             resolved: Vec::new(),
             started: None,
+            key: None,
+            lost: false,
             outcome: None,
         }];
         assert_eq!(
@@ -850,6 +856,8 @@ mod tests {
                 signal: crate::Signal::approved(None),
             }],
             started: None,
+            key: None,
+            lost: false,
             outcome: None,
         }];
         let mut granted = HookList::new();

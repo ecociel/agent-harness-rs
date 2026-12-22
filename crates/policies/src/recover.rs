@@ -97,7 +97,7 @@ impl DefaultRecover {
             .as_ref()
             .is_some_and(|pin| pin.compact_tokens.is_some());
         let blocked = state.block_through.is_some_and(|b| b >= state.turn);
-        if on && !blocked && crate::compact::cut(&state.history).is_some() {
+        if on && !blocked {
             return Recovery::Retry {
                 after: Duration::ZERO,
             };

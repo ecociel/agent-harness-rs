@@ -4,6 +4,7 @@ use std::future::Future;
 
 use serde_json::Value;
 
+use crate::compact::COMPACT;
 use crate::request::{self, RequestRecord};
 use crate::{
     Decision, Event, HarnessError, Message, Request, Resolution, ResponseFormat, RevealError,
@@ -164,7 +165,10 @@ pub(crate) async fn scrub_event<G: Engine>(
         }
         Event::HistoryEdited { edit, .. } => {
             messages(guard, &mut edit.insert).await?;
-            slot_opt(guard, &mut edit.source).await?;
+            // Fold recognizes a compaction by this value, so no guard rewrites it.
+            if edit.source.as_deref() != Some(COMPACT) {
+                slot_opt(guard, &mut edit.source).await?;
+            }
         }
         Event::ModelDone { reply, .. } => one_message(guard, reply).await?,
         Event::ToolGated {
@@ -204,6 +208,11 @@ pub(crate) async fn scrub_event<G: Engine>(
             cap(message);
         }
         Event::RunStopping { detail, .. } => capped(guard, detail).await?,
+        Event::ToolLost { cancelled, .. } => {
+            if let Some(cancelled) = cancelled {
+                capped(guard, &mut cancelled.detail).await?;
+            }
+        }
         Event::RunEnded { output, detail, .. } => {
             slot_opt(guard, output).await?;
             capped(guard, detail).await?;
@@ -219,7 +228,6 @@ pub(crate) async fn scrub_event<G: Engine>(
         | Event::BeforeRunPassed
         | Event::ModelLost { .. }
         | Event::ToolStarted { .. }
-        | Event::ToolLost { .. }
         | Event::ChildCancelRequested { .. }
         | Event::CompletionDelivered { .. } => {}
     }

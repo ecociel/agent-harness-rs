@@ -203,7 +203,7 @@ fn touched(log: &[Recorded], id: &str) -> Vec<EventKind> {
         .filter(|rec| match &rec.event {
             Event::ToolStarted { call, .. }
             | Event::ToolDone { call, .. }
-            | Event::ToolLost { call } => call.as_str() == id,
+            | Event::ToolLost { call, .. } => call.as_str() == id,
             _ => false,
         })
         .map(|rec| rec.event.kind())

@@ -104,7 +104,9 @@ pub struct Pin {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_repeat_calls: Option<u32>,
     /// Model calls allowed on the pinned model before a recovery policy
-    /// gives up or falls back. `None` defers to the policy's default.
+    /// gives up or falls back. `None` defers to the policy's default. The
+    /// runner holds a compaction to this many calls, or 3 for `None`, plus
+    /// one for each of `fallback_models`, whatever the policy asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_model_attempts: Option<u32>,
     /// Models tried in order after the pinned model's attempts are spent.
@@ -196,6 +198,8 @@ pub struct HistoryEdit {
     pub to: u32,
     #[serde(rename = "with", default, skip_serializing_if = "Vec::is_empty")]
     pub insert: Vec<crate::model::Message>,
+    /// Where the edit came from. `compact` is reserved for the runner's own
+    /// compaction, and a hook's edit that claims it loses its source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// Model spend for this edit. Empty for a hook that did not call a model.
@@ -446,6 +450,14 @@ impl Signal {
     }
 }
 
+/// A fired [`crate::CancelToken`] that could not stop its run yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cancelled {
+    /// The token's detail. Redacted, then capped at 1000 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 fn finish_is_stop(finish: &crate::model::FinishReason) -> bool {
     *finish == crate::model::FinishReason::Stop
 }
@@ -564,13 +576,20 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "is_false")]
         untrusted: bool,
     },
+    /// A started call has no result, because its worker died or a token
+    /// fired while a [`crate::Effect::Once`] tool ran.
     ToolLost {
         call: CallId,
+        /// Set when a token fired. The run then ends `Cancelled` once the
+        /// host has answered the unknown outcome, whichever worker drives it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancelled: Option<Cancelled>,
     },
     /// A started call ended without a result because it needs `wait` first,
     /// such as a sign-in. `tags` describe the wait for a client, as a gate's
     /// tags describe its ruling. The run parks, and the resolution reruns or
-    /// settles the call as it would a gate's wait. Absent before schema 9.
+    /// settles the call as it would a gate's wait. A wait for a child that
+    /// has already completed does not park. Absent before schema 9.
     ToolAwaited {
         call: CallId,
         wait: Wait,
@@ -762,7 +781,9 @@ mod tests {
              json!({"kind": "tool_started", "call": "c1", "effect": "once", "key": "k1"})),
             (Event::ToolDone { call: c1.clone(), outcome: ToolOutcome::Ok { content: "42".into(), meta: None }, untrusted: false },
              json!({"kind": "tool_done", "call": "c1", "outcome": {"kind": "ok", "content": "42"}})),
-            (Event::ToolLost { call: c1.clone() }, json!({"kind": "tool_lost", "call": "c1"})),
+            (Event::ToolLost { call: c1.clone(), cancelled: None }, json!({"kind": "tool_lost", "call": "c1"})),
+            (Event::ToolLost { call: c1.clone(), cancelled: Some(Cancelled { detail: Some("paused".into()) }) },
+             json!({"kind": "tool_lost", "call": "c1", "cancelled": {"detail": "paused"}})),
             (Event::ToolAwaited { call: c1.clone(),
                 wait: Wait::Connector { id: WaitId::new("sign-in"), call: c1.clone() },
                 tags: vec![Tag { key: "connector_id".into(), value: "github".into() }] },
@@ -850,6 +871,7 @@ mod tests {
             3,
             Event::ToolLost {
                 call: CallId::new("c1"),
+                cancelled: None,
             },
         );
         assert_eq!(serde_json::from_value::<Recorded>(raw).unwrap(), want);

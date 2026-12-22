@@ -1,8 +1,8 @@
 //! Background child runs: start, run, steer, cancel, and complete the parent.
 
-use std::collections::BTreeSet;
-
 use super::*;
+use crate::fold::credited;
+use crate::lineage::reported;
 
 impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
     /// Advances a child by id. The host schedules; this reuses [`Self::run`].
@@ -11,7 +11,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     /// so a child cannot drop the parent's gate, recover, or other hooks.
     ///
     /// A panic inside the child run is caught here. The child ends `Failed`
-    /// and still appends `ChildCompleted` to its parent.
+    /// and still appends `ChildCompleted` to its parent, unless another worker
+    /// has claimed the child, which is [`crate::HarnessError::Fenced`].
     pub async fn run_child(
         &mut self,
         child: &RunId,
@@ -48,7 +49,13 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     .copied()
                     .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
                 let detail = text.map_or("panicked".into(), |text| format!("panicked: {text}"));
-                let state = self.stop(child, StopReason::Failed, Some(&detail)).await?;
+                // A drive claims at most once, so a takeover's epoch is higher.
+                let claimed = Epoch::new(state.epoch.as_u64().saturating_add(1));
+                let state = self.load(child).await?;
+                let epoch = Some(state.epoch.min(claimed));
+                let state = self
+                    .end(state, epoch, None, StopReason::Failed, Some(&detail))
+                    .await?;
                 Ok(Outcome::Done(state))
             }
         }
@@ -58,7 +65,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     ///
     /// Writes nothing when `child` is not this parent's child or has no matching
     /// wait, which is [`crate::ResolveError::NoSuchWait`]. Re-delivering the same
-    /// signal is `Ok` and appends no second resolution.
+    /// message is `Ok`, writes nothing and drives nothing, unless `child` has
+    /// another user wait open, which the message then answers.
     pub async fn steer(
         &mut self,
         parent: &RunId,
@@ -67,19 +75,25 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         cancel: &CancelToken,
     ) -> Result<RunState, crate::ResolveError> {
         self.require_child(parent, child).await?;
-        let wait = self.steer_target(child, message).await?;
+        let (wait, opened, answered) = self.steer_target(child, message).await?;
         let state = self
             .record_child_fact(
                 parent,
-                IdemKey::new(format!("{parent}:steer:{child}:{}", wait.as_str())),
+                IdemKey::new(format!(
+                    "{parent}:steer:{child}:{}:{}",
+                    opened.as_u64(),
+                    wait.as_str()
+                )),
                 Event::ChildSteered {
                     child: child.clone(),
                     message: message.to_owned(),
                 },
             )
             .await?;
-        self.signal(child, &wait, Signal::value(message, None), cancel)
-            .await?;
+        if !answered {
+            self.signal(child, &wait, Signal::value(message, None), cancel)
+                .await?;
+        }
         Ok(state)
     }
 
@@ -165,45 +179,53 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         }
     }
 
-    pub(super) async fn steer_target(
+    /// The user wait `message` answers on `child`, with the seq of the record
+    /// that opened it and whether the message has already resolved it: the
+    /// first open one, or the latest one this message resolved. A wait id may
+    /// open again, so the seq tells its openings apart.
+    async fn steer_target(
         &self,
         child: &RunId,
         message: &str,
-    ) -> Result<WaitId, crate::ResolveError> {
+    ) -> Result<(WaitId, Seq, bool), crate::ResolveError> {
         let signal = scrub::scrub_signal(&self.guard, Signal::value(message, None)).await?;
-        let state = self.load(child).await?;
-        if let Some(id) = state.waits.iter().find_map(|wait| match wait {
-            Wait::User { id } => Some(id.clone()),
-            _ => None,
-        }) {
-            return Ok(id);
-        }
-        let logged = self.journal.read(child, Seq::new(0)).await?;
-        let user_waits: BTreeSet<WaitId> = logged
-            .iter()
-            .filter_map(|rec| match &rec.event {
+        let log = self.journal.read(child, Seq::new(0)).await?;
+        let mut open: Vec<(WaitId, Seq)> = Vec::new();
+        let mut steered = None;
+        for rec in &log {
+            match &rec.event {
                 Event::ToolGated {
                     decision:
                         Decision::Await {
                             wait: Wait::User { id },
                         },
                     ..
-                } => Some(id.clone()),
-                _ => None,
-            })
-            .collect();
-        logged
-            .iter()
-            .rev()
-            .find_map(|rec| match &rec.event {
-                Event::WaitResolved { wait, signal: prev }
-                    if prev == &signal && user_waits.contains(wait) =>
-                {
-                    Some(wait.clone())
                 }
-                _ => None,
-            })
-            .ok_or(crate::ResolveError::NoSuchWait)
+                | Event::ToolAwaited {
+                    wait: Wait::User { id },
+                    ..
+                } => open.push((id.clone(), rec.seq)),
+                Event::WaitResolved { wait, signal: prev } => {
+                    if let Some(at) = open.iter().position(|(id, _)| id == wait) {
+                        let opening = open.remove(at);
+                        if prev == &signal {
+                            steered = Some(opening);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A stop closes a run's waits without resolving them.
+        let waits = fold(child, &log)?.waits;
+        let answered = !waits.iter().any(|wait| matches!(wait, Wait::User { .. }));
+        let target = if answered {
+            steered
+        } else {
+            open.into_iter().next()
+        };
+        let (wait, opened) = target.ok_or(crate::ResolveError::NoSuchWait)?;
+        Ok((wait, opened, answered))
     }
 
     /// Appends `ChildCompleted` to the parent at the parent's epoch. No claim.
@@ -243,22 +265,13 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 parent_state.state,
                 crate::State::Done | crate::State::Stopped | crate::State::Failed
             );
-            if let Some(known) = parent_state
-                .undelivered
-                .iter()
-                .chain(&parent_state.delivered)
-                .find(|have| have.child == state.id && have.end_seq == state.seq)
-            {
+            if let Some(known) = reported(&parent_state, &state.id, state.seq) {
                 if !terminal {
                     self.waker.wake(&parent, known).await;
                 }
                 return Ok(());
             }
-            let credited = parent_state
-                .children
-                .get(&state.id)
-                .map(|child| child.usage_credited)
-                .unwrap_or_default();
+            let credited = credited(&parent_state, &state.id);
             let completion = Completion {
                 child: state.id.clone(),
                 end_seq: state.seq,
@@ -345,7 +358,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 ));
             }
         };
-        let key = tool_key(&state.id, state.seq, id);
+        let key = tool_key(&state, id);
         let started = Event::ToolStarted {
             call: id.clone(),
             effect: Effect::Idempotent,
@@ -366,6 +379,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             .last()
             .map(|rec| rec.seq)
             .unwrap_or(Seq::new(0));
+        if fence.cancelled() {
+            return Ok(state);
+        }
         let (Started { child, spawned }, child_pin) = match start_child(
             &self.journal,
             &state.id,
@@ -400,7 +416,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             outcome,
             untrusted: child_pin.tainted,
         };
-        self.write_batch_step(state, fence, key, &[spawned, done])
+        // The child exists, so the parent records it even once the token fires.
+        self.write_batch_step(state, Fence::new(fence.epoch), key, &[spawned, done])
             .await
     }
 

@@ -4,11 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use crate::compact::COMPACT;
 use crate::{
-    CallId, ChildKey, Completion, Decision, EDGES, Effect, Epoch, Event, FinishReason,
-    HarnessError, Message, ParentRef, Pin, Recorded, Recovery, Resolution, Role, RunId, Seq,
-    Signal, State, StopReason, StoredCall, Tag, Timestamp, ToolCall, ToolOutcome, ToolTexts, Usage,
-    Verdict, Wait, WaitId,
+    CallId, Cancelled, ChildKey, Completion, Decision, EDGES, Effect, Epoch, Event, FinishReason,
+    HarnessError, IdemKey, Message, ParentRef, Pin, Recorded, Recovery, Resolution, Role, RunId,
+    Seq, Signal, State, StopReason, StoredCall, Tag, Timestamp, ToolCall, ToolOutcome, ToolTexts,
+    Usage, Verdict, Wait, WaitId,
 };
 
 pub type FoldError = HarnessError;
@@ -42,6 +43,12 @@ pub struct CallState {
     /// The waits that held this call, in the order they resolved.
     pub resolved: Vec<ResolvedWait>,
     pub started: Option<Effect>,
+    /// The key the call started under. A call lost in a crash keeps it for
+    /// its reruns, unless its effect is [`Effect::Once`] or a ruling changes
+    /// the arguments. Otherwise a wait the tool asks for ends it.
+    pub key: Option<IdemKey>,
+    /// An earlier run of the call was lost, so it may have taken effect.
+    pub lost: bool,
     pub outcome: Option<ToolOutcome>,
 }
 
@@ -136,6 +143,9 @@ pub struct RunState {
     /// Non-compact `HistoryEdited` events in the current turn.
     pub context_edits: u32,
     pub pending_user: Vec<String>,
+    /// Set when a token fired while an [`Effect::Once`] call ran. The run ends
+    /// `Cancelled` once no unknown outcome is open.
+    pub cancelled: Option<Cancelled>,
     /// The call a run from `run_call` makes. Such a run asks no model and
     /// ends when the call settles.
     pub stored: Option<StoredCall>,
@@ -174,6 +184,7 @@ impl RunState {
             before_run_done: false,
             context_edits: 0,
             pending_user: Vec::new(),
+            cancelled: None,
             stored: None,
         }
     }
@@ -253,7 +264,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             }
             s.history.splice(start..end, edit.insert.iter().cloned());
             s.usage = s.usage.add(&edit.usage);
-            if hook == "compact" {
+            if hook == COMPACT && edit.source.as_deref() == Some(COMPACT) {
                 let served = if s.compact_now {
                     s.turn
                 } else {
@@ -298,11 +309,8 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             finish,
             ..
         } => {
-            let mut seen = BTreeSet::new();
-            for call in &reply.tool_calls {
-                if call.id.as_str().is_empty() || !seen.insert(call.id.as_str()) {
-                    return Err(illegal());
-                }
+            if unusable_ids(&reply.tool_calls).is_some() {
+                return Err(illegal());
             }
             s.usage = s.usage.add(usage);
             s.pending_model = None;
@@ -376,9 +384,13 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             ..
         } => {
             let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
+            let ran = c.runs();
             c.decision = Some(decision.clone());
             c.tags = tags.clone();
             c.arguments = arguments.clone();
+            if c.runs() != ran {
+                c.key = None;
+            }
             match decision {
                 Decision::Deny { reason } => {
                     let reason = reason.clone();
@@ -400,8 +412,10 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 settle(&mut s)
             }
         }
-        Event::ToolStarted { call, effect, .. } => {
-            call_mut(&mut s.calls, call).ok_or_else(illegal)?.started = Some(*effect);
+        Event::ToolStarted { call, effect, key } => {
+            let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
+            c.started = Some(*effect);
+            c.key = Some(key.clone());
             State::Tools
         }
         Event::ToolDone {
@@ -415,21 +429,30 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             call_mut(&mut s.calls, call).ok_or_else(illegal)?.outcome = Some(outcome.clone());
             settle(&mut s)
         }
-        Event::ToolLost { call } => {
+        Event::ToolLost { call, cancelled } => {
+            if cancelled.is_some() {
+                s.cancelled = cancelled.clone();
+            }
             let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
+            c.lost = true;
             match c.started.take() {
                 Some(Effect::Read | Effect::Idempotent | Effect::Atomic) => c.decision = None,
-                Some(Effect::Once) | None => s.waits.push(Wait::UnknownOutcome {
-                    id: WaitId::new(format!("lost-{}", rec.seq)),
-                    call: call.clone(),
-                }),
+                Some(Effect::Once) | None => {
+                    c.key = None;
+                    s.waits.push(Wait::UnknownOutcome {
+                        id: WaitId::new(format!("lost-{}", rec.seq)),
+                        call: call.clone(),
+                    });
+                }
             }
             settle(&mut s)
         }
         Event::ToolAwaited { call, wait, tags } => {
             let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
-            if c.started.take().is_none() {
-                return Err(illegal());
+            let effect = c.started.take().ok_or_else(illegal)?;
+            // The run that asked did nothing yet, but a lost one may have.
+            if !c.lost || effect == Effect::Once {
+                c.key = None;
             }
             c.decision = Some(Decision::Await { wait: wait.clone() });
             c.tags = tags.clone();
@@ -590,11 +613,12 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     return Err(illegal());
                 }
             } else {
+                let usage_credited = credited(&s, child);
                 s.children.insert(
                     child.clone(),
                     ChildState {
                         key: key.clone(),
-                        usage_credited: Usage::default(),
+                        usage_credited,
                     },
                 );
             }
@@ -630,6 +654,16 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
     s.state = to;
     s.seq = rec.seq;
     Ok(s)
+}
+
+/// The usage `child` has billed to `s` so far, from the completions `s` holds.
+/// One may land before the child's `ChildSpawned`.
+pub(crate) fn credited(s: &RunState, child: &RunId) -> Usage {
+    s.undelivered
+        .iter()
+        .chain(&s.delivered)
+        .filter(|have| &have.child == child)
+        .fold(Usage::default(), |sum, have| sum.add(&have.usage))
 }
 
 fn note_completion(s: &mut RunState, from: State, completion: &Completion) -> State {
@@ -688,11 +722,24 @@ fn open_call(call: &ToolCall) -> CallState {
         arguments: None,
         resolved: Vec::new(),
         started: None,
+        key: None,
+        lost: false,
         outcome: call
             .invalid
             .clone()
             .map(|message| ToolOutcome::Failed { message }),
     }
+}
+
+/// The first empty or repeated call id in a reply, as an error message.
+pub(crate) fn unusable_ids(calls: &[ToolCall]) -> Option<String> {
+    let mut seen = BTreeSet::new();
+    calls.iter().find_map(|call| {
+        if call.id.as_str().is_empty() {
+            return Some(format!("empty tool call id: {}", call.name));
+        }
+        (!seen.insert(&call.id)).then(|| format!("repeated tool call id: {}", call.id))
+    })
 }
 
 fn call_mut<'a>(calls: &'a mut [CallState], id: &CallId) -> Option<&'a mut CallState> {
@@ -764,11 +811,15 @@ fn end_stored(s: &mut RunState, ran: bool) {
         .map(|m| m.content.clone());
 }
 
-/// Answers every call in the history and empties the batch.
+/// Answers every call in the history and empties the batch. A call that may
+/// have run never reads as skipped.
 fn close_batch(s: &mut RunState) {
     let defaults = ToolTexts::default();
     let texts = s.pin.as_ref().map_or(&defaults, |pin| &pin.texts);
-    for c in s.calls.drain(..) {
+    for mut c in s.calls.drain(..) {
+        if c.started.is_some() || c.lost {
+            c.outcome.get_or_insert(ToolOutcome::Unknown);
+        }
         let content = reply(&c, texts);
         s.history.push(Message {
             tool_call_id: Some(c.call.id),
@@ -839,9 +890,7 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{
-        ChildTask, ErrorClass, HistoryEdit, IdemKey, RequestRecord, RunInput, RunMeta, Signal,
-    };
+    use crate::{ChildTask, ErrorClass, HistoryEdit, RequestRecord, RunInput, RunMeta, Signal};
 
     #[rustfmt::skip]
     fn rec(seq: u64, event: Event) -> Recorded {
@@ -892,8 +941,8 @@ pub(crate) mod tests {
             (gate("c3", Decision::Allow), S::Tools),
             (start("c2", Effect::Once), S::Tools),
             (start("c3", Effect::Once), S::Tools),
-            (Event::ToolLost { call: c("c2") }, S::Tools),
-            (Event::ToolLost { call: c("c3") }, S::Suspended),
+            (Event::ToolLost { call: c("c2"), cancelled: None }, S::Tools),
+            (Event::ToolLost { call: c("c3"), cancelled: None }, S::Suspended),
             (Event::RunClaimed { epoch: Epoch::new(1) }, S::Suspended),
             (resolved("lost-22", Signal::expired()), S::Suspended),
             (resolved("lost-21", Signal::value("sent", None)), S::Compose),
@@ -1159,6 +1208,8 @@ pub(crate) mod tests {
             tags: Vec::new(),
             resolved: Vec::new(),
             started: Some(Effect::Read),
+            key: None,
+            lost: false,
             outcome: None,
         });
         assert!(!fold_one(state, &rec(1, event)).unwrap().tainted);
@@ -1844,6 +1895,8 @@ pub(crate) mod tests {
             tags: Vec::new(),
             resolved: Vec::new(),
             started: None,
+            key: None,
+            lost: false,
             outcome: None,
         };
         let suspended = |wait: Wait, with_call: bool| {
@@ -2103,6 +2156,8 @@ pub(crate) mod tests {
             tags: Vec::new(),
             resolved: Vec::new(),
             started: None,
+            key: None,
+            lost: false,
             outcome: None,
         });
         s.waits.push(wait.clone());
@@ -2163,6 +2218,8 @@ pub(crate) mod tests {
             tags: Vec::new(),
             resolved: Vec::new(),
             started: None,
+            key: None,
+            lost: false,
             outcome: None,
         });
         s.undelivered.push(Completion {
@@ -2226,6 +2283,8 @@ pub(crate) mod tests {
             tags: Vec::new(),
             resolved: Vec::new(),
             started: None,
+            key: None,
+            lost: false,
             outcome: Some(ToolOutcome::Ok {
                 content: "42".into(),
                 meta: None,

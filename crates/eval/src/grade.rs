@@ -173,7 +173,7 @@ impl Facts {
                         call.outcome = Some(outcome.clone());
                     }
                 }
-                Event::ToolLost { call } => {
+                Event::ToolLost { call, .. } => {
                     if let Some(call) = calls.get_mut(call) {
                         call.lost = true;
                     }

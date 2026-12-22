@@ -1014,7 +1014,7 @@ fn a_scripted_run_calls_the_tool_once_and_finishes() {
         &rec.event,
         Event::ToolStarted { call, key, .. }
             if call.as_str() == "c1"
-                && key == &tool_key(&input.run, Seq::new(rec.seq.as_u64() - 1), call)
+                && key.as_str() == format!("run-3:{}:c1", rec.seq.as_u64() - 1)
     )));
     assert!(state.history.iter().any(|message| message.content == "42"));
     assert_eq!(
@@ -5320,8 +5320,11 @@ impl Journal for Shared {
 }
 
 mod cancel;
+mod children;
 mod gate;
 mod host;
+mod ownership;
+mod rulings;
 mod source;
 mod stop;
 mod waits;

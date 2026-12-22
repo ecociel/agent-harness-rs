@@ -54,7 +54,7 @@ fn stuck(effect: Effect) -> ToolRegistry {
     held(effect, &Arc::new(AtomicBool::new(false)))
 }
 
-fn held(effect: Effect, release: &Arc<AtomicBool>) -> ToolRegistry {
+pub(super) fn held(effect: Effect, release: &Arc<AtomicBool>) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     let spec = ToolSpec {
         name: "stuck".into(),
@@ -261,7 +261,8 @@ fn stop_settles_the_calls_a_dead_worker_left_open_as_unknown() {
         log[log.len() - 4..],
         [
             Event::ToolLost {
-                call: CallId::new("c1")
+                call: CallId::new("c1"),
+                cancelled: None,
             },
             unknown("c2"),
             stopping.clone(),
@@ -272,7 +273,7 @@ fn stop_settles_the_calls_a_dead_worker_left_open_as_unknown() {
         (state.state, tool_replies(&state)),
         (
             State::Failed,
-            vec![("c1", "skipped"), ("c2", "outcome unknown")]
+            vec![("c1", "outcome unknown"), ("c2", "outcome unknown")]
         )
     );
     let again = ready(worker.stop(&batch.run, StopReason::Failed, Some(detail))).unwrap();
@@ -295,7 +296,8 @@ fn stop_settles_the_calls_a_dead_worker_left_open_as_unknown() {
         log[log.len() - 3..],
         [
             Event::ToolLost {
-                call: CallId::new("c1")
+                call: CallId::new("c1"),
+                cancelled: None,
             },
             stopping,
             ended,

@@ -1,5 +1,7 @@
 //! Journal writes: redact, check legality, append, and emit to sinks.
 
+use std::hash::{BuildHasher, RandomState};
+
 use super::*;
 
 impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
@@ -180,7 +182,8 @@ pub(super) struct Fence<'a> {
 }
 
 impl<'a> Fence<'a> {
-    /// An operator command or the cancel bookkeeping. No token stops it.
+    /// A write no token stops: an operator command, the stop a token or a
+    /// redaction failure causes, or the record of a started child.
     pub(super) fn new(epoch: Epoch) -> Self {
         Self {
             epoch,
@@ -200,7 +203,7 @@ impl<'a> Fence<'a> {
         self.cancel
     }
 
-    fn cancelled(&self) -> bool {
+    pub(super) fn cancelled(&self) -> bool {
         self.cancel.is_some_and(CancelToken::is_cancelled)
     }
 
@@ -342,8 +345,18 @@ pub(super) fn step_key(run: &RunId, epoch: Epoch, seq: Seq, kind: EventKind) -> 
     ))
 }
 
-/// A host stop's key, apart from the driver's keys so a worker still driving
-/// the run gets a conflict and folds the stop.
+/// A claim's key, with a random nonce. Two workers that read the same journal
+/// claim the same epoch at the same seq. Under one key the journal would take
+/// the second claim for a retry of the first, and both would drive the run.
+pub(super) fn claim_key(run: &RunId, epoch: Epoch, seq: Seq) -> IdemKey {
+    let step = step_key(run, epoch, seq, EventKind::RunClaimed);
+    let nonce = RandomState::new().hash_one(());
+    IdemKey::new(format!("{step}:{nonce:016x}"))
+}
+
+/// A stop's key, for a host's and a fired token's alike. It differs from the
+/// driver's keys, so a worker still driving the run gets a conflict and folds
+/// the stop.
 pub(super) fn stop_key(run: &RunId, seq: Seq) -> IdemKey {
     IdemKey::new(format!("{run}:stop:{}", seq.as_u64()))
 }

@@ -1401,7 +1401,14 @@ pub fn format_event_params(event: &Event) -> Vec<Param> {
             Param::raw("outcome", format_outcome_scrubbed(outcome)),
             Param::raw("untrusted", untrusted),
         ],
-        Event::ToolLost { call } => vec![Param::raw("call", call)],
+        Event::ToolLost { call, cancelled } => {
+            let mut params = vec![Param::raw("call", call)];
+            if let Some(cancelled) = cancelled {
+                let detail = cancelled.detail.as_deref().unwrap_or_default();
+                params.push(Param::quoted("cancelled", detail));
+            }
+            params
+        }
         Event::ToolAwaited { call, wait, tags } => {
             let mut params = vec![
                 Param::raw("call", call),

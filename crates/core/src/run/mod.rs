@@ -1,9 +1,19 @@
 //! The runner reads the journal, folds it, and performs what `next` decides.
-//! It claims a higher epoch, and every append uses that epoch and a key of
-//! run, claim epoch, expected seq, and event kind. `Sleep` awaits [`Clock`]. `Park`
-//! returns [`Outcome::Parked`] unless a timer wait is due, in which case the
-//! runner records `WaitResolved`. `signal` appends with a stable key.
-//! `ToolStarted` is journaled before the tool runs.
+//! `Sleep` awaits [`Clock`], and the drive then takes that time as passed
+//! whatever the clock reads. `Park` returns [`Outcome::Parked`] unless a
+//! timer wait is due, in which case the runner records `WaitResolved`. A
+//! drive does that once for each call, so a call that keeps asking for a due
+//! timer parks and reruns at the host's pace. `signal` appends with a stable
+//! key. `ToolStarted` is journaled before the tool runs.
+//!
+//! The epoch the journal stores is always the one `fold` gives, and only
+//! `RunClaimed` raises it. A drive claims at most once, before its first
+//! step, and appends each step at the epoch it claimed, under a key of run,
+//! epoch, expected seq, and event kind. It needs no claim for `RunStarted`
+//! or for a due timer's `WaitResolved`, which every worker would write the
+//! same at that seq. A drive that folds another worker's claim returns
+//! [`crate::HarnessError::Fenced`], or `Done` or `Parked` when the run has
+//! already ended or parked.
 //!
 //! The runner asks its [`ToolSource`] for the tools to advertise before each
 //! model call, and resolves a call's tool by name when it gates the call and
@@ -25,7 +35,8 @@
 //! step and races the model call, tool calls, compaction and retry sleeps
 //! against it. Once it fires, step writes are refused, and the runner
 //! appends only the stop that `cancel_batch` derives from the folded state,
-//! at the run's epoch, so a takeover worker's claim fences it.
+//! at the drive's epoch, so a takeover worker's claim fences it. A spawn
+//! that started its child in this drive is recorded before that stop.
 //!
 //! `start_background` is a runner builtin. When the pin lists it, the model
 //! sees its spec. The runner starts the child, then appends `ChildSpawned`
@@ -39,10 +50,11 @@
 //!
 //! A `Conflict` folds the records that won the seq, then retries the same
 //! events and idem key when each one is still legal. An event that is no
-//! longer legal is returned as `Conflict`, and the loop reloads. A claim
-//! conflict reloads. A child that ends, or parks on an approval or unknown
-//! outcome, appends `ChildCompleted` to its parent at the parent's epoch,
-//! with no claim.
+//! longer legal is returned as `Conflict`, and the loop goes on from the
+//! folded state. A claim is no longer legal once another worker has claimed
+//! that epoch. A child that ends, or parks on an approval or unknown outcome,
+//! appends `ChildCompleted` to its parent at the parent's epoch, with no
+//! claim.
 //!
 //! With a delta sink set, text a provider streams passes through the guard's
 //! [`crate::TextStream`] to the sink while the call runs.
@@ -55,6 +67,8 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use crate::compact::COMPACT;
+use crate::fold::unusable_ids;
 use crate::lineage::{ChildLimits, ChildPin, narrow_pin};
 use crate::scrub::{self, Engine, NoopEngine};
 use crate::tool::{Effect, Risk, ToolSpec};
@@ -71,8 +85,9 @@ use crate::{
 /// Builtin that starts a durable child. Enabled when `Pin.tools` has this key.
 pub const START_BACKGROUND: &str = "start_background";
 
-/// Time for `Sleep`. The future is ready immediately for a test clock.
-/// `Park` does not call this.
+/// Time for `Sleep`. The future is ready immediately for a test clock. Once
+/// it is ready, the drive goes on as if `now` were at least `until`. `Park`
+/// does not call this.
 pub trait Clock: Send + Sync {
     fn now(&self) -> Timestamp;
     fn sleep_until(&self, until: Timestamp) -> impl Future<Output = ()> + Send;
@@ -90,6 +105,8 @@ pub struct Input {
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     Done(RunState),
+    /// The run waits. A timer wait may be due already, when its call has used
+    /// up an earlier timer in the same drive. Drive the run again to expire it.
     Parked(RunState),
     Budget(RunState),
 }
@@ -224,7 +241,9 @@ impl<J, M, C, W, G> Agent<J, M, C, W, G> {
 }
 
 impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
-    /// Runs until the run ends or parks, or until `cancel` fires.
+    /// Runs until the run ends or parks, or until `cancel` fires. Returns
+    /// [`crate::HarnessError::Fenced`] when another worker claims the run
+    /// during this call, unless the run has already ended or parked.
     pub async fn run(
         &mut self,
         input: &Input,
@@ -272,48 +291,50 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         cancel: &CancelToken,
     ) -> Result<Outcome, crate::HarnessError> {
         let mut state = self.load(run).await?;
-        let mut epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
+        // The epoch this drive writes at. Only its own claim raises it, so a
+        // different epoch in `state` is another worker's claim.
+        let mut epoch = state.epoch;
+        let mut claimed = false;
+        let mut slept = Timestamp::new(0);
+        let mut expired = Vec::new();
         for _ in 0..max_steps {
             if cancel.is_cancelled() {
                 return self
                     .stop_cancelled(state, epoch, start, cancel.detail())
                     .await;
             }
-            if state.epoch > epoch {
-                epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
-            }
-            let fence = Fence::step(epoch, cancel);
-            let now = self.clock.now();
+            let now = self.clock.now().max(slept);
             let step = next(&state, now);
-            let claim = Event::RunClaimed { epoch };
-            let needs_claim = state.epoch < epoch
+            if state.epoch != epoch && !matches!(step, Step::End | Step::Park) {
+                return Err(crate::HarnessError::Fenced(state.epoch));
+            }
+            let next_epoch = Epoch::new(epoch.as_u64().saturating_add(1));
+            let claim = Event::RunClaimed { epoch: next_epoch };
+            if !claimed
                 && legal(state.state, &claim)
-                && !matches!(&step, Step::Park | Step::Sleep { .. });
-            if needs_claim {
-                match self.record_step(state, fence, claim).await {
+                && !matches!(step, Step::Park | Step::Sleep { .. })
+            {
+                let fence = Fence::step(next_epoch, cancel);
+                let key = claim_key(&state.id, next_epoch, state.seq);
+                match self.write_step(state, fence, key, claim).await {
                     Ok(next_state) => {
                         state = next_state;
-                        continue;
+                        epoch = next_epoch;
+                        claimed = true;
                     }
-                    Err(WriteError::Conflict(s, _)) => {
-                        state = *s;
-                        epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
-                        continue;
-                    }
-                    Err(WriteError::Cancelled(s)) => {
-                        state = *s;
-                        continue;
-                    }
+                    Err(WriteError::Conflict(s, _) | WriteError::Cancelled(s)) => state = *s,
                     Err(err) => return Err(err.into_harness()),
                 }
+                continue;
             }
+            let fence = Fence::step(epoch, cancel);
             match step {
                 Step::End => {
                     self.complete_parent(&state, false).await?;
                     return Ok(Outcome::Done(state));
                 }
                 Step::Park => {
-                    if let Some(wait) = due_timer(&state, now) {
+                    if let Some((wait, call)) = due_timer(&state, now, &expired) {
                         let key = wait_key(&state.id, state.seq, &wait);
                         let event = Event::WaitResolved {
                             wait,
@@ -322,6 +343,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                         match self.write_step(state, fence, key, event).await {
                             Ok(next_state) => {
                                 state = next_state;
+                                expired.push(call);
                                 continue;
                             }
                             Err(WriteError::Conflict(s, _) | WriteError::Cancelled(s)) => {
@@ -351,6 +373,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                         .await
                         .is_some()
                     {
+                        slept = until;
                         let after = state.seq;
                         state = self.catch_up(state, after).await?;
                     }
@@ -408,8 +431,11 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             Step::Execute { calls } => self.execute(state, fence, &calls).await,
             Step::LoseTools { calls } => {
                 let call = required(&calls).map_err(WriteError::Other)?;
-                self.record_step(state, fence, Event::ToolLost { call })
-                    .await
+                let lost = Event::ToolLost {
+                    call,
+                    cancelled: None,
+                };
+                self.record_step(state, fence, lost).await
             }
             Step::Verify { output } => {
                 let event = self.hooks.check_output(&state, &output).await.unwrap_or(
@@ -425,10 +451,11 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 self.record_step(state, fence, event).await
             }
             Step::Limit { reason } => {
+                let detail = state.cancelled.as_ref().and_then(|c| c.detail.clone());
                 let event = Event::RunStopping {
                     reason,
                     hook: None,
-                    detail: None,
+                    detail,
                 };
                 self.record_step(state, fence, event).await
             }
@@ -529,17 +556,29 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             return Ok(state);
         };
         ctx.deltas.close();
-        let event = match result {
+        let result = match result {
             Ok(response) => {
                 let mut reply = response.message();
                 self.hooks.after_model(&state, &mut reply).await;
-                Event::ModelDone {
-                    turn,
-                    reply,
-                    usage: response.usage,
-                    finish: response.finish,
+                match unusable_ids(&reply.tool_calls) {
+                    None => Ok(Event::ModelDone {
+                        turn,
+                        reply,
+                        usage: response.usage,
+                        finish: response.finish,
+                    }),
+                    Some(message) => Err(crate::ModelError {
+                        class: ErrorClass::Invalid,
+                        retry_after: None,
+                        usage: response.usage,
+                        message,
+                    }),
                 }
             }
+            Err(err) => Err(err),
+        };
+        let event = match result {
+            Ok(done) => done,
             Err(err) => self
                 .hooks
                 .recover(&state, &err)
@@ -576,6 +615,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             .as_ref()
             .and_then(|pin| pin.max_model_attempts)
             .unwrap_or(3);
+        let fallbacks = state.pin.as_ref().map_or(0, |p| p.fallback_models.len());
+        let max_calls = max_attempts.saturating_add(u32::try_from(fallbacks).unwrap_or(u32::MAX));
         let mut billed = Usage::default();
         let mut attempts = 0u32;
         let mut model_override = state.model_override.clone();
@@ -619,12 +660,12 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                                 }
                             }
                         }
-                        Recovery::Fallback { model, at } => {
+                        Recovery::Fallback { model, at } if attempts < max_calls => {
                             plan.request.model = model.clone();
                             model_override = Some(model);
                             fallback_index = at;
                         }
-                        Recovery::Retry { .. } | Recovery::GiveUp => {
+                        Recovery::Retry { .. } | Recovery::Fallback { .. } | Recovery::GiveUp => {
                             let detail = format!("compaction failed: {err}");
                             return self.fail_compact(state, fence, billed, detail).await;
                         }
@@ -637,7 +678,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             from: plan.from,
             to: plan.to,
             insert,
-            source: Some("compact".into()),
+            source: Some(COMPACT.into()),
             usage: response.usage,
         };
         let key = compact_key(&state.id, target_turn);
@@ -646,7 +687,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             fence,
             key,
             Event::HistoryEdited {
-                hook: "compact".into(),
+                hook: COMPACT.into(),
                 edit,
             },
         )
@@ -698,7 +739,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 from: 0,
                 to: 0,
                 insert: Vec::new(),
-                source: Some("compact".into()),
+                source: Some(COMPACT.into()),
                 usage,
             },
         };
@@ -771,9 +812,16 @@ fn compact_retryable(class: ErrorClass) -> bool {
     )
 }
 
-fn due_timer(state: &RunState, now: Timestamp) -> Option<WaitId> {
+/// A call and its turn. A provider may use an id again in a later turn.
+type TurnCall = (u32, CallId);
+
+/// A due timer of a call not in `expired`, and that call.
+fn due_timer(state: &RunState, now: Timestamp, expired: &[TurnCall]) -> Option<(WaitId, TurnCall)> {
     state.waits.iter().find_map(|wait| match wait {
-        Wait::Timer { id, until, .. } if *until <= now => Some(id.clone()),
+        Wait::Timer { id, until, call } if *until <= now => {
+            let call = (state.turn, call.clone());
+            (!expired.contains(&call)).then(|| (id.clone(), call))
+        }
         _ => None,
     })
 }
@@ -832,7 +880,9 @@ mod write;
 use children::{background_enabled, background_spec};
 pub use control::resolve;
 use tools::{required, tool_key};
-use write::{Fence, WriteError, compact_key, emit, fold_events, step_key, stop_key, wait_key};
+use write::{
+    Fence, WriteError, claim_key, compact_key, emit, fold_events, step_key, stop_key, wait_key,
+};
 
 #[cfg(test)]
 mod tests;

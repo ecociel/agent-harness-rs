@@ -1074,7 +1074,7 @@ fn require_approval_by_risk_allows_reads_parks_writes_and_handles_rejection_and_
             1,
             0,
             &[Wait::Approval {
-                id: WaitId::new("approve-c2"),
+                id: WaitId::new("approve-2-c2"),
                 call: CallId::new("c2"),
             }][..],
         )
@@ -1082,7 +1082,7 @@ fn require_approval_by_risk_allows_reads_parks_writes_and_handles_rejection_and_
 
     let done = ready(reject_worker.signal(
         &reject_input.run,
-        &WaitId::new("approve-c2"),
+        &WaitId::new("approve-2-c2"),
         Signal::rejected("not authorized", Some("ops".into())),
         &CancelToken::new(),
     ))
@@ -1117,7 +1117,7 @@ fn require_approval_by_risk_allows_reads_parks_writes_and_handles_rejection_and_
             tags,
             ..
         } if call.as_str() == "c2"
-            && id.as_str() == "approve-c2"
+            && id.as_str() == "approve-2-c2"
             && hook == "require_approval"
             && tags == &[Tag {
                 key: "policy".into(),
@@ -1151,10 +1151,10 @@ fn require_approval_by_risk_allows_reads_parks_writes_and_handles_rejection_and_
     else {
         panic!("write call did not park for approval");
     };
-    assert_eq!(parked.waits[0].id(), &WaitId::new("approve-c3"));
+    assert_eq!(parked.waits[0].id(), &WaitId::new("approve-1-c3"));
     let granted = ready(approve_worker.signal(
         &approve_input.run,
-        &WaitId::new("approve-c3"),
+        &WaitId::new("approve-1-c3"),
         Signal::approved(Some("ops".into())),
         &CancelToken::new(),
     ))
@@ -1168,4 +1168,151 @@ fn require_approval_by_risk_allows_reads_parks_writes_and_handles_rejection_and_
         ),
         (State::Done, Some(StopReason::Completed), 1, Some("written"))
     );
+}
+
+/// Two turns ask for `pay` under one call id, as a server that numbers calls
+/// per reply does. The host delivers the approval of the first twice.
+#[test]
+fn a_redelivered_approval_does_not_approve_a_later_call_that_reuses_its_id() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut tools = ToolRegistry::new();
+    tools
+        .add(Box::new(named("pay", Risk::Write, false, &hits)))
+        .unwrap();
+    let mut hooks = HookList::new();
+    hooks.push("require_approval", RequireApproval::all());
+    let mut worker = agent(
+        vec![
+            Ok(call_with("call_0", "pay", serde_json::json!({"chf": 5}))),
+            Ok(call_with("call_0", "pay", serde_json::json!({"chf": 9}))),
+            Ok(text("done")),
+        ],
+        tools,
+        hooks,
+    );
+    let input = input("approve-twice");
+    let Outcome::Parked(first) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
+        panic!("the first pay did not park");
+    };
+    let click = |worker: &mut TestAgent| {
+        ready(worker.signal(
+            &input.run,
+            first.waits[0].id(),
+            Signal::approved(Some("ada".into())),
+            &CancelToken::new(),
+        ))
+        .unwrap()
+    };
+    let second = click(&mut worker);
+    assert_eq!(
+        (second.state, hits.load(Ordering::Relaxed)),
+        (State::Suspended, 1)
+    );
+    let again = click(&mut worker);
+    assert_eq!(
+        (&again.waits, hits.load(Ordering::Relaxed)),
+        (&second.waits, 1)
+    );
+
+    let done = ready(worker.signal(
+        &input.run,
+        second.waits[0].id(),
+        Signal::approved(None),
+        &CancelToken::new(),
+    ))
+    .unwrap();
+    assert_eq!((done.state, hits.load(Ordering::Relaxed)), (State::Done, 2));
+}
+
+/// Answers every failure with the backup model, up to 20 times.
+struct ToBackup(AtomicUsize);
+
+impl Hooks for ToBackup {
+    fn recover<'a>(
+        &'a self,
+        _: &'a RunState,
+        _: &'a ModelError,
+    ) -> HookFuture<'a, Option<Recovery>> {
+        let more = self.0.fetch_add(1, Ordering::Relaxed) < 20;
+        hook_ready(more.then(|| Recovery::Fallback {
+            model: "backup".into(),
+            at: Some(0),
+        }))
+    }
+}
+
+#[test]
+fn a_hook_that_always_falls_back_cannot_keep_a_compaction_going() {
+    for (fallbacks, calls) in [(0, 2), (1, 3)] {
+        let mut input = long_chat(&format!("compact-fallback-{fallbacks}"), 8);
+        input.pin.max_model_attempts = Some(2);
+        input.pin.fallback_models = vec!["backup".into(); fallbacks];
+        let down = || ModelError {
+            usage: Usage {
+                input: 10,
+                ..Usage::default()
+            },
+            ..fail(ErrorClass::Transient, None)
+        };
+        let summaries = Arc::new(ScriptedProvider::new(
+            (0..30).map(|_| Err(down())).collect(),
+        ));
+        let mut hooks = HookList::new();
+        hooks.push("backup", ToBackup(AtomicUsize::new(0)));
+        let mut worker = agent(vec![Ok(text("never"))], ToolRegistry::new(), hooks)
+            .with_compactor(SlidingCompactor::new(Summaries(summaries.clone())));
+        let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
+            panic!("a compaction that never works did not end the run");
+        };
+        assert_eq!(
+            (
+                state.stop,
+                summaries.requests().len(),
+                state.usage.total(),
+                worker.model().remaining()
+            ),
+            (Some(StopReason::Failed), calls, 10 * calls as u64, 1),
+            "{fallbacks} fallback models"
+        );
+    }
+}
+
+/// A provider the test can still read once a compactor owns it.
+struct Summaries(Arc<ScriptedProvider>);
+
+impl ModelProvider for Summaries {
+    fn complete(
+        &self,
+        ctx: &ModelContext,
+        req: Request,
+    ) -> impl Future<Output = Result<Response, ModelError>> + Send {
+        self.0.complete(ctx, req)
+    }
+}
+
+#[test]
+fn context_length_compacts_whenever_the_compactor_has_a_plan() {
+    for (keep, stop, detail) in [
+        (2, StopReason::Completed, None),
+        (
+            6,
+            StopReason::Failed,
+            Some("context too long: nothing to compact"),
+        ),
+    ] {
+        let mut input = long_chat(&format!("ctx-keep-{keep}"), u64::MAX);
+        input.input.messages.truncate(6);
+        let replies = vec![Err(fail(ErrorClass::ContextLength, None)), Ok(text("fits"))];
+        let mut worker = agent(replies, ToolRegistry::new(), HookList::new()).with_compactor(
+            SlidingCompactor::new(ScriptedProvider::new(vec![Ok(text("gist"))])).with_keep(keep),
+        );
+        let Outcome::Done(state) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
+            panic!("keep {keep} did not finish");
+        };
+        assert_eq!(
+            (state.stop, state.stop_detail.as_deref()),
+            (Some(stop), detail),
+            "keep {keep}"
+        );
+    }
 }

@@ -752,8 +752,8 @@ mod tests {
     use std::time::Duration;
 
     use ecociel_agent_harness::{
-        CallId, ChildKey, ChildTask, Completion, Decision, Effect, Epoch, ErrorClass, Event,
-        FinishReason, HistoryEdit, IdemKey, Message, Params, ParentRef, Recovery, Request,
+        CallId, Cancelled, ChildKey, ChildTask, Completion, Decision, Effect, Epoch, ErrorClass,
+        Event, FinishReason, HistoryEdit, IdemKey, Message, Params, ParentRef, Recovery, Request,
         RequestHash, RequestRecord, Resolution, Role, RunId, RunInput, Seq, Signal, Splice, State,
         Step, StopReason, StoredCall, Tag, Timestamp, ToolCall, ToolOutcome, Usage, Verdict, Wait,
         WaitId,
@@ -1136,6 +1136,9 @@ mod tests {
             },
             Event::ToolLost {
                 call: CallId::new("c1"),
+                cancelled: Some(Cancelled {
+                    detail: Some("stop\npressed".into()),
+                }),
             },
             Event::ToolAwaited {
                 call: CallId::new("c1"),

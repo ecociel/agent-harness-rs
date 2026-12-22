@@ -163,7 +163,7 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Tools, E::ToolStarted, &[S::Tools]),
     (S::Tools, E::ToolDone, &[S::Tools, S::Gate, S::Compose, S::Suspended]),
     (S::Tools, E::ToolLost, &[S::Tools, S::Gate, S::Compose, S::Suspended]),
-    (S::Tools, E::ToolAwaited, &[S::Tools, S::Suspended]),
+    (S::Tools, E::ToolAwaited, &[S::Tools, S::Compose, S::Suspended]),
     (S::Tools, E::ChildSpawned, &[S::Tools]),
     (S::Tools, E::ChildCompleted, &[S::Tools]),
     (S::Tools, E::ChildSteered, &[S::Tools]),
