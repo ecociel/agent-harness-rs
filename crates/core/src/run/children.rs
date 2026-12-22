@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::*;
+use crate::fold::credited;
 use crate::lineage::reported;
 
 impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
@@ -250,11 +251,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 }
                 return Ok(());
             }
-            let credited = parent_state
-                .children
-                .get(&state.id)
-                .map(|child| child.usage_credited)
-                .unwrap_or_default();
+            let credited = credited(&parent_state, &state.id);
             let completion = Completion {
                 child: state.id.clone(),
                 end_seq: state.seq,

@@ -590,11 +590,12 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     return Err(illegal());
                 }
             } else {
+                let usage_credited = credited(&s, child);
                 s.children.insert(
                     child.clone(),
                     ChildState {
                         key: key.clone(),
-                        usage_credited: Usage::default(),
+                        usage_credited,
                     },
                 );
             }
@@ -630,6 +631,16 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
     s.state = to;
     s.seq = rec.seq;
     Ok(s)
+}
+
+/// The usage `child` has billed to `s` so far, from the completions `s` holds.
+/// One may land before the child's `ChildSpawned`.
+pub(crate) fn credited(s: &RunState, child: &RunId) -> Usage {
+    s.undelivered
+        .iter()
+        .chain(&s.delivered)
+        .filter(|have| &have.child == child)
+        .fold(Usage::default(), |sum, have| sum.add(&have.usage))
 }
 
 fn note_completion(s: &mut RunState, from: State, completion: &Completion) -> State {
