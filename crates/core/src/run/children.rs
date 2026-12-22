@@ -347,7 +347,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 ));
             }
         };
-        let key = tool_key(&state.id, state.seq, id);
+        let key = tool_key(&state, id);
         let started = Event::ToolStarted {
             call: id.clone(),
             effect: Effect::Idempotent,

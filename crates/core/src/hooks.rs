@@ -724,6 +724,7 @@ mod tests {
             tags: Vec::new(),
             resolved: Vec::new(),
             started: None,
+            key: None,
             outcome: None,
         }];
         assert_eq!(
@@ -852,6 +853,7 @@ mod tests {
                 signal: crate::Signal::approved(None),
             }],
             started: None,
+            key: None,
             outcome: None,
         }];
         let mut granted = HookList::new();

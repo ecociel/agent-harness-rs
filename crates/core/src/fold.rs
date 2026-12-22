@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use crate::{
     CallId, Cancelled, ChildKey, Completion, Decision, EDGES, Effect, Epoch, Event, FinishReason,
-    HarnessError, Message, ParentRef, Pin, Recorded, Recovery, Resolution, Role, RunId, Seq,
-    Signal, State, StopReason, StoredCall, Tag, Timestamp, ToolCall, ToolOutcome, ToolTexts, Usage,
-    Verdict, Wait, WaitId,
+    HarnessError, IdemKey, Message, ParentRef, Pin, Recorded, Recovery, Resolution, Role, RunId,
+    Seq, Signal, State, StopReason, StoredCall, Tag, Timestamp, ToolCall, ToolOutcome, ToolTexts,
+    Usage, Verdict, Wait, WaitId,
 };
 
 pub type FoldError = HarnessError;
@@ -42,6 +42,10 @@ pub struct CallState {
     /// The waits that held this call, in the order they resolved.
     pub resolved: Vec<ResolvedWait>,
     pub started: Option<Effect>,
+    /// The key the call started under. A call lost in a crash keeps it for
+    /// its rerun, unless its effect is [`Effect::Once`]. A wait the tool asks
+    /// for, or a ruling that changes the arguments, ends it.
+    pub key: Option<IdemKey>,
     pub outcome: Option<ToolOutcome>,
 }
 
@@ -377,9 +381,14 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             ..
         } => {
             let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
+            let ran = c.runs();
             c.decision = Some(decision.clone());
             c.tags = tags.clone();
             c.arguments = arguments.clone();
+            // A key names one effect, so other arguments need another key.
+            if c.runs() != ran {
+                c.key = None;
+            }
             match decision {
                 Decision::Deny { reason } => {
                     let reason = reason.clone();
@@ -401,8 +410,10 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 settle(&mut s)
             }
         }
-        Event::ToolStarted { call, effect, .. } => {
-            call_mut(&mut s.calls, call).ok_or_else(illegal)?.started = Some(*effect);
+        Event::ToolStarted { call, effect, key } => {
+            let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
+            c.started = Some(*effect);
+            c.key = Some(key.clone());
             State::Tools
         }
         Event::ToolDone {
@@ -423,10 +434,13 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
             match c.started.take() {
                 Some(Effect::Read | Effect::Idempotent | Effect::Atomic) => c.decision = None,
-                Some(Effect::Once) | None => s.waits.push(Wait::UnknownOutcome {
-                    id: WaitId::new(format!("lost-{}", rec.seq)),
-                    call: call.clone(),
-                }),
+                Some(Effect::Once) | None => {
+                    c.key = None;
+                    s.waits.push(Wait::UnknownOutcome {
+                        id: WaitId::new(format!("lost-{}", rec.seq)),
+                        call: call.clone(),
+                    });
+                }
             }
             settle(&mut s)
         }
@@ -435,6 +449,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             if c.started.take().is_none() {
                 return Err(illegal());
             }
+            c.key = None;
             c.decision = Some(Decision::Await { wait: wait.clone() });
             c.tags = tags.clone();
             open_wait(&mut s, wait);
@@ -703,6 +718,7 @@ fn open_call(call: &ToolCall) -> CallState {
         arguments: None,
         resolved: Vec::new(),
         started: None,
+        key: None,
         outcome: call
             .invalid
             .clone()
@@ -866,9 +882,7 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{
-        ChildTask, ErrorClass, HistoryEdit, IdemKey, RequestRecord, RunInput, RunMeta, Signal,
-    };
+    use crate::{ChildTask, ErrorClass, HistoryEdit, RequestRecord, RunInput, RunMeta, Signal};
 
     #[rustfmt::skip]
     fn rec(seq: u64, event: Event) -> Recorded {
@@ -1186,6 +1200,7 @@ pub(crate) mod tests {
             tags: Vec::new(),
             resolved: Vec::new(),
             started: Some(Effect::Read),
+            key: None,
             outcome: None,
         });
         assert!(!fold_one(state, &rec(1, event)).unwrap().tainted);
@@ -1871,6 +1886,7 @@ pub(crate) mod tests {
             tags: Vec::new(),
             resolved: Vec::new(),
             started: None,
+            key: None,
             outcome: None,
         };
         let suspended = |wait: Wait, with_call: bool| {
@@ -2130,6 +2146,7 @@ pub(crate) mod tests {
             tags: Vec::new(),
             resolved: Vec::new(),
             started: None,
+            key: None,
             outcome: None,
         });
         s.waits.push(wait.clone());
@@ -2190,6 +2207,7 @@ pub(crate) mod tests {
             tags: Vec::new(),
             resolved: Vec::new(),
             started: None,
+            key: None,
             outcome: None,
         });
         s.undelivered.push(Completion {
@@ -2253,6 +2271,7 @@ pub(crate) mod tests {
             tags: Vec::new(),
             resolved: Vec::new(),
             started: None,
+            key: None,
             outcome: Some(ToolOutcome::Ok {
                 content: "42".into(),
                 meta: None,

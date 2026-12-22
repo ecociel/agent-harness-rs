@@ -223,7 +223,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         let batch = self.collect_read_batch(&state, fence, first, rest).await?;
         let keys: Vec<IdemKey> = batch
             .iter()
-            .map(|(c, _)| tool_key(&state.id, state.seq, &c.call.id))
+            .map(|(c, _)| tool_key(&state, &c.call.id))
             .collect();
         let started: Vec<Event> = batch
             .iter()
@@ -285,7 +285,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         fence: Fence<'_>,
         (c, tool): Ready,
     ) -> Result<RunState, WriteError> {
-        let key = tool_key(&state.id, state.seq, &c.call.id);
+        let key = tool_key(&state, &c.call.id);
         let started = Event::ToolStarted {
             call: c.call.id.clone(),
             effect: tool.spec().effect,
@@ -494,8 +494,12 @@ pub(super) fn required(calls: &[CallId]) -> Result<CallId, crate::HarnessError> 
         .ok_or_else(|| crate::HarnessError::Unavailable("step had no call".into()))
 }
 
-pub(super) fn tool_key(run: &RunId, seq: Seq, call: &CallId) -> IdemKey {
-    IdemKey::new(format!("{run}:{}:{call}", seq.as_u64()))
+/// The key `call` starts under: the one it kept from a run lost in a crash,
+/// else a new one.
+pub(super) fn tool_key(state: &RunState, call: &CallId) -> IdemKey {
+    let lost = state.calls.iter().find(|c| &c.call.id == call);
+    lost.and_then(|c| c.key.clone())
+        .unwrap_or_else(|| IdemKey::new(format!("{}:{}:{call}", state.id, state.seq.as_u64())))
 }
 
 pub(super) enum GateNow {
