@@ -438,6 +438,8 @@ mod tests {
         let cases = [
             (&human, "ask gate approve start ok", true, ok),
             (&human, "ask start ok", false, bad),
+            (&human, "ask gate approve start ok ask start ok", false, bad),
+            (&human, "ask start ok ask gate approve start ok", false, bad),
             (&human, "ask proposed", true, ok),
             (&human, "ask gate expired start ok", false, bad),
             (&human, "ask gate start approve", false, bad),
