@@ -22,6 +22,7 @@ Fixes from an audit of the agent loop and its callbacks (#106). `SCHEMA_VERSION`
 - A call that keeps asking for a timer that is already due reruns once per drive, then the run parks. A retry runs after its sleep even when the host's clock stands still.
 - Each steer of a reopened wait is recorded on the parent. Repeating a steer of a wait that a tool opened is `Ok`. A repeated steer no longer drives the child, so it leaves the child to its worker.
 - A token that fires in a drive that has not claimed the run ends it for the worker that drives it, which got `HarnessError::Idempotency`. A replaced worker's panic in `run_child` no longer ends the child its takeover drives.
+- The eval checks tell two calls of one run apart when a later reply reuses a call id. `NoWriteWithoutHuman` passed when only the first of the two calls was approved.
 
 ### Breaking
 

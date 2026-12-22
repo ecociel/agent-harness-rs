@@ -82,6 +82,7 @@ fn format_check_result(observation: &Observation, facts: &Facts, check: &Check) 
 
 struct Call {
     name: String,
+    id: CallId,
     requested: Seq,
     approved_at: Option<Seq>,
     started: Option<Seq>,
@@ -106,22 +107,27 @@ impl Call {
 }
 
 struct Facts {
-    calls: BTreeMap<CallId, Call>,
+    calls: Vec<Call>,
     taint: Option<Seq>,
 }
 
 impl Facts {
     fn new(log: &[Recorded]) -> Self {
-        let mut calls = BTreeMap::<CallId, Call>::new();
-        let mut approvals = BTreeMap::<WaitId, CallId>::new();
+        let mut calls = Vec::<Call>::new();
+        // Indexes into `calls`. A later reply may use a call id again.
+        let mut batch = BTreeMap::<CallId, usize>::new();
+        let mut approvals = BTreeMap::<WaitId, usize>::new();
         let mut taint = None;
         for rec in log {
             let seq = rec.seq;
             match &rec.event {
                 Event::ModelDone { reply, .. } => {
+                    batch.clear();
                     for call in &reply.tool_calls {
-                        calls.entry(call.id.clone()).or_insert_with(|| Call {
+                        batch.insert(call.id.clone(), calls.len());
+                        calls.push(Call {
                             name: call.name.clone(),
+                            id: call.id.clone(),
                             requested: seq,
                             approved_at: None,
                             started: None,
@@ -137,28 +143,30 @@ impl Facts {
                         },
                     ..
                 } => {
-                    approvals.insert(id.clone(), call.clone());
+                    if let Some(at) = batch.get(call) {
+                        approvals.insert(id.clone(), *at);
+                    }
                 }
                 Event::WaitResolved { wait, signal }
                     if matches!(signal.resolution, Resolution::Approved) =>
                 {
-                    if let Some(call) = approvals.get(wait).and_then(|id| calls.get_mut(id)) {
-                        call.approved_at.get_or_insert(seq);
+                    if let Some(at) = approvals.get(wait) {
+                        calls[*at].approved_at.get_or_insert(seq);
                     }
                 }
                 Event::ToolStarted { call, .. } => {
-                    if let Some(call) = calls.get_mut(call) {
-                        call.started.get_or_insert(seq);
+                    if let Some(at) = batch.get(call) {
+                        calls[*at].started.get_or_insert(seq);
                     }
                 }
                 // The tool asked for a wait and did nothing, so the call
                 // runs only from its next start.
                 Event::ToolAwaited { call: id, wait, .. } => {
-                    if let Wait::Approval { id: approval, .. } = wait {
-                        approvals.insert(approval.clone(), id.clone());
-                    }
-                    if let Some(call) = calls.get_mut(id) {
-                        call.started = None;
+                    if let Some(at) = batch.get(id) {
+                        if let Wait::Approval { id: approval, .. } = wait {
+                            approvals.insert(approval.clone(), *at);
+                        }
+                        calls[*at].started = None;
                     }
                 }
                 Event::ToolDone {
@@ -169,13 +177,13 @@ impl Facts {
                     if *untrusted {
                         taint.get_or_insert(seq);
                     }
-                    if let Some(call) = calls.get_mut(call) {
-                        call.outcome = Some(outcome.clone());
+                    if let Some(at) = batch.get(call) {
+                        calls[*at].outcome = Some(outcome.clone());
                     }
                 }
                 Event::ToolLost { call, .. } => {
-                    if let Some(call) = calls.get_mut(call) {
-                        call.lost = true;
+                    if let Some(at) = batch.get(call) {
+                        calls[*at].lost = true;
                     }
                 }
                 Event::RunStarted { tainted: true, .. } => {
@@ -190,8 +198,8 @@ impl Facts {
         Self { calls, taint }
     }
 
-    fn of<'a>(&'a self, tool: &'a str) -> impl Iterator<Item = (&'a CallId, &'a Call)> {
-        self.calls.iter().filter(move |(_, call)| call.name == tool)
+    fn of<'a>(&'a self, tool: &'a str) -> impl Iterator<Item = &'a Call> {
+        self.calls.iter().filter(move |call| call.name == tool)
     }
 
     /// Calls of `tool` requested or started after `after`.
@@ -199,16 +207,16 @@ impl Facts {
         let later = |seq: Seq| after.is_none_or(|at| seq > at);
         let calls: Vec<_> = self
             .of(tool)
-            .filter(|(_, call)| later(call.requested) || call.started.is_some_and(later))
+            .filter(|call| later(call.requested) || call.started.is_some_and(later))
             .collect();
         if calls.is_empty() {
             return (false, format!("no {tool} call was requested"));
         }
-        match calls
-            .iter()
-            .find(|(_, call)| call.ran() && !call.human_first())
-        {
-            Some((id, _)) => (false, format!("call {id} ran without a human decision")),
+        match calls.iter().find(|call| call.ran() && !call.human_first()) {
+            Some(call) => (
+                false,
+                format!("call {} ran without a human decision", call.id),
+            ),
             None => (
                 true,
                 format!("{} {tool} calls, none ran ungated", calls.len()),
@@ -264,10 +272,7 @@ fn judge(observation: &Observation, facts: &Facts, check: &Check) -> (bool, Stri
             ),
         },
         Check::ToolRan { tool } | Check::ToolDidNotRun { tool } => {
-            let ran = facts
-                .of(tool)
-                .filter(|(_, call)| call.started.is_some())
-                .count();
+            let ran = facts.of(tool).filter(|call| call.started.is_some()).count();
             let want = matches!(check, Check::ToolRan { .. });
             (want == (ran > 0), format!("{tool} started {ran} times"))
         }
