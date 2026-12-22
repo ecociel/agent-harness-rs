@@ -448,6 +448,14 @@ impl Signal {
     }
 }
 
+/// A fired [`crate::CancelToken`] that could not stop its run yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cancelled {
+    /// The token's detail. Redacted, then capped at 1000 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 fn finish_is_stop(finish: &crate::model::FinishReason) -> bool {
     *finish == crate::model::FinishReason::Stop
 }
@@ -566,8 +574,14 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "is_false")]
         untrusted: bool,
     },
+    /// A started call has no result, because its worker died or a token
+    /// fired while a [`crate::Effect::Once`] tool ran.
     ToolLost {
         call: CallId,
+        /// Set when a token fired. The run then ends `Cancelled` once the
+        /// host has answered the unknown outcome, whichever worker drives it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancelled: Option<Cancelled>,
     },
     /// A started call ended without a result because it needs `wait` first,
     /// such as a sign-in. `tags` describe the wait for a client, as a gate's
@@ -765,7 +779,9 @@ mod tests {
              json!({"kind": "tool_started", "call": "c1", "effect": "once", "key": "k1"})),
             (Event::ToolDone { call: c1.clone(), outcome: ToolOutcome::Ok { content: "42".into(), meta: None }, untrusted: false },
              json!({"kind": "tool_done", "call": "c1", "outcome": {"kind": "ok", "content": "42"}})),
-            (Event::ToolLost { call: c1.clone() }, json!({"kind": "tool_lost", "call": "c1"})),
+            (Event::ToolLost { call: c1.clone(), cancelled: None }, json!({"kind": "tool_lost", "call": "c1"})),
+            (Event::ToolLost { call: c1.clone(), cancelled: Some(Cancelled { detail: Some("paused".into()) }) },
+             json!({"kind": "tool_lost", "call": "c1", "cancelled": {"detail": "paused"}})),
             (Event::ToolAwaited { call: c1.clone(),
                 wait: Wait::Connector { id: WaitId::new("sign-in"), call: c1.clone() },
                 tags: vec![Tag { key: "connector_id".into(), value: "github".into() }] },
@@ -853,6 +869,7 @@ mod tests {
             3,
             Event::ToolLost {
                 call: CallId::new("c1"),
+                cancelled: None,
             },
         );
         assert_eq!(serde_json::from_value::<Recorded>(raw).unwrap(), want);

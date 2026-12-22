@@ -1,7 +1,7 @@
 //! The next step, decided from folded state and the current time. Deciding
 //! does no IO and reads no clock, so the same state and time give the same step.
 
-use crate::{CallId, CallState, Decision, EventKind, RunState, State, StopReason, Timestamp};
+use crate::{CallId, CallState, Decision, EventKind, RunState, State, StopReason, Timestamp, Wait};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
@@ -56,6 +56,11 @@ impl Step {
 
 /// Decides what the runner does next. Never panics, terminal states included.
 pub fn next(s: &RunState, now: Timestamp) -> Step {
+    if cancel_due(s) {
+        return Step::Limit {
+            reason: StopReason::Cancelled,
+        };
+    }
     match s.state {
         State::Start => Step::Start,
         State::Compose if s.stored.is_some() => Step::Close,
@@ -99,6 +104,19 @@ pub fn next(s: &RunState, now: Timestamp) -> Step {
         State::Closing => Step::Close,
         State::Done | State::Stopped | State::Failed => Step::End,
     }
+}
+
+/// A journaled cancel that no longer waits for an unknown outcome.
+fn cancel_due(s: &RunState) -> bool {
+    s.cancelled.is_some()
+        && matches!(
+            s.state,
+            State::Compose | State::Gate | State::Tools | State::Suspended
+        )
+        && !s
+            .waits
+            .iter()
+            .any(|wait| matches!(wait, Wait::UnknownOutcome { .. }))
 }
 
 /// A retry that is not due yet, and the time it becomes due.

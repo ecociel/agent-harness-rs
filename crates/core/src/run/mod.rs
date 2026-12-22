@@ -430,8 +430,11 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             Step::Execute { calls } => self.execute(state, fence, &calls).await,
             Step::LoseTools { calls } => {
                 let call = required(&calls).map_err(WriteError::Other)?;
-                self.record_step(state, fence, Event::ToolLost { call })
-                    .await
+                let lost = Event::ToolLost {
+                    call,
+                    cancelled: None,
+                };
+                self.record_step(state, fence, lost).await
             }
             Step::Verify { output } => {
                 let event = self.hooks.check_output(&state, &output).await.unwrap_or(
@@ -447,10 +450,11 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 self.record_step(state, fence, event).await
             }
             Step::Limit { reason } => {
+                let detail = state.cancelled.as_ref().and_then(|c| c.detail.clone());
                 let event = Event::RunStopping {
                     reason,
                     hook: None,
-                    detail: None,
+                    detail,
                 };
                 self.record_step(state, fence, event).await
             }

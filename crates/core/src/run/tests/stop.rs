@@ -261,7 +261,8 @@ fn stop_settles_the_calls_a_dead_worker_left_open_as_unknown() {
         log[log.len() - 4..],
         [
             Event::ToolLost {
-                call: CallId::new("c1")
+                call: CallId::new("c1"),
+                cancelled: None,
             },
             unknown("c2"),
             stopping.clone(),
@@ -295,7 +296,8 @@ fn stop_settles_the_calls_a_dead_worker_left_open_as_unknown() {
         log[log.len() - 3..],
         [
             Event::ToolLost {
-                call: CallId::new("c1")
+                call: CallId::new("c1"),
+                cancelled: None,
             },
             stopping,
             ended,

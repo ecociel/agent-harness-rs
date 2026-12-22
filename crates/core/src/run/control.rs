@@ -2,7 +2,7 @@
 //! fired [`CancelToken`] journals.
 
 use super::*;
-use crate::ResolveError;
+use crate::{Cancelled, ResolveError};
 
 /// Resolves the open wait `wait` of `run` with `signal`, from the journal
 /// alone, without resuming the run. A host that has no model or tools at
@@ -145,9 +145,11 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     /// call that started and has no result gets `ToolDone` `Unknown`, and
     /// open waits close. A run already closing ends with its own reason, and
     /// an ended run comes back unchanged with nothing written. A driven run
-    /// stops through its [`CancelToken`]. A worker still driving a run this
-    /// stopped ends with this stop at its next write. A run with an empty
-    /// journal has nothing to stop (`NoSuchRun`): [`Self::refuse`] it.
+    /// stops through its [`CancelToken`]. A run parked on an unknown outcome
+    /// ends here without an answer, where a token writes nothing. A worker
+    /// still driving a run this stopped ends with this stop at its next
+    /// write. A run with an empty journal has nothing to stop (`NoSuchRun`):
+    /// [`Self::refuse`] it.
     pub async fn stop(
         &mut self,
         run: &RunId,
@@ -287,8 +289,10 @@ fn stop_batch(
 /// The next write of a fired token's stop, from the folded state alone, so a
 /// rerun after a crash writes the same. Running tools get `ToolDone`
 /// `Cancelled` and the run gets `RunStopping`, then `RunEnded` as any closing
-/// run does. A running `Effect::Once` tool is lost as in a crash instead: the
-/// run parks on its unknown outcome and stops once the host has answered it.
+/// run does. A running `Effect::Once` tool is lost as in a crash instead, and
+/// its `ToolLost` keeps the cancel: the run parks on the unknown outcome, and
+/// `next` stops it once the host has answered. A run already parked on an
+/// unknown outcome gets nothing, so this cancel is on no record.
 pub(super) fn cancel_batch(state: &RunState, start: &Event, detail: Option<&str>) -> Vec<Event> {
     use crate::State as S;
     let stopping = Event::RunStopping {
@@ -316,7 +320,12 @@ pub(super) fn cancel_batch(state: &RunState, start: &Event, detail: Option<&str>
                 match c.started {
                     Some(Effect::Once) => {
                         lost = true;
-                        batch.push(Event::ToolLost { call });
+                        batch.push(Event::ToolLost {
+                            call,
+                            cancelled: Some(Cancelled {
+                                detail: detail.map(str::to_owned),
+                            }),
+                        });
                     }
                     Some(_) => batch.push(Event::ToolDone {
                         call,

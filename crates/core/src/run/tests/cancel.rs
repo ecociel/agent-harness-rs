@@ -285,7 +285,10 @@ fn a_cancelled_once_tool_parks_on_its_unknown_outcome_until_answered() {
     assert_eq!(
         log.last().unwrap().event,
         Event::ToolLost {
-            call: CallId::new("c1")
+            call: CallId::new("c1"),
+            cancelled: Some(crate::Cancelled {
+                detail: Some("redirect".into())
+            }),
         }
     );
     let [Wait::UnknownOutcome { id, call }] = parked.waits.as_slice() else {

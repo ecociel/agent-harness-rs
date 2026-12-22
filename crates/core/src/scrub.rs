@@ -204,6 +204,11 @@ pub(crate) async fn scrub_event<G: Engine>(
             cap(message);
         }
         Event::RunStopping { detail, .. } => capped(guard, detail).await?,
+        Event::ToolLost { cancelled, .. } => {
+            if let Some(cancelled) = cancelled {
+                capped(guard, &mut cancelled.detail).await?;
+            }
+        }
         Event::RunEnded { output, detail, .. } => {
             slot_opt(guard, output).await?;
             capped(guard, detail).await?;
@@ -219,7 +224,6 @@ pub(crate) async fn scrub_event<G: Engine>(
         | Event::BeforeRunPassed
         | Event::ModelLost { .. }
         | Event::ToolStarted { .. }
-        | Event::ToolLost { .. }
         | Event::ChildCancelRequested { .. }
         | Event::CompletionDelivered { .. } => {}
     }

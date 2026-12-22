@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use crate::{
-    CallId, ChildKey, Completion, Decision, EDGES, Effect, Epoch, Event, FinishReason,
+    CallId, Cancelled, ChildKey, Completion, Decision, EDGES, Effect, Epoch, Event, FinishReason,
     HarnessError, Message, ParentRef, Pin, Recorded, Recovery, Resolution, Role, RunId, Seq,
     Signal, State, StopReason, StoredCall, Tag, Timestamp, ToolCall, ToolOutcome, ToolTexts, Usage,
     Verdict, Wait, WaitId,
@@ -136,6 +136,9 @@ pub struct RunState {
     /// Non-compact `HistoryEdited` events in the current turn.
     pub context_edits: u32,
     pub pending_user: Vec<String>,
+    /// A token fired while a call ran that nobody may run twice. The run ends
+    /// `Cancelled` once no unknown outcome is open.
+    pub cancelled: Option<Cancelled>,
     /// The call a run from `run_call` makes. Such a run asks no model and
     /// ends when the call settles.
     pub stored: Option<StoredCall>,
@@ -174,6 +177,7 @@ impl RunState {
             before_run_done: false,
             context_edits: 0,
             pending_user: Vec::new(),
+            cancelled: None,
             stored: None,
         }
     }
@@ -412,7 +416,10 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             call_mut(&mut s.calls, call).ok_or_else(illegal)?.outcome = Some(outcome.clone());
             settle(&mut s)
         }
-        Event::ToolLost { call } => {
+        Event::ToolLost { call, cancelled } => {
+            if cancelled.is_some() {
+                s.cancelled = cancelled.clone();
+            }
             let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
             match c.started.take() {
                 Some(Effect::Read | Effect::Idempotent | Effect::Atomic) => c.decision = None,
@@ -912,8 +919,8 @@ pub(crate) mod tests {
             (gate("c3", Decision::Allow), S::Tools),
             (start("c2", Effect::Once), S::Tools),
             (start("c3", Effect::Once), S::Tools),
-            (Event::ToolLost { call: c("c2") }, S::Tools),
-            (Event::ToolLost { call: c("c3") }, S::Suspended),
+            (Event::ToolLost { call: c("c2"), cancelled: None }, S::Tools),
+            (Event::ToolLost { call: c("c3"), cancelled: None }, S::Suspended),
             (Event::RunClaimed { epoch: Epoch::new(1) }, S::Suspended),
             (resolved("lost-22", Signal::expired()), S::Suspended),
             (resolved("lost-21", Signal::value("sent", None)), S::Compose),

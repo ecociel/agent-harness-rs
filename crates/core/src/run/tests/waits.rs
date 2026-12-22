@@ -192,7 +192,7 @@ fn story(log: &[Recorded], id: &str) -> Vec<EventKind> {
         Event::ToolGated { call, .. }
         | Event::ToolStarted { call, .. }
         | Event::ToolDone { call, .. }
-        | Event::ToolLost { call }
+        | Event::ToolLost { call, .. }
         | Event::ToolAwaited { call, .. } => call.as_str() == id,
         Event::WaitResolved { .. } => true,
         _ => false,
@@ -788,7 +788,7 @@ fn a_crash_at_any_write_around_a_sign_in_ends_the_same() {
     let lost = |log: &[Recorded], id: &str| {
         count(
             log,
-            |e| matches!(e, Event::ToolLost { call } if call.as_str() == id),
+            |e| matches!(e, Event::ToolLost { call, .. } if call.as_str() == id),
         )
     };
     let (mut lost_connect, mut lost_send) = (0, 0);
