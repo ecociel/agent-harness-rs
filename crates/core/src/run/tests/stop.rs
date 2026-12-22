@@ -273,7 +273,7 @@ fn stop_settles_the_calls_a_dead_worker_left_open_as_unknown() {
         (state.state, tool_replies(&state)),
         (
             State::Failed,
-            vec![("c1", "skipped"), ("c2", "outcome unknown")]
+            vec![("c1", "outcome unknown"), ("c2", "outcome unknown")]
         )
     );
     let again = ready(worker.stop(&batch.run, StopReason::Failed, Some(detail))).unwrap();

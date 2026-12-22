@@ -1290,8 +1290,6 @@ impl ModelProvider for Summaries {
     }
 }
 
-/// Only the compactor knows how much it keeps, so it decides whether a
-/// history that is too long can shrink.
 #[test]
 fn context_length_compacts_whenever_the_compactor_has_a_plan() {
     for (keep, stop, detail) in [

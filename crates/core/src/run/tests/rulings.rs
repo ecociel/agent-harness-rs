@@ -3,12 +3,12 @@
 
 use serde_json::{Value, json};
 
+use super::ownership::CancelAt;
 use super::*;
 use crate::{Completion, Engine, ParentRef, Tag};
 
 type Act = Box<dyn Fn(&ToolCtx<'_>) -> Result<&'static str, ToolError> + Send + Sync>;
 
-/// A tool that runs `act` and records the key of each run.
 struct Fun {
     spec: ToolSpec,
     keys: Mutex<Vec<IdemKey>>,
@@ -160,7 +160,6 @@ fn last_two(log: &[Recorded]) -> Vec<Event> {
     tail.iter().map(|rec| rec.event.clone()).collect()
 }
 
-/// The child ends before the parent's tool, or its gate, asks to wait for it.
 #[test]
 fn a_tool_that_waits_on_a_finished_child_settles_as_a_gates_wait_does() {
     let kid = RunId::new("kid");
@@ -211,7 +210,7 @@ fn a_tool_that_waits_on_a_finished_child_settles_as_a_gates_wait_does() {
     }
 }
 
-/// Gives every call the id its host shows, so two calls of one tool collide.
+/// Sets each call's id to its name, so two calls of one tool collide.
 struct ByName;
 
 impl Hooks for ByName {
@@ -371,8 +370,7 @@ fn the_detail_of_a_cancel_that_waits_is_journaled_redacted_then_capped() {
 /// Appends up to the end of `ToolStarted` for the first call of a run.
 const STARTED: usize = 7;
 
-/// A worker that died before it could journal how the first call went. The
-/// call itself ran. The worker can write again.
+/// A worker that ran the first call and died before it could journal the result.
 fn died_mid_call(
     case: &Input,
     tools: ToolRegistry,
@@ -423,36 +421,45 @@ fn a_call_rerun_after_a_crash_keeps_its_key_unless_it_runs_once() {
 }
 
 #[test]
-fn a_call_rerun_after_a_wait_gets_a_new_key_even_when_a_crash_came_first() {
-    let case = input("crash-then-sign-in");
-    let sync = fun("sync", Effect::Idempotent, |ctx| {
-        if ctx.resolved.is_empty() {
-            return Err(ToolError::Await {
-                wait: Wait::Connector {
-                    id: WaitId::new(format!("sign-in:{}", ctx.key)),
-                    call: ctx.call.id.clone(),
-                },
-                tags: vec![],
-            });
+fn a_call_rerun_after_a_wait_gets_a_new_key_unless_an_earlier_run_was_lost() {
+    for lost in [false, true] {
+        let case = input("sign-in");
+        let sync = fun("sync", Effect::Idempotent, |ctx| {
+            if ctx.resolved.is_empty() {
+                return Err(ToolError::Await {
+                    wait: Wait::Connector {
+                        id: WaitId::new(format!("sign-in:{}", ctx.key)),
+                        call: ctx.call.id.clone(),
+                    },
+                    tags: vec![],
+                });
+            }
+            Ok("synced")
+        });
+        let replies = vec![Ok(call("c1", "sync")), Ok(text("done"))];
+        let mut worker = died_mid_call(&case, tools(&[&sync]), HookList::new(), replies.clone());
+        if !lost {
+            sync.keys.lock().unwrap().clear();
+            worker.journal = CrashJournal::after(usize::MAX);
+            worker.model = ScriptedProvider::new(replies);
         }
-        Ok("synced")
-    });
-    let replies = vec![Ok(call("c1", "sync")), Ok(text("done"))];
-    let mut worker = died_mid_call(&case, tools(&[&sync]), HookList::new(), replies);
-    let state = parked(ready(worker.run(&case, &CancelToken::new())));
-    let signed_in = Signal::approved(None);
-    ready(worker.resolve_wait(&case.run, state.waits[0].id(), signed_in)).unwrap();
-    done(ready(worker.run(&case, &CancelToken::new())));
-    let keys = sync.keys();
-    assert_eq!(keys.len(), 3);
-    assert_eq!(keys[0], keys[1], "the crash");
-    assert_ne!(keys[1], keys[2], "the sign-in");
+        let state = parked(ready(worker.run(&case, &CancelToken::new())));
+        let signed_in = Signal::approved(None);
+        ready(worker.resolve_wait(&case.run, state.waits[0].id(), signed_in)).unwrap();
+        done(ready(worker.run(&case, &CancelToken::new())));
+        let keys = sync.keys();
+        let [.., asked, ran] = &keys[..] else {
+            panic!("{keys:?}")
+        };
+        assert_eq!(keys.len(), 2 + usize::from(lost));
+        assert_eq!(keys[0], *asked);
+        assert_eq!(asked == ran, lost, "{keys:?}");
+    }
 }
 
 /// The arguments a gate sets on its nth ask.
 type Arguments = fn(usize) -> Value;
 
-/// Allows a call with its own arguments.
 struct Rewrite(AtomicUsize, Arguments);
 
 impl Hooks for Rewrite {
@@ -534,7 +541,6 @@ fn a_repeated_unreadable_call_stops_at_the_repeat_cap() {
     }
 }
 
-/// Adds a note on each ask, up to 40.
 struct Notes(AtomicUsize, Option<&'static str>);
 
 impl Hooks for Notes {
@@ -576,8 +582,7 @@ fn a_context_hook_named_compact_gets_the_edit_cap_of_any_hook() {
     }
 }
 
-/// Wants a compaction at every ask, as one whose summary is still too long.
-/// Gives up after 20.
+/// Wants a compaction at every ask, up to 20.
 struct Eager(Arc<AtomicUsize>);
 
 impl crate::Compactor for Eager {
@@ -634,4 +639,44 @@ fn a_call_that_ran_reads_as_unknown_when_the_guard_fails_on_its_result() {
         (last.role, last.content.as_str()),
         (Role::Tool, "outcome unknown")
     );
+}
+
+/// Halts the run on a call that has started before.
+struct HaltRerun;
+
+impl Hooks for HaltRerun {
+    fn before_tool<'a>(
+        &'a self,
+        state: &'a RunState,
+        _: &'a ToolCall,
+        _: Option<&'a ToolSpec>,
+    ) -> HookFuture<'a, Option<Gate>> {
+        let lost = state.calls.iter().any(|call| call.key.is_some());
+        hook_ready(lost.then(|| Gate::halt(StopReason::Policy)))
+    }
+}
+
+#[test]
+fn a_call_lost_in_a_crash_reads_as_unknown_when_the_run_ends_before_its_rerun() {
+    for (stop, reason) in [
+        ("halt", StopReason::Policy),
+        ("cancel", StopReason::Cancelled),
+    ] {
+        let case = input(stop);
+        let charge = fun("charge", Effect::Idempotent, |_| Ok("charged"));
+        let token = CancelToken::new();
+        let mut hooks = HookList::new();
+        if stop == "halt" {
+            hooks.push("halt", HaltRerun);
+        }
+        let replies = vec![Ok(call("c1", "charge"))];
+        let mut worker = died_mid_call(&case, tools(&[&charge]), hooks, replies);
+        if stop == "cancel" {
+            worker = worker.with_sink(CancelAt(EventKind::ToolLost, token.clone()));
+        }
+        let state = done(ready(worker.run(&case, &token)));
+        assert_eq!((state.stop, charge.hits()), (Some(reason), 1), "{stop}");
+        let last = state.history.last().unwrap();
+        assert_eq!(last.content, "outcome unknown", "{stop}");
+    }
 }

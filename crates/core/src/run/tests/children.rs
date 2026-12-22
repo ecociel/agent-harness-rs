@@ -1,11 +1,14 @@
 //! Background children around a crash, a cancel, a race or a repeated steer:
 //! the parent names each child, hears each end, and pays for each once.
 
-use super::ownership::{Holds, at, timer};
+use std::sync::atomic::AtomicBool;
+use std::task::Poll;
+
+use super::ownership::{Holds, at, poll_once, timer};
+use super::stop::held;
 use super::*;
 use crate::{ChildPin, LineageReader, unfinished_children};
 
-/// A worker with the `ping` tool, for a parent and its child alike.
 fn worker<J: Journal>(journal: J, replies: Vec<Result<Response, ModelError>>) -> TestAgent<J> {
     let mut tools = ToolRegistry::new();
     tools.add(Box::new(Ping)).unwrap();
@@ -20,12 +23,10 @@ fn state_of(journal: &impl Journal, run: &RunId) -> RunState {
     fold(run, &log_of(journal, run)).unwrap()
 }
 
-/// What the host's sweep of every run in `inner` finds.
 fn sweep(journal: &impl Journal, inner: &MemJournal) -> Vec<RunId> {
     ready(unfinished_children(journal, &inner.run_ids())).unwrap()
 }
 
-/// A journal that fails appends to `target` once `left` is set.
 fn crash_on(target: &RunId) -> CrashOn {
     CrashOn {
         inner: MemJournal::new(),
@@ -136,8 +137,6 @@ fn a_start_that_loses_its_race_to_the_same_start_returns_that_child() {
     }
 }
 
-/// The child reports once while it is parked. Its end is the second report,
-/// and the worker dies before that one lands.
 #[test]
 fn a_child_whose_last_report_was_lost_is_swept_until_its_parent_has_it() {
     let input = input_background("lost-report");
@@ -361,7 +360,6 @@ fn a_child_that_reports_before_its_spawn_is_recorded_is_billed_once() {
     );
 }
 
-/// What `ChildSteered` records on the parent say the child was told.
 fn steered(journal: &impl Journal, parent: &RunId) -> Vec<String> {
     log_of(journal, parent)
         .into_iter()
@@ -437,4 +435,95 @@ fn a_repeated_steer_of_a_wait_a_tool_opened_writes_nothing() {
     let after = [&input.run, &child].map(|run| log_of(&worker.journal, run));
     assert_eq!(after, before);
     assert_eq!(steered(&worker.journal, &input.run), ["go"]);
+}
+
+#[test]
+fn a_repeated_steer_leaves_the_child_to_its_worker() {
+    let (journal, release) = (Arc::new(MemJournal::new()), Arc::default());
+    let worker = |replies| {
+        let mut tools = held(Effect::Once, &release);
+        tools.add(Box::new(Ping)).unwrap();
+        worker(Shared(journal.clone()), replies)
+            .with_tools(tools)
+            .with_hook("user", AwaitNamed("ping"))
+    };
+    let mut first = worker(vec![
+        Ok(spawn_call("c1", "look")),
+        Ok(text("parent-done")),
+        Ok(call("k1", "ping")),
+        Ok(call("k2", "stuck")),
+        Ok(text("child-done")),
+    ]);
+    let (input, token) = (input_background("steered-twice"), CancelToken::new());
+    ready(first.run(&input, &token)).unwrap();
+    let child = child_of(&input.run);
+    ready(first.run_child(&child, &token)).unwrap();
+    let mut steer = Box::pin(first.steer(&input.run, &child, "go", &token));
+    assert!(poll_once(&mut steer).is_pending());
+    let log = log_of(&*journal, &child);
+    assert_eq!(log.last().unwrap().event.kind(), EventKind::ToolStarted);
+
+    ready(worker(vec![]).steer(&input.run, &child, "go", &token)).unwrap();
+    assert_eq!(log_of(&*journal, &child), log);
+    release.store(true, Ordering::SeqCst);
+    ready(steer).unwrap();
+    let end = state_of(&*journal, &child);
+    assert_eq!(answer(&end).as_deref(), Some("child-done"));
+}
+
+/// The `stuck` tool of a worker that panics once told to.
+struct Panics(ToolSpec, Arc<AtomicBool>);
+
+impl Tool for Panics {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+
+    fn call<'a>(&'a self, _: ToolCtx<'a>, _: &'a serde_json::Value) -> ToolFuture<'a> {
+        Box::pin(std::future::poll_fn(|_| {
+            assert!(!self.1.load(Ordering::SeqCst), "the stale worker broke");
+            Poll::Pending
+        }))
+    }
+}
+
+#[test]
+fn a_stale_workers_panic_leaves_the_child_to_its_takeover() {
+    let journal = Arc::new(MemJournal::new());
+    let [breaks, release] = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
+    let spec = ToolSpec {
+        name: "stuck".into(),
+        effect: Effect::Idempotent,
+        ..PING.clone()
+    };
+    let mut tools = ToolRegistry::new();
+    tools.add(Box::new(Panics(spec, breaks.clone()))).unwrap();
+    let replies = vec![
+        Ok(spawn_call("c1", "look")),
+        Ok(text("parent-done")),
+        Ok(call("k1", "stuck")),
+    ];
+    let mut stale = worker(Shared(journal.clone()), replies).with_tools(tools);
+    let mut takeover = worker(Shared(journal.clone()), vec![Ok(text("child-done"))])
+        .with_tools(held(Effect::Idempotent, &release));
+    let (input, token) = (input_background("stale-panic"), CancelToken::new());
+    ready(stale.run(&input, &token)).unwrap();
+    let child = child_of(&input.run);
+    let mut broken = Box::pin(stale.run_child(&child, &token));
+    assert!(poll_once(&mut broken).is_pending());
+    let mut driving = Box::pin(takeover.run_child(&child, &token));
+    assert!(poll_once(&mut driving).is_pending());
+
+    breaks.store(true, Ordering::SeqCst);
+    let end = ready(broken);
+    assert!(
+        matches!(end, Err(HarnessError::Fenced(at)) if at == Epoch::new(2)),
+        "{end:?}"
+    );
+    release.store(true, Ordering::SeqCst);
+    let end = ready(driving);
+    assert!(
+        matches!(&end, Ok(Outcome::Done(s)) if answer(s).as_deref() == Some("child-done")),
+        "{end:?}"
+    );
 }

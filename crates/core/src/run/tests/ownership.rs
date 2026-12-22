@@ -52,7 +52,6 @@ impl ModelProvider for GrepThenDone {
     }
 }
 
-/// Holds each listed call on its wait and rules on no other call.
 pub(super) struct Holds(pub(super) Vec<(&'static str, Wait)>);
 
 impl Hooks for Holds {
@@ -86,7 +85,7 @@ pub(super) fn at(ms: u64) -> Manual {
     Manual(Mutex::new(Timestamp::new(ms)))
 }
 
-fn poll_once<F: Future + ?Sized>(run: &mut std::pin::Pin<Box<F>>) -> Poll<F::Output> {
+pub(super) fn poll_once<F: Future + ?Sized>(run: &mut std::pin::Pin<Box<F>>) -> Poll<F::Output> {
     run.as_mut()
         .poll(&mut Context::from_waker(std::task::Waker::noop()))
 }
@@ -109,7 +108,6 @@ fn payer(
     worker
 }
 
-/// Leaves the run parked on its approval, then approves it.
 fn approve(journal: &Arc<MemJournal>, case: &Input) {
     let mut first = payer(journal, &Arc::default(), true);
     let parked = block(first.run(case, &CancelToken::new())).unwrap();
@@ -272,7 +270,7 @@ fn a_run_whose_worker_died_before_its_claim_can_be_stopped() {
     }
 }
 
-struct CancelAt(EventKind, CancelToken);
+pub(super) struct CancelAt(pub(super) EventKind, pub(super) CancelToken);
 
 impl EventSink for CancelAt {
     fn emit<'a>(&'a self, _: &'a RunId, recorded: &'a Recorded) -> crate::SinkFuture<'a> {
@@ -291,6 +289,34 @@ fn a_token_fired_between_the_start_and_the_claim_stops_the_run() {
     let end = ready(worker.run(&case, &token)).unwrap();
     assert!(
         matches!(&end, Outcome::Done(s) if s.stop == Some(StopReason::Cancelled)),
+        "{end:?}"
+    );
+}
+
+#[test]
+fn a_cancel_before_the_claim_ends_the_run_for_the_worker_that_drives_it() {
+    let case = input("cancelled-by-another");
+    let (journal, release) = (Arc::new(MemJournal::new()), Arc::default());
+    let worker = |replies| {
+        test_agent(
+            Shared(journal.clone()),
+            ScriptedProvider::new(replies),
+            at(0),
+        )
+        .with_tools(held(Effect::Idempotent, &release))
+    };
+    let mut owner = worker(vec![Ok(call("c1", "stuck"))]);
+    let token = CancelToken::new();
+    let mut driving = Box::pin(owner.run(&case, &token));
+    assert!(poll_once(&mut driving).is_pending());
+
+    let fired = CancelToken::new();
+    fired.cancel(Some("user pressed stop"));
+    ready(worker(vec![]).run(&case, &fired)).unwrap();
+    release.store(true, Ordering::SeqCst);
+    let end = ready(driving);
+    assert!(
+        matches!(&end, Ok(Outcome::Done(s)) if s.stop == Some(StopReason::Cancelled)),
         "{end:?}"
     );
 }
@@ -417,7 +443,7 @@ fn each_call_of_each_turn_may_use_one_due_timer_in_one_drive() {
     assert_eq!(hits.load(Ordering::SeqCst), 6);
 }
 
-/// A clock that never moves, such as the one in the README's first example.
+/// A clock that never moves, such as the one in `examples/one_turn.rs`.
 struct Frozen(AtomicUsize);
 
 impl Clock for Frozen {
