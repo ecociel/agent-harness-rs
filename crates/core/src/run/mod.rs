@@ -1,9 +1,17 @@
 //! The runner reads the journal, folds it, and performs what `next` decides.
-//! It claims a higher epoch, and every append uses that epoch and a key of
-//! run, claim epoch, expected seq, and event kind. `Sleep` awaits [`Clock`]. `Park`
-//! returns [`Outcome::Parked`] unless a timer wait is due, in which case the
-//! runner records `WaitResolved`. `signal` appends with a stable key.
-//! `ToolStarted` is journaled before the tool runs.
+//! `Sleep` awaits [`Clock`]. `Park` returns [`Outcome::Parked`] unless a
+//! timer wait is due, in which case the runner records `WaitResolved`.
+//! `signal` appends with a stable key. `ToolStarted` is journaled before the
+//! tool runs.
+//!
+//! The epoch the journal stores is always the one `fold` gives, and only
+//! `RunClaimed` raises it. A drive claims at most once, before its first
+//! step, and appends each step at the epoch it claimed, under a key of run,
+//! epoch, expected seq, and event kind. It needs no claim for `RunStarted`
+//! or for a due timer's `WaitResolved`, which every worker would write the
+//! same at that seq. A drive that folds another worker's claim returns
+//! [`crate::HarnessError::Fenced`], or `Done` or `Parked` when the run has
+//! already ended or parked.
 //!
 //! The runner asks its [`ToolSource`] for the tools to advertise before each
 //! model call, and resolves a call's tool by name when it gates the call and
@@ -25,7 +33,7 @@
 //! step and races the model call, tool calls, compaction and retry sleeps
 //! against it. Once it fires, step writes are refused, and the runner
 //! appends only the stop that `cancel_batch` derives from the folded state,
-//! at the run's epoch, so a takeover worker's claim fences it.
+//! at the drive's epoch, so a takeover worker's claim fences it.
 //!
 //! `start_background` is a runner builtin. When the pin lists it, the model
 //! sees its spec. The runner starts the child, then appends `ChildSpawned`
@@ -39,10 +47,11 @@
 //!
 //! A `Conflict` folds the records that won the seq, then retries the same
 //! events and idem key when each one is still legal. An event that is no
-//! longer legal is returned as `Conflict`, and the loop reloads. A claim
-//! conflict reloads. A child that ends, or parks on an approval or unknown
-//! outcome, appends `ChildCompleted` to its parent at the parent's epoch,
-//! with no claim.
+//! longer legal is returned as `Conflict`, and the loop goes on from the
+//! folded state. A claim is no longer legal once another worker has claimed
+//! that epoch. A child that ends, or parks on an approval or unknown outcome,
+//! appends `ChildCompleted` to its parent at the parent's epoch, with no
+//! claim.
 //!
 //! With a delta sink set, text a provider streams passes through the guard's
 //! [`crate::TextStream`] to the sink while the call runs.
@@ -224,7 +233,9 @@ impl<J, M, C, W, G> Agent<J, M, C, W, G> {
 }
 
 impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
-    /// Runs until the run ends or parks, or until `cancel` fires.
+    /// Runs until the run ends or parks, or until `cancel` fires. Returns
+    /// [`crate::HarnessError::Fenced`] once another worker has claimed the run,
+    /// which that worker then drives.
     pub async fn run(
         &mut self,
         input: &Input,
@@ -272,41 +283,41 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         cancel: &CancelToken,
     ) -> Result<Outcome, crate::HarnessError> {
         let mut state = self.load(run).await?;
-        let mut epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
+        // The epoch this drive writes at. Only its own claim raises it, so a
+        // different epoch in `state` is another worker's claim.
+        let mut epoch = state.epoch;
+        let mut claimed = false;
         for _ in 0..max_steps {
             if cancel.is_cancelled() {
                 return self
                     .stop_cancelled(state, epoch, start, cancel.detail())
                     .await;
             }
-            if state.epoch > epoch {
-                epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
-            }
-            let fence = Fence::step(epoch, cancel);
             let now = self.clock.now();
             let step = next(&state, now);
-            let claim = Event::RunClaimed { epoch };
-            let needs_claim = state.epoch < epoch
+            if state.epoch != epoch && !matches!(step, Step::End | Step::Park) {
+                return Err(crate::HarnessError::Fenced(state.epoch));
+            }
+            let next_epoch = Epoch::new(epoch.as_u64().saturating_add(1));
+            let claim = Event::RunClaimed { epoch: next_epoch };
+            if !claimed
                 && legal(state.state, &claim)
-                && !matches!(&step, Step::Park | Step::Sleep { .. });
-            if needs_claim {
-                match self.record_step(state, fence, claim).await {
+                && !matches!(step, Step::Park | Step::Sleep { .. })
+            {
+                let fence = Fence::step(next_epoch, cancel);
+                let key = claim_key(&state.id, next_epoch, state.seq);
+                match self.write_step(state, fence, key, claim).await {
                     Ok(next_state) => {
                         state = next_state;
-                        continue;
+                        epoch = next_epoch;
+                        claimed = true;
                     }
-                    Err(WriteError::Conflict(s, _)) => {
-                        state = *s;
-                        epoch = Epoch::new(state.epoch.as_u64().saturating_add(1));
-                        continue;
-                    }
-                    Err(WriteError::Cancelled(s)) => {
-                        state = *s;
-                        continue;
-                    }
+                    Err(WriteError::Conflict(s, _) | WriteError::Cancelled(s)) => state = *s,
                     Err(err) => return Err(err.into_harness()),
                 }
+                continue;
             }
+            let fence = Fence::step(epoch, cancel);
             match step {
                 Step::End => {
                     self.complete_parent(&state, false).await?;
@@ -832,7 +843,9 @@ mod write;
 use children::{background_enabled, background_spec};
 pub use control::resolve;
 use tools::{required, tool_key};
-use write::{Fence, WriteError, compact_key, emit, fold_events, step_key, stop_key, wait_key};
+use write::{
+    Fence, WriteError, claim_key, compact_key, emit, fold_events, step_key, stop_key, wait_key,
+};
 
 #[cfg(test)]
 mod tests;

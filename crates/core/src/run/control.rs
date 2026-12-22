@@ -187,8 +187,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     }
 
     /// Appends what [`cancel_batch`] derives, then ends or parks like `next`
-    /// would. Writes at the drive's epoch once it has claimed, so a takeover's
-    /// claim fences this, and at the journal's epoch before that.
+    /// would. Writes at `epoch`, the drive's, so a takeover's claim fences
+    /// this.
     pub(super) async fn stop_cancelled(
         &mut self,
         state: RunState,
@@ -214,8 +214,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     }
 
     /// Appends each batch `derive` makes from the folded state until it makes
-    /// none. Writes at `epoch`, or at the journal's epoch when that is lower
-    /// or `epoch` is `None`.
+    /// none. Writes at `epoch`, or at the journal's epoch when it is `None`.
     async fn write_derived(
         &mut self,
         mut state: RunState,
@@ -227,7 +226,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             if batch.is_empty() {
                 return Ok(state);
             }
-            let fence = Fence::new(epoch.map_or(state.epoch, |epoch| epoch.min(state.epoch)));
+            let fence = Fence::new(epoch.unwrap_or(state.epoch));
             let key = match epoch {
                 Some(_) => step_key(&state.id, fence.epoch, state.seq, batch[0].kind()),
                 None => stop_key(&state.id, state.seq),

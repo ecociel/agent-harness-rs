@@ -1,5 +1,7 @@
 //! Journal writes: redact, check legality, append, and emit to sinks.
 
+use std::hash::{BuildHasher, RandomState};
+
 use super::*;
 
 impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
@@ -340,6 +342,16 @@ pub(super) fn step_key(run: &RunId, epoch: Epoch, seq: Seq, kind: EventKind) -> 
         seq.as_u64(),
         kind.as_str()
     ))
+}
+
+/// A claim's key, with a token no other drive has. Two workers that read the
+/// same journal claim the same epoch at the same seq. Under one key the
+/// journal would take the second claim for a retry of the first, and both
+/// workers would drive the run.
+pub(super) fn claim_key(run: &RunId, epoch: Epoch, seq: Seq) -> IdemKey {
+    let step = step_key(run, epoch, seq, EventKind::RunClaimed);
+    let token = RandomState::new().hash_one(());
+    IdemKey::new(format!("{step}:{token:016x}"))
 }
 
 /// A host stop's key, apart from the driver's keys so a worker still driving

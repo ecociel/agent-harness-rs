@@ -261,7 +261,7 @@ mod redact_proof {
         );
         let n = log.len();
         let first = log[0].event.clone();
-        let idem = IdemKey::new(format!("{}:1:0:{}", input.run, first.kind().as_str()));
+        let idem = IdemKey::new(format!("{}:0:0:{}", input.run, first.kind().as_str()));
         ready(worker.journal().append(
             &input.run,
             Seq::new(0),
