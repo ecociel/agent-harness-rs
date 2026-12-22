@@ -88,8 +88,6 @@ impl DefaultRecover {
         }
     }
 
-    /// Asks for one compaction a turn. The compactor alone knows whether the
-    /// history can shrink, and the runner ends the run when it has no plan.
     fn context_length(&self, state: &RunState) -> Recovery {
         if !self.compact_on_context_length {
             return Recovery::GiveUp;

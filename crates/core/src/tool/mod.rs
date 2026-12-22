@@ -143,12 +143,13 @@ pub enum ToolError {
     /// `Wait::Connector { id, call: ctx.call.id }`. The run journals
     /// `ToolAwaited` with `tags` and parks, and the wait resolves as a gate's
     /// wait would. A connector resolved `Approved` or `Rerun` gates the call
-    /// again and runs it under a new key, and the tool finds the wait in
-    /// [`ToolCtx::resolved`]. `Rejected` or `Expired` settles the call as
-    /// denied, and the run goes on. A wait for a child that has already
-    /// completed settles the call and does not park. Use a new id each time,
-    /// such as one made from [`ToolCtx::key`], so a late signal meant for an
-    /// earlier wait cannot resolve this one.
+    /// again and runs it under the key [`ToolCtx::key`] describes, and the
+    /// tool finds the wait in [`ToolCtx::resolved`]. `Rejected` or `Expired`
+    /// settles the call as denied, and the run goes on. A wait for a child
+    /// that has already completed settles the call and does not park. Use a
+    /// new id each time, such as one made from the key and the number of
+    /// resolved waits, so a late signal meant for an earlier wait cannot
+    /// resolve this one.
     #[error("waiting on {}", .wait.id().as_str())]
     Await { wait: Wait, tags: Vec<Tag> },
 }
@@ -197,10 +198,10 @@ pub struct ToolCtx<'a> {
     /// The call it runs: the model's, with the arguments of the gate ruling
     /// it runs under, redacted as journaled.
     pub call: &'a ToolCall,
-    /// The idempotency key on `ToolStarted`. A call that a crash cut off runs
-    /// again under the same key, unless its new gate ruling changes the
-    /// arguments. A rerun after a wait, or of an [`Effect::Once`] call whose
-    /// outcome was unknown, gets a new one.
+    /// The idempotency key on `ToolStarted`. A call that a crash cut off keeps
+    /// it for every rerun, unless a new gate ruling changes the arguments. Any
+    /// other rerun after a wait the tool asked for, and a rerun of an
+    /// [`Effect::Once`] call whose outcome was unknown, gets a new one.
     pub key: &'a IdemKey,
     /// The tags of the gate ruling the call runs under, or of the approval
     /// its tool asked for.

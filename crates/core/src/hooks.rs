@@ -727,6 +727,7 @@ mod tests {
             resolved: Vec::new(),
             started: None,
             key: None,
+            lost: false,
             outcome: None,
         }];
         assert_eq!(
@@ -856,6 +857,7 @@ mod tests {
             }],
             started: None,
             key: None,
+            lost: false,
             outcome: None,
         }];
         let mut granted = HookList::new();

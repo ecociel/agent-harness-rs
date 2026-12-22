@@ -128,7 +128,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         Ok(state)
     }
 
-    /// Resolves an open wait and continues the run to its next stop.
+    /// Resolves an open wait and continues the run to its next stop. The
+    /// resolution is on record when this returns
+    /// [`crate::HarnessError::Fenced`], and the worker that claimed the run
+    /// goes on from it.
     pub async fn signal(
         &mut self,
         run: &RunId,
@@ -156,7 +159,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         reason: StopReason,
         detail: Option<&str>,
     ) -> Result<RunState, crate::HarnessError> {
-        self.end(run, None, reason, detail).await
+        let state = self.load(run).await?;
+        self.end(state, None, None, reason, detail).await
     }
 
     /// Journals a run that ends before any model call: `RunStarted` from
@@ -168,19 +172,22 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         reason: StopReason,
         detail: Option<&str>,
     ) -> Result<RunState, crate::HarnessError> {
-        self.end(&input.run, Some(input), reason, detail).await
+        let state = self.load(&input.run).await?;
+        self.end(state, None, Some(input), reason, detail).await
     }
 
-    async fn end(
+    /// Ends the run with what [`stop_batch`] derives. Writes at `epoch`, or at
+    /// the journal's epoch when it is `None`.
+    pub(super) async fn end(
         &mut self,
-        run: &RunId,
+        state: RunState,
+        epoch: Option<Epoch>,
         start: Option<&Input>,
         reason: StopReason,
         detail: Option<&str>,
     ) -> Result<RunState, crate::HarnessError> {
-        let state = self.load(run).await?;
         let state = self
-            .write_derived(state, None, |state| {
+            .write_derived(state, epoch, |state| {
                 stop_batch(state, start, reason, detail)
             })
             .await?;
@@ -229,10 +236,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 return Ok(state);
             }
             let fence = Fence::new(epoch.unwrap_or(state.epoch));
-            let key = match epoch {
-                Some(_) => step_key(&state.id, fence.epoch, state.seq, batch[0].kind()),
-                None => stop_key(&state.id, state.seq),
-            };
+            let key = stop_key(&state.id, state.seq);
             state = match self.write_batch_step(state, fence, key, &batch).await {
                 Ok(state) => state,
                 Err(WriteError::Conflict(s, _) | WriteError::Cancelled(s)) => *s,
@@ -289,10 +293,9 @@ fn stop_batch(
 /// The next write of a fired token's stop, from the folded state alone, so a
 /// rerun after a crash writes the same. Running tools get `ToolDone`
 /// `Cancelled` and the run gets `RunStopping`, then `RunEnded` as any closing
-/// run does. A running `Effect::Once` tool is lost as in a crash instead, and
-/// its `ToolLost` keeps the cancel: the run parks on the unknown outcome, and
-/// `next` stops it once the host has answered. A run already parked on an
-/// unknown outcome gets nothing, so this cancel is on no record.
+/// run does. A running `Effect::Once` tool gets a `ToolLost` that keeps the
+/// cancel, and the run parks until the host answers. A run already parked on
+/// an unknown outcome gets nothing.
 pub(super) fn cancel_batch(state: &RunState, start: &Event, detail: Option<&str>) -> Vec<Event> {
     use crate::State as S;
     let stopping = Event::RunStopping {

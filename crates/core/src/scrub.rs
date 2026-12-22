@@ -165,7 +165,7 @@ pub(crate) async fn scrub_event<G: Engine>(
         }
         Event::HistoryEdited { edit, .. } => {
             messages(guard, &mut edit.insert).await?;
-            // Fold reads the reserved source as a kind.
+            // Fold recognizes a compaction by this value, so no guard rewrites it.
             if edit.source.as_deref() != Some(COMPACT) {
                 slot_opt(guard, &mut edit.source).await?;
             }

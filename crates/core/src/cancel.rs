@@ -21,16 +21,16 @@ use std::thread::{self, ThreadId};
 /// Fired on a run already parked on an unknown outcome, a token writes
 /// nothing. [`crate::Agent::stop`] ends such a run.
 ///
-/// A token that fires before a `start_background` call has started its child
-/// starts none. Once the child has started, the runner first records
+/// A `start_background` call that sees the token before it starts its child
+/// starts none. One that has started its child in this drive first records
 /// `ChildSpawned` and the call's `ToolDone`, so the parent names the child.
 ///
 /// Once `cancel` returns, the call's text no longer reaches the delta sink,
 /// whether or not the runner has seen the cancel yet.
 ///
-/// A token stays fired. It is on no record until the runner writes the stop
-/// or that `ToolLost`: a worker that crashes before leaves the run as a crash
-/// does.
+/// A token stays fired. It is not journaled until the runner writes the stop
+/// or that `ToolLost`. A worker that crashes before then leaves the run as
+/// any crash does.
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken(Arc<Inner>);
 

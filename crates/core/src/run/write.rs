@@ -182,8 +182,8 @@ pub(super) struct Fence<'a> {
 }
 
 impl<'a> Fence<'a> {
-    /// An operator command, the cancel bookkeeping, or the record of a child
-    /// that has started. No token stops it.
+    /// A write no token stops: an operator command, the stop a token or a
+    /// redaction failure causes, or the record of a started child.
     pub(super) fn new(epoch: Epoch) -> Self {
         Self {
             epoch,
@@ -345,18 +345,18 @@ pub(super) fn step_key(run: &RunId, epoch: Epoch, seq: Seq, kind: EventKind) -> 
     ))
 }
 
-/// A claim's key, with a token no other drive has. Two workers that read the
-/// same journal claim the same epoch at the same seq. Under one key the
-/// journal would take the second claim for a retry of the first, and both
-/// workers would drive the run.
+/// A claim's key, with a random nonce. Two workers that read the same journal
+/// claim the same epoch at the same seq. Under one key the journal would take
+/// the second claim for a retry of the first, and both would drive the run.
 pub(super) fn claim_key(run: &RunId, epoch: Epoch, seq: Seq) -> IdemKey {
     let step = step_key(run, epoch, seq, EventKind::RunClaimed);
-    let token = RandomState::new().hash_one(());
-    IdemKey::new(format!("{step}:{token:016x}"))
+    let nonce = RandomState::new().hash_one(());
+    IdemKey::new(format!("{step}:{nonce:016x}"))
 }
 
-/// A host stop's key, apart from the driver's keys so a worker still driving
-/// the run gets a conflict and folds the stop.
+/// A stop's key, for a host's and a fired token's alike. It differs from the
+/// driver's keys, so a worker still driving the run gets a conflict and folds
+/// the stop.
 pub(super) fn stop_key(run: &RunId, seq: Seq) -> IdemKey {
     IdemKey::new(format!("{run}:stop:{}", seq.as_u64()))
 }

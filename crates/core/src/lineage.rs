@@ -5,8 +5,8 @@
 //! and no randomness. Only the child's journal is written here. The runner
 //! records `ChildSpawned` on the parent.
 //!
-//! [`unfinished_children`] returns every child run that has not ended, or
-//! whose end its parent has not recorded. The host supplies the run list.
+//! [`unfinished_children`] returns child runs that have not ended, or whose
+//! end the parent has not recorded. The host supplies the run list.
 
 use std::future::Future;
 
@@ -94,8 +94,8 @@ pub struct Started {
 /// Returns the child id after that start is durable, plus the `ChildSpawned`
 /// event the caller must append on the parent. The same call again is a
 /// no-op on the child journal and returns the same values, however far the
-/// child has run. A child that started another way is
-/// [`HarnessError::Idempotency`].
+/// child has run. If the child's journal starts with any other event, this
+/// returns [`HarnessError::Idempotency`].
 pub async fn start_child<J: Journal>(
     journal: &J,
     parent: &RunId,
@@ -164,11 +164,10 @@ pub trait LineageReader: Journal {
     ) -> impl Future<Output = Result<Vec<RunId>, HarnessError>> + Send;
 }
 
-/// Child runs that [`crate::Agent::run_child`] still has work for: those that
-/// have not ended, and those that ended when their worker died before the
-/// parent recorded it. `run_child` on an ended child runs nothing and delivers
-/// that report. A child whose parent has no journal is left out, because its
-/// report has nowhere to go.
+/// Child runs that have not ended, and ended ones whose end the parent has
+/// not recorded, as when a worker died in between. [`crate::Agent::run_child`]
+/// on an ended child runs nothing and delivers that report. A child whose
+/// parent has no journal is left out, because its report has nowhere to go.
 ///
 /// The host passes every run id it can see (for example [`crate::MemJournal::run_ids`]).
 /// This function does not discover runs. A Postgres journal will plug the same

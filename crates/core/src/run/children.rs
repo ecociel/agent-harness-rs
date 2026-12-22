@@ -11,7 +11,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     /// so a child cannot drop the parent's gate, recover, or other hooks.
     ///
     /// A panic inside the child run is caught here. The child ends `Failed`
-    /// and still appends `ChildCompleted` to its parent.
+    /// and still appends `ChildCompleted` to its parent, unless another worker
+    /// has claimed the child, which is [`crate::HarnessError::Fenced`].
     pub async fn run_child(
         &mut self,
         child: &RunId,
@@ -48,7 +49,13 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     .copied()
                     .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
                 let detail = text.map_or("panicked".into(), |text| format!("panicked: {text}"));
-                let state = self.stop(child, StopReason::Failed, Some(&detail)).await?;
+                // A drive claims at most once, so a takeover's epoch is higher.
+                let claimed = Epoch::new(state.epoch.as_u64().saturating_add(1));
+                let state = self.load(child).await?;
+                let epoch = Some(state.epoch.min(claimed));
+                let state = self
+                    .end(state, epoch, None, StopReason::Failed, Some(&detail))
+                    .await?;
                 Ok(Outcome::Done(state))
             }
         }
@@ -58,8 +65,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     ///
     /// Writes nothing when `child` is not this parent's child or has no matching
     /// wait, which is [`crate::ResolveError::NoSuchWait`]. Re-delivering the same
-    /// message is `Ok` and writes nothing, unless `child` waits for a person
-    /// again. The message then answers that wait.
+    /// message is `Ok`, writes nothing and drives nothing, unless `child` has
+    /// another user wait open, which the message then answers.
     pub async fn steer(
         &mut self,
         parent: &RunId,
@@ -68,7 +75,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         cancel: &CancelToken,
     ) -> Result<RunState, crate::ResolveError> {
         self.require_child(parent, child).await?;
-        let (wait, opened) = self.steer_target(child, message).await?;
+        let (wait, opened, answered) = self.steer_target(child, message).await?;
         let state = self
             .record_child_fact(
                 parent,
@@ -83,8 +90,10 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 },
             )
             .await?;
-        self.signal(child, &wait, Signal::value(message, None), cancel)
-            .await?;
+        if !answered {
+            self.signal(child, &wait, Signal::value(message, None), cancel)
+                .await?;
+        }
         Ok(state)
     }
 
@@ -171,14 +180,14 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     }
 
     /// The user wait `message` answers on `child`, with the seq of the record
-    /// that opened it: the first open one, or the latest one this message
-    /// already resolved. A wait id may open again, so the seq tells its
-    /// openings apart.
+    /// that opened it and whether the message has already resolved it: the
+    /// first open one, or the latest one this message resolved. A wait id may
+    /// open again, so the seq tells its openings apart.
     async fn steer_target(
         &self,
         child: &RunId,
         message: &str,
-    ) -> Result<(WaitId, Seq), crate::ResolveError> {
+    ) -> Result<(WaitId, Seq, bool), crate::ResolveError> {
         let signal = scrub::scrub_signal(&self.guard, Signal::value(message, None)).await?;
         let log = self.journal.read(child, Seq::new(0)).await?;
         let mut open: Vec<(WaitId, Seq)> = Vec::new();
@@ -209,12 +218,14 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         }
         // A stop closes a run's waits without resolving them.
         let waits = fold(child, &log)?.waits;
-        let target = if waits.iter().any(|wait| matches!(wait, Wait::User { .. })) {
-            open.into_iter().next()
-        } else {
+        let answered = !waits.iter().any(|wait| matches!(wait, Wait::User { .. }));
+        let target = if answered {
             steered
+        } else {
+            open.into_iter().next()
         };
-        target.ok_or(crate::ResolveError::NoSuchWait)
+        let (wait, opened) = target.ok_or(crate::ResolveError::NoSuchWait)?;
+        Ok((wait, opened, answered))
     }
 
     /// Appends `ChildCompleted` to the parent at the parent's epoch. No claim.

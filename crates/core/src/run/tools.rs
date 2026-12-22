@@ -494,8 +494,7 @@ pub(super) fn required(calls: &[CallId]) -> Result<CallId, crate::HarnessError> 
         .ok_or_else(|| crate::HarnessError::Unavailable("step had no call".into()))
 }
 
-/// The key `call` starts under: the one it kept from a run lost in a crash,
-/// else a new one.
+/// The key `call` starts under: the one it kept from a crash, else a new one.
 pub(super) fn tool_key(state: &RunState, call: &CallId) -> IdemKey {
     let lost = state.calls.iter().find(|c| &c.call.id == call);
     lost.and_then(|c| c.key.clone())

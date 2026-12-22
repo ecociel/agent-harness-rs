@@ -44,9 +44,11 @@ pub struct CallState {
     pub resolved: Vec<ResolvedWait>,
     pub started: Option<Effect>,
     /// The key the call started under. A call lost in a crash keeps it for
-    /// its rerun, unless its effect is [`Effect::Once`]. A wait the tool asks
-    /// for, or a ruling that changes the arguments, ends it.
+    /// its reruns, unless its effect is [`Effect::Once`] or a ruling changes
+    /// the arguments. Otherwise a wait the tool asks for ends it.
     pub key: Option<IdemKey>,
+    /// An earlier run of the call was lost, so it may have taken effect.
+    pub lost: bool,
     pub outcome: Option<ToolOutcome>,
 }
 
@@ -141,7 +143,7 @@ pub struct RunState {
     /// Non-compact `HistoryEdited` events in the current turn.
     pub context_edits: u32,
     pub pending_user: Vec<String>,
-    /// A token fired while a call ran that nobody may run twice. The run ends
+    /// Set when a token fired while an [`Effect::Once`] call ran. The run ends
     /// `Cancelled` once no unknown outcome is open.
     pub cancelled: Option<Cancelled>,
     /// The call a run from `run_call` makes. Such a run asks no model and
@@ -386,7 +388,6 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             c.decision = Some(decision.clone());
             c.tags = tags.clone();
             c.arguments = arguments.clone();
-            // A key names one effect, so other arguments need another key.
             if c.runs() != ran {
                 c.key = None;
             }
@@ -433,6 +434,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 s.cancelled = cancelled.clone();
             }
             let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
+            c.lost = true;
             match c.started.take() {
                 Some(Effect::Read | Effect::Idempotent | Effect::Atomic) => c.decision = None,
                 Some(Effect::Once) | None => {
@@ -447,10 +449,11 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
         }
         Event::ToolAwaited { call, wait, tags } => {
             let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
-            if c.started.take().is_none() {
-                return Err(illegal());
+            let effect = c.started.take().ok_or_else(illegal)?;
+            // The run that asked did nothing yet, but a lost one may have.
+            if !c.lost || effect == Effect::Once {
+                c.key = None;
             }
-            c.key = None;
             c.decision = Some(Decision::Await { wait: wait.clone() });
             c.tags = tags.clone();
             open_wait(&mut s, wait);
@@ -586,10 +589,6 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     c.outcome = Some(ToolOutcome::Unknown);
                 }
             }
-            // A call that started may have run, so it never reads as skipped.
-            for c in s.calls.iter_mut().filter(|c| c.started.is_some()) {
-                c.outcome.get_or_insert(ToolOutcome::Unknown);
-            }
             close_batch(&mut s);
             s.pending_model = None;
             s.retry = None;
@@ -724,6 +723,7 @@ fn open_call(call: &ToolCall) -> CallState {
         resolved: Vec::new(),
         started: None,
         key: None,
+        lost: false,
         outcome: call
             .invalid
             .clone()
@@ -731,8 +731,7 @@ fn open_call(call: &ToolCall) -> CallState {
     }
 }
 
-/// Why the ids of a reply's calls cannot name its calls, if they cannot. A
-/// call's gate, result and waits all find it by its id.
+/// The first empty or repeated call id in a reply, as an error message.
 pub(crate) fn unusable_ids(calls: &[ToolCall]) -> Option<String> {
     let mut seen = BTreeSet::new();
     calls.iter().find_map(|call| {
@@ -812,11 +811,15 @@ fn end_stored(s: &mut RunState, ran: bool) {
         .map(|m| m.content.clone());
 }
 
-/// Answers every call in the history and empties the batch.
+/// Answers every call in the history and empties the batch. A call that may
+/// have run never reads as skipped.
 fn close_batch(s: &mut RunState) {
     let defaults = ToolTexts::default();
     let texts = s.pin.as_ref().map_or(&defaults, |pin| &pin.texts);
-    for c in s.calls.drain(..) {
+    for mut c in s.calls.drain(..) {
+        if c.started.is_some() || c.lost {
+            c.outcome.get_or_insert(ToolOutcome::Unknown);
+        }
         let content = reply(&c, texts);
         s.history.push(Message {
             tool_call_id: Some(c.call.id),
@@ -1206,6 +1209,7 @@ pub(crate) mod tests {
             resolved: Vec::new(),
             started: Some(Effect::Read),
             key: None,
+            lost: false,
             outcome: None,
         });
         assert!(!fold_one(state, &rec(1, event)).unwrap().tainted);
@@ -1892,6 +1896,7 @@ pub(crate) mod tests {
             resolved: Vec::new(),
             started: None,
             key: None,
+            lost: false,
             outcome: None,
         };
         let suspended = |wait: Wait, with_call: bool| {
@@ -2152,6 +2157,7 @@ pub(crate) mod tests {
             resolved: Vec::new(),
             started: None,
             key: None,
+            lost: false,
             outcome: None,
         });
         s.waits.push(wait.clone());
@@ -2213,6 +2219,7 @@ pub(crate) mod tests {
             resolved: Vec::new(),
             started: None,
             key: None,
+            lost: false,
             outcome: None,
         });
         s.undelivered.push(Completion {
@@ -2277,6 +2284,7 @@ pub(crate) mod tests {
             resolved: Vec::new(),
             started: None,
             key: None,
+            lost: false,
             outcome: Some(ToolOutcome::Ok {
                 content: "42".into(),
                 meta: None,

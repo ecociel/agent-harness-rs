@@ -457,6 +457,34 @@ fn a_call_rerun_after_a_wait_gets_a_new_key_unless_an_earlier_run_was_lost() {
     }
 }
 
+#[test]
+fn each_run_of_a_once_call_has_its_own_key_after_a_loss_and_a_wait() {
+    let case = input("once-sign-in");
+    let charge = fun("charge", Effect::Once, |ctx| {
+        let signed_in = |held: &crate::ResolvedWait| matches!(held.wait, Wait::Connector { .. });
+        if ctx.resolved.iter().any(signed_in) {
+            return Ok("charged");
+        }
+        Err(ToolError::Await {
+            wait: Wait::Connector {
+                id: WaitId::new("sign-in"),
+                call: ctx.call.id.clone(),
+            },
+            tags: vec![],
+        })
+    });
+    let replies = vec![Ok(call("c1", "charge")), Ok(text("done"))];
+    let mut worker = died_mid_call(&case, tools(&[&charge]), HookList::new(), replies);
+    for signal in [Signal::rerun(None), Signal::approved(None)] {
+        let state = parked(ready(worker.run(&case, &CancelToken::new())));
+        ready(worker.resolve_wait(&case.run, state.waits[0].id(), signal)).unwrap();
+    }
+    done(ready(worker.run(&case, &CancelToken::new())));
+    let keys = charge.keys();
+    let distinct: std::collections::BTreeSet<_> = keys.iter().collect();
+    assert_eq!((keys.len(), distinct.len()), (3, 3), "{keys:?}");
+}
+
 /// The arguments a gate sets on its nth ask.
 type Arguments = fn(usize) -> Value;
 

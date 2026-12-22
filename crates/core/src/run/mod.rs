@@ -36,7 +36,7 @@
 //! against it. Once it fires, step writes are refused, and the runner
 //! appends only the stop that `cancel_batch` derives from the folded state,
 //! at the drive's epoch, so a takeover worker's claim fences it. A spawn
-//! that has started its child is recorded before that stop.
+//! that started its child in this drive is recorded before that stop.
 //!
 //! `start_background` is a runner builtin. When the pin lists it, the model
 //! sees its spec. The runner starts the child, then appends `ChildSpawned`
@@ -242,8 +242,8 @@ impl<J, M, C, W, G> Agent<J, M, C, W, G> {
 
 impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
     /// Runs until the run ends or parks, or until `cancel` fires. Returns
-    /// [`crate::HarnessError::Fenced`] once another worker has claimed the run,
-    /// which that worker then drives.
+    /// [`crate::HarnessError::Fenced`] when another worker claims the run
+    /// during this call, unless the run has already ended or parked.
     pub async fn run(
         &mut self,
         input: &Input,
@@ -615,7 +615,6 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             .as_ref()
             .and_then(|pin| pin.max_model_attempts)
             .unwrap_or(3);
-        // Each fallback model gets one call on top of the pinned model's.
         let fallbacks = state.pin.as_ref().map_or(0, |p| p.fallback_models.len());
         let max_calls = max_attempts.saturating_add(u32::try_from(fallbacks).unwrap_or(u32::MAX));
         let mut billed = Usage::default();

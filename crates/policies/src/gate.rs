@@ -109,9 +109,9 @@ impl Hooks for DenyTainted {
 
 /// Parks matching tool calls on an explicit approval wait before execution.
 ///
-/// The wait id is `approve-{turn}-{call id}`. A provider may give calls of two
-/// turns one id, so the turn keeps a late signal for one from approving the
-/// other.
+/// The wait id is `approve-{turn}-{call id}`. A provider may reuse a call id
+/// in a later turn, and the turn keeps a late signal for the earlier call from
+/// approving the later one.
 #[derive(Clone, Debug)]
 pub struct RequireApproval {
     matcher: ToolMatcher,
