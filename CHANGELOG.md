@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Fixes from an audit of the agent loop and its callbacks. `SCHEMA_VERSION` stays `10`, and journals written by 0.5.0 fold.
+Fixes from an audit of the agent loop and its callbacks (#106). `SCHEMA_VERSION` stays `10`, and journals written by 0.5.0 fold.
 
 ### Fixed
 
