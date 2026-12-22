@@ -88,6 +88,8 @@ impl DefaultRecover {
         }
     }
 
+    /// Asks for one compaction a turn. The compactor alone knows whether the
+    /// history can shrink, and the runner ends the run when it has no plan.
     fn context_length(&self, state: &RunState) -> Recovery {
         if !self.compact_on_context_length {
             return Recovery::GiveUp;
@@ -97,7 +99,7 @@ impl DefaultRecover {
             .as_ref()
             .is_some_and(|pin| pin.compact_tokens.is_some());
         let blocked = state.block_through.is_some_and(|b| b >= state.turn);
-        if on && !blocked && crate::compact::cut(&state.history).is_some() {
+        if on && !blocked {
             return Recovery::Retry {
                 after: Duration::ZERO,
             };
