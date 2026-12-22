@@ -9,6 +9,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::compact::COMPACT;
 use crate::tool::ToolSpec;
 use crate::{
     Decision, Event, HistoryEdit, Message, ModelError, Request, RunInput, RunState, StopReason,
@@ -230,7 +231,8 @@ impl HookList {
 
     pub async fn context(&self, state: &RunState, history: &[Message]) -> Option<Event> {
         for (hook, entry) in self.iter() {
-            if let Some(edit) = entry.context(state, history).await {
+            if let Some(mut edit) = entry.context(state, history).await {
+                edit.source.take_if(|source| source == COMPACT);
                 return Some(Event::HistoryEdited {
                     hook: hook.to_owned(),
                     edit,

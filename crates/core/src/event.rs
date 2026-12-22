@@ -198,6 +198,8 @@ pub struct HistoryEdit {
     pub to: u32,
     #[serde(rename = "with", default, skip_serializing_if = "Vec::is_empty")]
     pub insert: Vec<crate::model::Message>,
+    /// Where the edit came from. `compact` is reserved for the runner's own
+    /// compaction, and a hook's edit that claims it loses its source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// Model spend for this edit. Empty for a hook that did not call a model.

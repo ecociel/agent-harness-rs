@@ -4,6 +4,7 @@ use std::future::Future;
 
 use serde_json::Value;
 
+use crate::compact::COMPACT;
 use crate::request::{self, RequestRecord};
 use crate::{
     Decision, Event, HarnessError, Message, Request, Resolution, ResponseFormat, RevealError,
@@ -164,7 +165,10 @@ pub(crate) async fn scrub_event<G: Engine>(
         }
         Event::HistoryEdited { edit, .. } => {
             messages(guard, &mut edit.insert).await?;
-            slot_opt(guard, &mut edit.source).await?;
+            // Fold reads the reserved source as a kind.
+            if edit.source.as_deref() != Some(COMPACT) {
+                slot_opt(guard, &mut edit.source).await?;
+            }
         }
         Event::ModelDone { reply, .. } => one_message(guard, reply).await?,
         Event::ToolGated {

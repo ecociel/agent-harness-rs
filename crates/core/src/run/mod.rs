@@ -67,6 +67,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use crate::compact::COMPACT;
 use crate::fold::unusable_ids;
 use crate::lineage::{ChildLimits, ChildPin, narrow_pin};
 use crate::scrub::{self, Engine, NoopEngine};
@@ -678,7 +679,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             from: plan.from,
             to: plan.to,
             insert,
-            source: Some("compact".into()),
+            source: Some(COMPACT.into()),
             usage: response.usage,
         };
         let key = compact_key(&state.id, target_turn);
@@ -687,7 +688,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             fence,
             key,
             Event::HistoryEdited {
-                hook: "compact".into(),
+                hook: COMPACT.into(),
                 edit,
             },
         )
@@ -739,7 +740,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 from: 0,
                 to: 0,
                 insert: Vec::new(),
-                source: Some("compact".into()),
+                source: Some(COMPACT.into()),
                 usage,
             },
         };

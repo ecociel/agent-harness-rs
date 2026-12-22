@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use crate::compact::COMPACT;
 use crate::{
     CallId, Cancelled, ChildKey, Completion, Decision, EDGES, Effect, Epoch, Event, FinishReason,
     HarnessError, IdemKey, Message, ParentRef, Pin, Recorded, Recovery, Resolution, Role, RunId,
@@ -261,7 +262,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             }
             s.history.splice(start..end, edit.insert.iter().cloned());
             s.usage = s.usage.add(&edit.usage);
-            if hook == "compact" {
+            if hook == COMPACT && edit.source.as_deref() == Some(COMPACT) {
                 let served = if s.compact_now {
                     s.turn
                 } else {

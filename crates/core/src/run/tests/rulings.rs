@@ -576,6 +576,49 @@ fn a_context_hook_named_compact_gets_the_edit_cap_of_any_hook() {
     }
 }
 
+/// Wants a compaction at every ask, as one whose summary is still too long.
+/// Gives up after 20.
+struct Eager(Arc<AtomicUsize>);
+
+impl crate::Compactor for Eager {
+    fn plan(&self, state: &RunState, _: bool) -> Option<CompactionPlan> {
+        (self.0.load(Ordering::SeqCst) < 20).then(|| CompactionPlan {
+            from: 0,
+            to: 1,
+            request: Request {
+                model: "m".into(),
+                messages: state.history[..1].to_vec(),
+                tools: Vec::new(),
+                max_tokens: None,
+                temperature: None,
+                response_format: None,
+            },
+        })
+    }
+
+    fn summarize<'a>(
+        &'a self,
+        _: &'a ModelContext,
+        _: Request,
+    ) -> pin::Pin<Box<dyn Future<Output = Result<Response, ModelError>> + Send + 'a>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(text("summary"))))
+    }
+}
+
+/// `Shout` rewrites every text it sees, the word "compact" too.
+#[test]
+fn a_turn_compacts_once_whatever_the_guard_rewrites() {
+    let case = input("guarded-compaction");
+    let summaries = Arc::new(AtomicUsize::new(0));
+    let mut worker = agent(vec![Ok(text("done"))], ToolRegistry::new(), HookList::new())
+        .with_guard(Shout { streams: false })
+        .with_compactor(Eager(summaries.clone()));
+    let state = done(ready(worker.run(&case, &CancelToken::new())));
+    assert_eq!(answer(&state).as_deref(), Some("DONE"));
+    assert_eq!(summaries.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn a_call_that_ran_reads_as_unknown_when_the_guard_fails_on_its_result() {
     let case = input("receipt");
