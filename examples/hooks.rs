@@ -143,7 +143,7 @@ fn main() {
     assert_eq!(parked.state, State::Suspended);
     assert!(matches!(
         &parked.waits[0],
-        Wait::Approval { id, call } if id.as_str() == "approve-c4" && call.as_str() == "c4"
+        Wait::Approval { id, call } if id.as_str() == "approve-4-c4" && call.as_str() == "c4"
     ));
 
     let done = support::block_on(agent.signal(

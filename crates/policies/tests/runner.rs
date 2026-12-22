@@ -1074,7 +1074,7 @@ fn require_approval_by_risk_allows_reads_parks_writes_and_handles_rejection_and_
             1,
             0,
             &[Wait::Approval {
-                id: WaitId::new("approve-c2"),
+                id: WaitId::new("approve-2-c2"),
                 call: CallId::new("c2"),
             }][..],
         )
@@ -1082,7 +1082,7 @@ fn require_approval_by_risk_allows_reads_parks_writes_and_handles_rejection_and_
 
     let done = ready(reject_worker.signal(
         &reject_input.run,
-        &WaitId::new("approve-c2"),
+        &WaitId::new("approve-2-c2"),
         Signal::rejected("not authorized", Some("ops".into())),
         &CancelToken::new(),
     ))
@@ -1117,7 +1117,7 @@ fn require_approval_by_risk_allows_reads_parks_writes_and_handles_rejection_and_
             tags,
             ..
         } if call.as_str() == "c2"
-            && id.as_str() == "approve-c2"
+            && id.as_str() == "approve-2-c2"
             && hook == "require_approval"
             && tags == &[Tag {
                 key: "policy".into(),
@@ -1151,10 +1151,10 @@ fn require_approval_by_risk_allows_reads_parks_writes_and_handles_rejection_and_
     else {
         panic!("write call did not park for approval");
     };
-    assert_eq!(parked.waits[0].id(), &WaitId::new("approve-c3"));
+    assert_eq!(parked.waits[0].id(), &WaitId::new("approve-1-c3"));
     let granted = ready(approve_worker.signal(
         &approve_input.run,
-        &WaitId::new("approve-c3"),
+        &WaitId::new("approve-1-c3"),
         Signal::approved(Some("ops".into())),
         &CancelToken::new(),
     ))

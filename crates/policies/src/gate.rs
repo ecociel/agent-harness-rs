@@ -108,6 +108,10 @@ impl Hooks for DenyTainted {
 }
 
 /// Parks matching tool calls on an explicit approval wait before execution.
+///
+/// The wait id is `approve-{turn}-{call id}`. A provider may give calls of two
+/// turns one id, so the turn keeps a late signal for one from approving the
+/// other.
 #[derive(Clone, Debug)]
 pub struct RequireApproval {
     matcher: ToolMatcher,
@@ -140,13 +144,13 @@ impl RequireApproval {
 impl Hooks for RequireApproval {
     fn before_tool<'a>(
         &'a self,
-        _state: &'a RunState,
+        state: &'a RunState,
         call: &'a ToolCall,
         spec: Option<&'a ToolSpec>,
     ) -> HookFuture<'a, Option<Gate>> {
         hook_ready(self.matcher.matches(call, spec).then(|| {
             Gate::await_wait(Wait::Approval {
-                id: WaitId::new(format!("approve-{}", call.id)),
+                id: WaitId::new(format!("approve-{}-{}", state.turn, call.id)),
                 call: call.id.clone(),
             })
             .with_tag("policy", "require_approval")
@@ -267,7 +271,7 @@ mod tests {
         let danger_spec = spec("shell", Risk::Dangerous);
 
         let want_gate = Gate::await_wait(Wait::Approval {
-            id: WaitId::new("approve-c1"),
+            id: WaitId::new("approve-0-c1"),
             call: CallId::new("c1"),
         })
         .with_tag("policy", "require_approval");
@@ -320,7 +324,7 @@ mod tests {
                 by: Some(ref name),
                 ref tags,
                 ..
-            } if id.as_str() == "approve-c1"
+            } if id.as_str() == "approve-0-c1"
                 && call.as_str() == "c1"
                 && name == "require_approval"
                 && tags == &[Tag {
