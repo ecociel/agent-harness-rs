@@ -586,6 +586,10 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                     c.outcome = Some(ToolOutcome::Unknown);
                 }
             }
+            // A call that started may have run, so it never reads as skipped.
+            for c in s.calls.iter_mut().filter(|c| c.started.is_some()) {
+                c.outcome.get_or_insert(ToolOutcome::Unknown);
+            }
             close_batch(&mut s);
             s.pending_model = None;
             s.retry = None;

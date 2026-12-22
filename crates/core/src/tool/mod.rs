@@ -67,7 +67,8 @@ pub enum ToolOutcome {
     Failed {
         message: String,
     },
-    /// The call started and no result was recorded before a crash.
+    /// The call started and no result was recorded, because its worker died
+    /// or the run stopped first.
     Unknown,
 }
 
