@@ -572,7 +572,8 @@ pub enum Event {
     /// A started call ended without a result because it needs `wait` first,
     /// such as a sign-in. `tags` describe the wait for a client, as a gate's
     /// tags describe its ruling. The run parks, and the resolution reruns or
-    /// settles the call as it would a gate's wait. Absent before schema 9.
+    /// settles the call as it would a gate's wait. A wait for a child that
+    /// has already completed does not park. Absent before schema 9.
     ToolAwaited {
         call: CallId,
         wait: Wait,

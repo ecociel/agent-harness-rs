@@ -144,9 +144,10 @@ pub enum ToolError {
     /// wait would. A connector resolved `Approved` or `Rerun` gates the call
     /// again and runs it under a new key, and the tool finds the wait in
     /// [`ToolCtx::resolved`]. `Rejected` or `Expired` settles the call as
-    /// denied, and the run goes on. Use a new id each time, such as one made
-    /// from [`ToolCtx::key`], so a late signal meant for an earlier wait
-    /// cannot resolve this one.
+    /// denied, and the run goes on. A wait for a child that has already
+    /// completed settles the call and does not park. Use a new id each time,
+    /// such as one made from [`ToolCtx::key`], so a late signal meant for an
+    /// earlier wait cannot resolve this one.
     #[error("waiting on {}", .wait.id().as_str())]
     Await { wait: Wait, tags: Vec<Tag> },
 }
