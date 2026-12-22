@@ -1,7 +1,5 @@
 //! Background child runs: start, run, steer, cancel, and complete the parent.
 
-use std::collections::BTreeSet;
-
 use super::*;
 use crate::fold::credited;
 use crate::lineage::reported;
@@ -60,7 +58,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     ///
     /// Writes nothing when `child` is not this parent's child or has no matching
     /// wait, which is [`crate::ResolveError::NoSuchWait`]. Re-delivering the same
-    /// signal is `Ok` and appends no second resolution.
+    /// message is `Ok` and writes nothing, unless `child` waits for a person
+    /// again. The message then answers that wait.
     pub async fn steer(
         &mut self,
         parent: &RunId,
@@ -69,11 +68,15 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         cancel: &CancelToken,
     ) -> Result<RunState, crate::ResolveError> {
         self.require_child(parent, child).await?;
-        let wait = self.steer_target(child, message).await?;
+        let (wait, opened) = self.steer_target(child, message).await?;
         let state = self
             .record_child_fact(
                 parent,
-                IdemKey::new(format!("{parent}:steer:{child}:{}", wait.as_str())),
+                IdemKey::new(format!(
+                    "{parent}:steer:{child}:{}:{}",
+                    opened.as_u64(),
+                    wait.as_str()
+                )),
                 Event::ChildSteered {
                     child: child.clone(),
                     message: message.to_owned(),
@@ -167,45 +170,51 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         }
     }
 
-    pub(super) async fn steer_target(
+    /// The user wait `message` answers on `child`, with the seq of the record
+    /// that opened it: the first open one, or the latest one this message
+    /// already resolved. A wait id may open again, so the seq tells its
+    /// openings apart.
+    async fn steer_target(
         &self,
         child: &RunId,
         message: &str,
-    ) -> Result<WaitId, crate::ResolveError> {
+    ) -> Result<(WaitId, Seq), crate::ResolveError> {
         let signal = scrub::scrub_signal(&self.guard, Signal::value(message, None)).await?;
-        let state = self.load(child).await?;
-        if let Some(id) = state.waits.iter().find_map(|wait| match wait {
-            Wait::User { id } => Some(id.clone()),
-            _ => None,
-        }) {
-            return Ok(id);
-        }
-        let logged = self.journal.read(child, Seq::new(0)).await?;
-        let user_waits: BTreeSet<WaitId> = logged
-            .iter()
-            .filter_map(|rec| match &rec.event {
+        let log = self.journal.read(child, Seq::new(0)).await?;
+        let mut open: Vec<(WaitId, Seq)> = Vec::new();
+        let mut steered = None;
+        for rec in &log {
+            match &rec.event {
                 Event::ToolGated {
                     decision:
                         Decision::Await {
                             wait: Wait::User { id },
                         },
                     ..
-                } => Some(id.clone()),
-                _ => None,
-            })
-            .collect();
-        logged
-            .iter()
-            .rev()
-            .find_map(|rec| match &rec.event {
-                Event::WaitResolved { wait, signal: prev }
-                    if prev == &signal && user_waits.contains(wait) =>
-                {
-                    Some(wait.clone())
                 }
-                _ => None,
-            })
-            .ok_or(crate::ResolveError::NoSuchWait)
+                | Event::ToolAwaited {
+                    wait: Wait::User { id },
+                    ..
+                } => open.push((id.clone(), rec.seq)),
+                Event::WaitResolved { wait, signal: prev } => {
+                    if let Some(at) = open.iter().position(|(id, _)| id == wait) {
+                        let opening = open.remove(at);
+                        if prev == &signal {
+                            steered = Some(opening);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A stop closes a run's waits without resolving them.
+        let waits = fold(child, &log)?.waits;
+        let target = if waits.iter().any(|wait| matches!(wait, Wait::User { .. })) {
+            open.into_iter().next()
+        } else {
+            steered
+        };
+        target.ok_or(crate::ResolveError::NoSuchWait)
     }
 
     /// Appends `ChildCompleted` to the parent at the parent's epoch. No claim.
