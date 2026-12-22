@@ -121,7 +121,9 @@ pub trait Hooks: Send + Sync {
     }
 
     /// Mutates the reply in place. The runner journals the final reply
-    /// on `ModelDone`, not a separate hook event.
+    /// on `ModelDone`, not a separate hook event. A final reply with an empty
+    /// or a repeated tool call id is a failed model call instead: `recover`
+    /// rules on it as [`crate::ErrorClass::Invalid`], and its usage counts.
     fn after_model<'a>(
         &'a self,
         _state: &'a RunState,

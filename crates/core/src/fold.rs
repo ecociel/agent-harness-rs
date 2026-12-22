@@ -298,11 +298,8 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             finish,
             ..
         } => {
-            let mut seen = BTreeSet::new();
-            for call in &reply.tool_calls {
-                if call.id.as_str().is_empty() || !seen.insert(call.id.as_str()) {
-                    return Err(illegal());
-                }
+            if unusable_ids(&reply.tool_calls).is_some() {
+                return Err(illegal());
             }
             s.usage = s.usage.add(usage);
             s.pending_model = None;
@@ -704,6 +701,18 @@ fn open_call(call: &ToolCall) -> CallState {
             .clone()
             .map(|message| ToolOutcome::Failed { message }),
     }
+}
+
+/// Why the ids of a reply's calls cannot name its calls, if they cannot. A
+/// call's gate, result and waits all find it by its id.
+pub(crate) fn unusable_ids(calls: &[ToolCall]) -> Option<String> {
+    let mut seen = BTreeSet::new();
+    calls.iter().find_map(|call| {
+        if call.id.as_str().is_empty() {
+            return Some(format!("empty tool call id: {}", call.name));
+        }
+        (!seen.insert(&call.id)).then(|| format!("repeated tool call id: {}", call.id))
+    })
 }
 
 fn call_mut<'a>(calls: &'a mut [CallState], id: &CallId) -> Option<&'a mut CallState> {

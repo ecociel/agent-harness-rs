@@ -67,6 +67,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use crate::fold::unusable_ids;
 use crate::lineage::{ChildLimits, ChildPin, narrow_pin};
 use crate::scrub::{self, Engine, NoopEngine};
 use crate::tool::{Effect, Risk, ToolSpec};
@@ -550,17 +551,29 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             return Ok(state);
         };
         ctx.deltas.close();
-        let event = match result {
+        let result = match result {
             Ok(response) => {
                 let mut reply = response.message();
                 self.hooks.after_model(&state, &mut reply).await;
-                Event::ModelDone {
-                    turn,
-                    reply,
-                    usage: response.usage,
-                    finish: response.finish,
+                match unusable_ids(&reply.tool_calls) {
+                    None => Ok(Event::ModelDone {
+                        turn,
+                        reply,
+                        usage: response.usage,
+                        finish: response.finish,
+                    }),
+                    Some(message) => Err(crate::ModelError {
+                        class: ErrorClass::Invalid,
+                        retry_after: None,
+                        usage: response.usage,
+                        message,
+                    }),
                 }
             }
+            Err(err) => Err(err),
+        };
+        let event = match result {
+            Ok(done) => done,
             Err(err) => self
                 .hooks
                 .recover(&state, &err)
