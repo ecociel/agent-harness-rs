@@ -1,5 +1,6 @@
 //! The runner reads the journal, folds it, and performs what `next` decides.
-//! `Sleep` awaits [`Clock`]. `Park` returns [`Outcome::Parked`] unless a
+//! `Sleep` awaits [`Clock`], and the drive then takes that time as passed
+//! whatever the clock reads. `Park` returns [`Outcome::Parked`] unless a
 //! timer wait is due, in which case the runner records `WaitResolved`. A
 //! drive does that once for each call, so a call that keeps asking for a due
 //! timer parks and reruns at the host's pace. `signal` appends with a stable
@@ -81,8 +82,9 @@ use crate::{
 /// Builtin that starts a durable child. Enabled when `Pin.tools` has this key.
 pub const START_BACKGROUND: &str = "start_background";
 
-/// Time for `Sleep`. The future is ready immediately for a test clock.
-/// `Park` does not call this.
+/// Time for `Sleep`. The future is ready immediately for a test clock. Once
+/// it is ready, the drive goes on as if `now` were at least `until`. `Park`
+/// does not call this.
 pub trait Clock: Send + Sync {
     fn now(&self) -> Timestamp;
     fn sleep_until(&self, until: Timestamp) -> impl Future<Output = ()> + Send;
@@ -290,6 +292,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         // different epoch in `state` is another worker's claim.
         let mut epoch = state.epoch;
         let mut claimed = false;
+        let mut slept = Timestamp::new(0);
         let mut expired = Vec::new();
         for _ in 0..max_steps {
             if cancel.is_cancelled() {
@@ -297,7 +300,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     .stop_cancelled(state, epoch, start, cancel.detail())
                     .await;
             }
-            let now = self.clock.now();
+            let now = self.clock.now().max(slept);
             let step = next(&state, now);
             if state.epoch != epoch && !matches!(step, Step::End | Step::Park) {
                 return Err(crate::HarnessError::Fenced(state.epoch));
@@ -367,6 +370,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                         .await
                         .is_some()
                     {
+                        slept = until;
                         let after = state.seq;
                         state = self.catch_up(state, after).await?;
                     }
