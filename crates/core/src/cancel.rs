@@ -16,6 +16,10 @@ use std::thread::{self, ThreadId};
 /// detail. A running `Effect::Once` tool gets `ToolLost`, as after a crash,
 /// and the run parks on that unknown outcome until the host answers it.
 ///
+/// A token that fires before a `start_background` call has started its child
+/// starts none. Once the child has started, the runner first records
+/// `ChildSpawned` and the call's `ToolDone`, so the parent names the child.
+///
 /// Once `cancel` returns, the call's text no longer reaches the delta sink,
 /// whether or not the runner has seen the cancel yet.
 ///

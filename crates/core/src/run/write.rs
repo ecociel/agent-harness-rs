@@ -182,7 +182,8 @@ pub(super) struct Fence<'a> {
 }
 
 impl<'a> Fence<'a> {
-    /// An operator command or the cancel bookkeeping. No token stops it.
+    /// An operator command, the cancel bookkeeping, or the record of a child
+    /// that has started. No token stops it.
     pub(super) fn new(epoch: Epoch) -> Self {
         Self {
             epoch,
@@ -202,7 +203,7 @@ impl<'a> Fence<'a> {
         self.cancel
     }
 
-    fn cancelled(&self) -> bool {
+    pub(super) fn cancelled(&self) -> bool {
         self.cancel.is_some_and(CancelToken::is_cancelled)
     }
 

@@ -35,7 +35,8 @@
 //! step and races the model call, tool calls, compaction and retry sleeps
 //! against it. Once it fires, step writes are refused, and the runner
 //! appends only the stop that `cancel_batch` derives from the folded state,
-//! at the drive's epoch, so a takeover worker's claim fences it.
+//! at the drive's epoch, so a takeover worker's claim fences it. A spawn
+//! that has started its child is recorded before that stop.
 //!
 //! `start_background` is a runner builtin. When the pin lists it, the model
 //! sees its spec. The runner starts the child, then appends `ChildSpawned`

@@ -366,6 +366,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             .last()
             .map(|rec| rec.seq)
             .unwrap_or(Seq::new(0));
+        if fence.cancelled() {
+            return Ok(state);
+        }
         let (Started { child, spawned }, child_pin) = match start_child(
             &self.journal,
             &state.id,
@@ -400,7 +403,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             outcome,
             untrusted: child_pin.tainted,
         };
-        self.write_batch_step(state, fence, key, &[spawned, done])
+        // The child exists, so the parent records it even once the token fires.
+        self.write_batch_step(state, Fence::new(fence.epoch), key, &[spawned, done])
             .await
     }
 
