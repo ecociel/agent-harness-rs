@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::*;
+use crate::lineage::reported;
 
 impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
     /// Advances a child by id. The host schedules; this reuses [`Self::run`].
@@ -243,12 +244,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 parent_state.state,
                 crate::State::Done | crate::State::Stopped | crate::State::Failed
             );
-            if let Some(known) = parent_state
-                .undelivered
-                .iter()
-                .chain(&parent_state.delivered)
-                .find(|have| have.child == state.id && have.end_seq == state.seq)
-            {
+            if let Some(known) = reported(&parent_state, &state.id, state.seq) {
                 if !terminal {
                     self.waker.wake(&parent, known).await;
                 }
