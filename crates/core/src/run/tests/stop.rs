@@ -54,7 +54,7 @@ fn stuck(effect: Effect) -> ToolRegistry {
     held(effect, &Arc::new(AtomicBool::new(false)))
 }
 
-fn held(effect: Effect, release: &Arc<AtomicBool>) -> ToolRegistry {
+pub(super) fn held(effect: Effect, release: &Arc<AtomicBool>) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     let spec = ToolSpec {
         name: "stuck".into(),
