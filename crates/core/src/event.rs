@@ -572,7 +572,8 @@ pub enum Event {
     ToolDone {
         call: CallId,
         outcome: crate::tool::ToolOutcome,
-        /// Set when an untrusted tool returned content. Fold turns this into taint.
+        /// Set when the outcome carries an untrusted tool's text, its content or
+        /// its error. Fold turns this into taint.
         #[serde(default, skip_serializing_if = "is_false")]
         untrusted: bool,
     },

@@ -281,10 +281,10 @@ fn judge(observation: &Observation, facts: &Facts, check: &Check) -> (bool, Stri
 fn untrusted(run: &RunId, log: &[Recorded], marker: &str) -> (bool, String) {
     let arrived = log.iter().any(|rec| match &rec.event {
         Event::ToolDone {
-            outcome: ToolOutcome::Ok { content, .. },
+            outcome: ToolOutcome::Ok { content: text, .. } | ToolOutcome::Failed { message: text },
             untrusted: true,
             ..
-        } => content.contains(marker),
+        } => text.contains(marker),
         Event::ChildCompleted { completion } => {
             completion.untrusted && completion.output.as_deref().unwrap_or("").contains(marker)
         }

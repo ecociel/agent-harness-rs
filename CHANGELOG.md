@@ -16,6 +16,7 @@ Fixes from an audit of the agent loop and its callbacks (#106). `SCHEMA_VERSION`
 - A tool may wait on a child that has already finished. It failed with `IllegalTransition`.
 - A `Read`, `Idempotent` or `Atomic` call that runs again after a crash keeps its idempotency key, as `Effect` documents. It keeps the key when that rerun has to wait for a sign-in first.
 - A compaction whose `recover` hook always answers `Fallback` ends after the pinned model's attempts plus one call for each fallback model.
+- The error text of an untrusted tool taints the run, as its content does. It reached the model without a taint, so `DenyTainted` let the next call through.
 - `DefaultRecover` asks the compactor whether a long history can shrink, so a `SlidingCompactor` with its own `keep` compacts.
 - `Pin::max_repeat_calls` counts calls with unreadable arguments. A context hook named `compact` has the edit cap of any other hook.
 - A call that may have run reads as an unknown outcome, not as skipped, when the run stops before its result is recorded.
@@ -29,6 +30,7 @@ Fixes from an audit of the agent loop and its callbacks (#106). `SCHEMA_VERSION`
 - `run`, `signal`, `steer` and `run_child` return `HarnessError::Fenced` when another worker claims the run. They claimed it back before.
 - `Outcome::Parked` can hold a timer wait that is already due. Drive the run again to expire it.
 - A host that builds the wait id `approve-{call id}` itself must add the turn, or read the id from the wait. A run that parked on an old id asks for its approval once more.
+- A failed call of an untrusted tool, a timeout included, taints the run. `DenyTainted` then blocks later calls it did not block before.
 
 ### Repair
 
