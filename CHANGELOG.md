@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
-Fixes from an audit of the agent loop and its callbacks (#106). `SCHEMA_VERSION` stays `10`, and journals written by 0.5.0 fold.
+Fixes from an audit of the agent loop and its callbacks (#106, #107, #108, #109). `SCHEMA_VERSION` stays `10`, and journals written by 0.5.0 fold.
 
 ### Fixed
 
@@ -37,6 +37,12 @@ Fixes from an audit of the agent loop and its callbacks (#106). `SCHEMA_VERSION`
 ### Repair
 
 0.5.0 could leave a parked run that nobody can resolve or stop: `resolve` returns `Unavailable` and `stop` returns `Fenced(n)`. Append `RunClaimed { epoch: n }` to its journal at epoch `n`, and the run goes on.
+
+### Known issues
+
+- A cancel or stop after a worker died while starting a child can leave a child the parent does not name (#110).
+- An ended child can be reported to its parent twice (#111).
+- Workers forked from one process can share a claim key (#112).
 
 ## 0.5.0
 
