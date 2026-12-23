@@ -105,7 +105,8 @@ pub struct ToolSpec {
     pub effect: Effect,
     #[serde(default, skip_serializing_if = "RevealPaths::is_empty")]
     pub reveal: RevealPaths,
-    /// Output from this tool taints the run. Old specs stay clean.
+    /// Text from this tool, its content or its error, taints the run. Old specs
+    /// stay clean.
     #[serde(default, skip_serializing_if = "is_false")]
     pub untrusted: bool,
 }

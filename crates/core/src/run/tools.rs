@@ -193,7 +193,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         result: Option<Result<ToolOutput, ToolError>>,
         untrusted_tool: bool,
     ) -> Event {
-        let untrusted = untrusted_tool && matches!(result, Some(Ok(_)));
+        // Without a result the tool never ran, and the text is the runner's own.
+        let untrusted = untrusted_tool && result.is_some();
         let mut outcome = match result {
             Some(Err(ToolError::Await { wait, tags })) => {
                 return Event::ToolAwaited {
@@ -206,7 +207,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             None => reveal_failed(),
         };
         self.hooks.after_tool(state, &call, &mut outcome).await;
-        let untrusted = untrusted && matches!(outcome, ToolOutcome::Ok { .. });
+        let untrusted =
+            untrusted && matches!(outcome, ToolOutcome::Ok { .. } | ToolOutcome::Failed { .. });
         Event::ToolDone {
             call: call.id,
             outcome,
