@@ -54,7 +54,9 @@ impl Gate {
         })
     }
 
-    /// Runs the call with `arguments` instead of the model's.
+    /// Runs the call with `arguments` instead of the model's. Once a person
+    /// has approved the call, or it has started, it keeps the arguments it
+    /// had. A later ruling can refuse it but not rewrite it.
     pub fn with_arguments(mut self, arguments: serde_json::Value) -> Self {
         self.arguments = Some(arguments);
         self
@@ -728,6 +730,7 @@ mod tests {
             started: None,
             key: None,
             lost: false,
+            fixed: false,
             outcome: None,
         }];
         assert_eq!(
@@ -858,6 +861,7 @@ mod tests {
             started: None,
             key: None,
             lost: false,
+            fixed: false,
             outcome: None,
         }];
         let mut granted = HookList::new();

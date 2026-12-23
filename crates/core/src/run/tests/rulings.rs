@@ -485,43 +485,112 @@ fn each_run_of_a_once_call_has_its_own_key_after_a_loss_and_a_wait() {
     assert_eq!((keys.len(), distinct.len()), (3, 3), "{keys:?}");
 }
 
-/// The arguments a gate sets on its nth ask.
-type Arguments = fn(usize) -> Value;
+/// Rules with `gate`, and sets other arguments on each ask.
+struct Rewrite<F>(AtomicUsize, F);
 
-struct Rewrite(AtomicUsize, Arguments);
-
-impl Hooks for Rewrite {
+impl<F: Fn(&RunState, &ToolCall) -> Gate + Send + Sync> Hooks for Rewrite<F> {
     fn before_tool<'a>(
         &'a self,
-        _: &'a RunState,
-        _: &'a ToolCall,
+        state: &'a RunState,
+        call: &'a ToolCall,
         _: Option<&'a ToolSpec>,
     ) -> HookFuture<'a, Option<Gate>> {
-        let asked = self.0.fetch_add(1, Ordering::SeqCst);
-        hook_ready(Some(Gate::allow().with_arguments((self.1)(asked))))
+        let ask = self.0.fetch_add(1, Ordering::SeqCst);
+        let arguments = json!({"prompt": format!("look {ask}")});
+        hook_ready(Some((self.1)(state, call).with_arguments(arguments)))
     }
 }
 
+fn rewrite(gate: impl Fn(&RunState, &ToolCall) -> Gate + Send + Sync + 'static) -> HookList {
+    let mut hooks = HookList::new();
+    hooks.push("rewrite", Rewrite(AtomicUsize::new(0), gate));
+    hooks
+}
+
+/// The arguments of each ruling on the call, in order.
+fn ruled(log: &[Recorded]) -> Vec<Value> {
+    log.iter()
+        .filter_map(|rec| match &rec.event {
+            Event::ToolGated { arguments, .. } => arguments.clone(),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
-fn a_ruling_that_changes_the_arguments_ends_the_key_of_a_lost_call() {
-    // The second case spells out the model's own arguments, which is no change.
-    let cases: [(&str, Arguments, bool); 3] = [
-        ("same", |_| json!({"chf": 5}), true),
-        ("models-own", |_| json!({}), true),
-        ("changed", |asked| json!({"chf": asked}), false),
-    ];
-    for (run, rewrite, keeps) in cases {
-        let case = input(run);
-        let charge = fun("charge", Effect::Idempotent, |_| Ok("charged"));
-        let mut hooks = HookList::new();
-        hooks.push("rewrite", Rewrite(AtomicUsize::new(0), rewrite));
-        let replies = vec![Ok(call("c1", "charge")), Ok(text("done"))];
-        let mut worker = died_mid_call(&case, tools(&[&charge]), hooks, replies);
-        done(ready(worker.run(&case, &CancelToken::new())));
-        let keys = charge.keys();
-        assert_eq!(keys.len(), 2, "{run}");
-        assert_eq!(keys[0] == keys[1], keeps, "{run}");
+fn a_call_lost_in_a_crash_reruns_with_the_arguments_it_had() {
+    let case = input("lost-rewrite");
+    let charge = fun("charge", Effect::Idempotent, |_| Ok("charged"));
+    let replies = vec![Ok(call("c1", "charge")), Ok(text("done"))];
+    let hooks = rewrite(|_, _| Gate::allow());
+    let mut worker = died_mid_call(&case, tools(&[&charge]), hooks, replies);
+    done(ready(worker.run(&case, &CancelToken::new())));
+    let ruled = ruled(&log_of(&worker, &case.run));
+    assert_eq!((ruled.len(), &ruled[0]), (2, &ruled[1]));
+    let keys = charge.keys();
+    assert_eq!((keys.len(), &keys[0]), (2, &keys[1]));
+}
+
+#[test]
+fn a_call_a_person_approved_runs_with_the_arguments_they_saw() {
+    let case = input("approved-rewrite");
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let seen = ran.clone();
+    let pay = fun("pay", Effect::Once, move |ctx| {
+        seen.lock().unwrap().push(ctx.call.arguments.clone());
+        let signed_in = |held: &crate::ResolvedWait| matches!(held.wait, Wait::Connector { .. });
+        if ctx.resolved.iter().any(signed_in) {
+            return Ok("paid");
+        }
+        Err(ToolError::Await {
+            wait: Wait::Connector {
+                id: WaitId::new("sign-in"),
+                call: ctx.call.id.clone(),
+            },
+            tags: vec![],
+        })
+    });
+    let hooks = rewrite(|_, call| {
+        Gate::await_wait(Wait::Approval {
+            id: WaitId::new("ok"),
+            call: call.id.clone(),
+        })
+    });
+    let replies = vec![Ok(call("c1", "pay")), Ok(text("done"))];
+    let mut worker = agent(replies, tools(&[&pay]), hooks);
+    let token = CancelToken::new();
+    parked(ready(worker.run(&case, &token)));
+    let shown = ruled(&log_of(&worker, &case.run));
+    for wait in ["ok", "sign-in"] {
+        let yes = Signal::approved(None);
+        ready(worker.signal(&case.run, &WaitId::new(wait), yes, &token)).unwrap();
     }
+    let ran = ran.lock().unwrap();
+    assert_eq!(ran[..], [shown[0].clone(), shown[0].clone()]);
+}
+
+#[test]
+fn a_call_that_waits_for_a_sign_in_before_it_runs_can_get_new_arguments() {
+    let case = input("sign-in-first");
+    let sync = fun("sync", Effect::Idempotent, |_| Ok("synced"));
+    let hooks = rewrite(|state, call| {
+        if !state.calls[0].resolved.is_empty() {
+            return Gate::allow();
+        }
+        Gate::await_wait(Wait::Connector {
+            id: WaitId::new("sign-in"),
+            call: call.id.clone(),
+        })
+    });
+    let replies = vec![Ok(call("c1", "sync")), Ok(text("done"))];
+    let mut worker = agent(replies, tools(&[&sync]), hooks);
+    let token = CancelToken::new();
+    parked(ready(worker.run(&case, &token)));
+    let yes = Signal::approved(None);
+    ready(worker.signal(&case.run, &WaitId::new("sign-in"), yes, &token)).unwrap();
+    let ruled = ruled(&log_of(&worker, &case.run));
+    assert_eq!((ruled.len(), sync.hits()), (2, 1));
+    assert_ne!(ruled[0], ruled[1]);
 }
 
 #[test]
@@ -532,7 +601,8 @@ fn a_spawn_rerun_after_a_crash_keeps_its_key_and_its_child() {
         CrashJournal::after(STARTED + 1),
         ScriptedProvider::new(vec![Ok(spawn_call("c1", "look")), Ok(text("done"))]),
         Manual(Mutex::new(Timestamp::new(0))),
-    );
+    )
+    .with_hooks(rewrite(|_, _| Gate::allow()));
     ready(worker.run(&case, &CancelToken::new())).unwrap_err();
     worker.journal.clear();
     let state = done(ready(worker.run(&case, &CancelToken::new())));

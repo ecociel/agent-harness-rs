@@ -44,11 +44,14 @@ pub struct CallState {
     pub resolved: Vec<ResolvedWait>,
     pub started: Option<Effect>,
     /// The key the call started under. A call lost in a crash keeps it for
-    /// its reruns, unless its effect is [`Effect::Once`] or a ruling changes
-    /// the arguments. Otherwise a wait the tool asks for ends it.
+    /// its reruns, unless its effect is [`Effect::Once`]. Otherwise a wait the
+    /// tool asks for ends it.
     pub key: Option<IdemKey>,
     /// An earlier run of the call was lost, so it may have taken effect.
     pub lost: bool,
+    /// The call has started or a person approved it, so no later ruling
+    /// changes its arguments.
+    pub fixed: bool,
     pub outcome: Option<ToolOutcome>,
 }
 
@@ -384,13 +387,9 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             ..
         } => {
             let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
-            let ran = c.runs();
             c.decision = Some(decision.clone());
             c.tags = tags.clone();
             c.arguments = arguments.clone();
-            if c.runs() != ran {
-                c.key = None;
-            }
             match decision {
                 Decision::Deny { reason } => {
                     let reason = reason.clone();
@@ -416,6 +415,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
             c.started = Some(*effect);
             c.key = Some(key.clone());
+            c.fixed = true;
             State::Tools
         }
         Event::ToolDone {
@@ -482,6 +482,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 (Wait::Approval { call, .. }, Resolution::Approved) => {
                     if let Some(c) = call_mut(&mut s.calls, &call) {
                         c.decision = Some(Decision::Allow);
+                        c.fixed = true;
                     }
                 }
                 (
@@ -724,6 +725,7 @@ fn open_call(call: &ToolCall) -> CallState {
         started: None,
         key: None,
         lost: false,
+        fixed: false,
         outcome: call
             .invalid
             .clone()
@@ -1210,6 +1212,7 @@ pub(crate) mod tests {
             started: Some(Effect::Read),
             key: None,
             lost: false,
+            fixed: false,
             outcome: None,
         });
         assert!(!fold_one(state, &rec(1, event)).unwrap().tainted);
@@ -1897,6 +1900,7 @@ pub(crate) mod tests {
             started: None,
             key: None,
             lost: false,
+            fixed: false,
             outcome: None,
         };
         let suspended = |wait: Wait, with_call: bool| {
@@ -2158,6 +2162,7 @@ pub(crate) mod tests {
             started: None,
             key: None,
             lost: false,
+            fixed: false,
             outcome: None,
         });
         s.waits.push(wait.clone());
@@ -2220,6 +2225,7 @@ pub(crate) mod tests {
             started: None,
             key: None,
             lost: false,
+            fixed: false,
             outcome: None,
         });
         s.undelivered.push(Completion {
@@ -2285,6 +2291,7 @@ pub(crate) mod tests {
             started: None,
             key: None,
             lost: false,
+            fixed: false,
             outcome: Some(ToolOutcome::Ok {
                 content: "42".into(),
                 meta: None,

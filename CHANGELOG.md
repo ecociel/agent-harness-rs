@@ -9,6 +9,7 @@ Fixes from an audit of the agent loop and its callbacks (#106). `SCHEMA_VERSION`
 - Two workers that read the same journal no longer both claim the run and run an `Effect::Once` tool twice. A drive claims at most once, and a drive that finds another worker's claim returns `HarnessError::Fenced`. A worker that wakes from a retry sleep no longer claims the run back.
 - A run can be resolved, stopped and cancelled after a due timer expired beside an open approval, and after its worker died between `RunStarted` and its claim. Both writes now go in at the journal's epoch.
 - `RequireApproval` names its wait `approve-{turn}-{call id}`, so a redelivered approval cannot approve a later call that reuses the id.
+- A call keeps its arguments once a person has approved it or it has started. A hook that rewrote them on a rerun, after a crash or a sign-in, made the call run with arguments nobody approved, pay twice, or fail every drive of a `start_background` call with `Idempotency`.
 - A parent recovers a child that ran before the parent recorded it. `unfinished_children` also returns an ended child whose parent never recorded the end, and `run_child` on it delivers the report. A child that reports before its `ChildSpawned` is billed once.
 - A token that fires during `start_background` leaves no child the parent does not name.
 - A cancel that waits for an unknown outcome is journaled on `ToolLost`. The run ends `Cancelled` once the host answers, whichever worker drives it.
@@ -25,7 +26,7 @@ Fixes from an audit of the agent loop and its callbacks (#106). `SCHEMA_VERSION`
 
 ### Breaking
 
-- `Event::ToolLost` has a `cancelled` field, `CallState` has `key` and `lost`, and `RunState` has `cancelled`.
+- `Event::ToolLost` has a `cancelled` field, `CallState` has `key`, `lost` and `fixed`, and `RunState` has `cancelled`.
 - `run`, `signal`, `steer` and `run_child` return `HarnessError::Fenced` when another worker claims the run. They claimed it back before.
 - `Outcome::Parked` can hold a timer wait that is already due. Drive the run again to expire it.
 - A host that builds the wait id `approve-{call id}` itself must add the turn, or read the id from the wait. A run that parked on an old id asks for its approval once more.
