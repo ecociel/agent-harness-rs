@@ -26,9 +26,15 @@ use ecociel_agent_harness::{
     ToolFuture, ToolOutcome, ToolRegistry, Usage,
 };
 
-const PROMPT: &str = "Use the add tool for every sum. First add 17 and 25. Then add 58 to that \
-     result in a second call. Before each call, think about which numbers to pass. \
-     Answer with the final number.";
+/// Adaptive thinking skips easy questions, so the model has to work out the
+/// numbers before it can call the tool.
+const PROMPT: &str = "Let p be the smallest positive integer that leaves remainder 4 when \
+     divided by 7, 6 when divided by 11 and 9 when divided by 13. Let q be the smallest \
+     positive integer that leaves remainder 5 when divided by 9, 7 when divided by 10 and 3 \
+     when divided by 17. Work out p and q yourself and check them. Then use the add tool for \
+     every sum. First add p and q. Then add 58 to that result in a second call. Answer with \
+     the final number, in digits without separators.";
+const ANSWER: &str = "1292";
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("set {name}"))
@@ -191,7 +197,8 @@ impl ToolSource for Growing {
     }
 }
 
-/// Runs [`PROMPT`] to its answer and returns the requests sent.
+/// Runs [`PROMPT`] to its answer and returns the requests sent. Fails when
+/// the model did not think before its first call, as the run then shows nothing.
 fn run(tools: impl ToolSource + 'static) -> Vec<Value> {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let transport = Curl {
@@ -221,7 +228,7 @@ fn run(tools: impl ToolSource + 'static) -> Vec<Value> {
         panic!("the run did not finish: {log:#?}");
     };
     let answer = &done.history.last().unwrap().content;
-    assert!(answer.contains("100"), "{answer:?}: {log:#?}");
+    assert!(answer.contains(ANSWER), "{answer:?}: {log:#?}");
     assert!(shown.lock().unwrap().contains(answer.as_str()));
     let calls = log
         .iter()
@@ -238,6 +245,11 @@ fn run(tools: impl ToolSource + 'static) -> Vec<Value> {
     assert!(calls >= 2, "{log:#?}");
     assert!(done.usage.input > 0 && done.usage.output > 0);
     println!("usage {:?}", done.usage);
+    let first = log.iter().find_map(|rec| match &rec.event {
+        Event::ModelDone { reply, .. } => Some(reply.opaque.is_some()),
+        _ => None,
+    });
+    assert_eq!(first, Some(true), "the model did not think, run it again");
     sent.lock().unwrap().clone()
 }
 
@@ -257,14 +269,17 @@ fn blocks(body: &Value) -> Vec<&str> {
 #[ignore = "needs ANTHROPIC_API_KEY and ANTHROPIC_MODEL"]
 fn a_streamed_tool_loop_sends_its_thinking_back() {
     let sent = run(registry(&["add"]));
-    let last = blocks(sent.last().unwrap());
-    println!("{last:?}");
-    assert!(last.contains(&"thinking"), "{last:?}");
+    let second = blocks(&sent[1]);
+    println!("{second:?}");
+    assert!(second.contains(&"thinking"), "{second:?}");
 }
 
 #[test]
 #[ignore = "needs ANTHROPIC_API_KEY and ANTHROPIC_MODEL"]
 fn a_tool_change_mid_run_is_accepted() {
     let sent = run(Growing(registry(&["add"]), registry(&["add", "add_many"])));
-    assert_eq!(blocks(&sent[1])[0], "tool_use", "{:?}", blocks(&sent[1]));
+    let second = blocks(&sent[1]);
+    println!("{second:?}");
+    assert!(!second.contains(&"thinking"), "{second:?}");
+    assert!(second.contains(&"tool_use"), "{second:?}");
 }
