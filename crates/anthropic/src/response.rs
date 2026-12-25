@@ -89,9 +89,13 @@ impl Draft {
         }
     }
 
+    pub(crate) fn usage(&self) -> Usage {
+        usage_of(&self.usage)
+    }
+
     /// The reply to the request that ended at `prefix`.
     pub(crate) fn response(self, mut prefix: Prefix) -> Result<Response, ModelError> {
-        let usage = usage_of(&Value::Object(self.usage));
+        let usage = self.usage();
         let mut text = String::new();
         let mut tool_calls = Vec::new();
         let mut pieces = Vec::new();
@@ -106,11 +110,13 @@ impl Draft {
                 }
                 Some("tool_use") => {
                     let call = tool_call(&block, &input);
-                    // A call that will not go back as the model wrote it ends
-                    // the match for any thinking after it in this reply.
-                    if call.invalid.is_none() {
-                        block = tool_use(&call);
-                    }
+                    // An unreadable call goes back with an empty input. Its
+                    // raw text here ends the match for any thinking after it.
+                    block = if call.invalid.is_none() {
+                        tool_use(&call)
+                    } else {
+                        call.arguments.clone()
+                    };
                     tool_calls.push(call);
                     pieces.push(Piece::Call);
                 }
@@ -242,16 +248,21 @@ fn finish(reason: Option<&str>, calls: bool, usage: Usage) -> Result<FinishReaso
 
 /// The API counts cached tokens apart from `input_tokens`. `Usage::input` is
 /// all of them, and `Usage::cached` the ones read from the cache.
-fn usage_of(usage: &Value) -> Usage {
-    let num = |path: &str| usage.pointer(path).and_then(Value::as_u64).unwrap_or(0);
-    let cached = num("/cache_read_input_tokens");
+fn usage_of(usage: &Map<String, Value>) -> Usage {
+    let count = |value: Option<&Value>| value.and_then(Value::as_u64).unwrap_or(0);
+    let num = |key: &str| count(usage.get(key));
+    let cached = num("cache_read_input_tokens");
     Usage {
-        input: num("/input_tokens")
+        input: num("input_tokens")
             .saturating_add(cached)
-            .saturating_add(num("/cache_creation_input_tokens")),
-        output: num("/output_tokens"),
+            .saturating_add(num("cache_creation_input_tokens")),
+        output: num("output_tokens"),
         cached,
-        reasoning: num("/output_tokens_details/thinking_tokens"),
+        reasoning: count(
+            usage
+                .get("output_tokens_details")
+                .and_then(|details| details.get("thinking_tokens")),
+        ),
     }
 }
 

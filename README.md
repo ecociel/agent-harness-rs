@@ -117,7 +117,7 @@ let model = Anthropic::new(transport)
 
 - **API version.** The crate targets `anthropic-version: 2026-10-21`. Its requests are also valid on `2023-06-01`.
 - **Temperature.** `Pin::temperature` is sent as given. `2026-10-21` rejects it on every model, so leave it unset there. The call fails with class `Invalid` otherwise.
-- **Thinking.** Thinking blocks are kept in the reply's `opaque` field and go back in their place on the next request. The API accepts a block only after the conversation it was made in. A block is left out once a compaction, a tool change or a history edit has changed what came before it.
+- **Thinking.** Thinking blocks are kept in the reply's `opaque` field and go back in their place on the next request. The API accepts a block only after the conversation it was made in. A block is left out once a compaction, a tool change or a history edit has changed what came before it. Models that take `Thinking::Budget` have no such check, so with it every block goes back.
 - **Thinking text.** It never reaches the journal or the delta sink. The guard does not scrub `opaque`, so the provider blanks the text and keeps the signature, which is what the API reads. A host that wants summaries asks for `Display::Summarized` and reads them from the bytes its `Body` returns.
 - **Audio.** The Messages API has no audio input. Set `Part::text` to a transcript and the model reads that. A part without `text` is sent as a placeholder that names it.
 - **Failed calls.** The result of a call that settled as `ToolOutcome::Failed` is sent with `is_error: true`.

@@ -290,6 +290,7 @@ fn an_error_event_is_classified_by_its_type() {
         (ErrorClass::Transient, "status 529: Overloaded")
     );
     assert_eq!(deltas, ["Hel"]);
+    assert_eq!(err.usage.total(), 6);
     for (kind, class) in [
         ("invalid_request_error", ErrorClass::Invalid),
         ("authentication_error", ErrorClass::Auth),
@@ -750,4 +751,48 @@ fn thinking_cut_off_before_its_signature_is_not_kept() {
         "stop_reason": "max_tokens",
     }));
     assert_eq!(reply.unwrap().opaque, None);
+}
+
+/// The call goes back with an empty input, so what follows it in the reply was
+/// not made after what is sent.
+#[test]
+fn thinking_after_an_unreadable_call_is_left_out() {
+    let sent = vec![msg(Role::User, "hi")];
+    for input in ["{\"city\":", "[1]"] {
+        let block = |index: u32, block: Value, delta: Value| {
+            [
+                json!({"type": "content_block_start", "index": index, "content_block": block}),
+                json!({"type": "content_block_delta", "index": index, "delta": delta}),
+            ]
+        };
+        let thinking = json!({"type": "thinking", "thinking": "", "signature": ""});
+        let signed = json!({"type": "signature_delta", "signature": "sig"});
+        let tool = json!({"type": "tool_use", "id": "toolu_1", "name": "weather", "input": {}});
+        let events = [
+            block(0, thinking.clone(), signed.clone()),
+            block(
+                1,
+                tool,
+                json!({"type": "input_json_delta", "partial_json": input}),
+            ),
+            block(2, thinking, signed),
+            [
+                json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+                json!({"type": "message_stop"}),
+            ],
+        ];
+        let stream: String = events
+            .iter()
+            .flatten()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect();
+        let reply = send(canned(200, stream), request(sent.clone()), true).0;
+        let mut messages = sent.clone();
+        messages.extend([reply.unwrap().message(), result("toolu_1", "no")]);
+        assert_eq!(
+            kinds(messages, Vec::new(), &Settings::default()),
+            ["thinking", "tool_use"],
+            "{input}"
+        );
+    }
 }

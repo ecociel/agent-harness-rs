@@ -7,9 +7,20 @@ use super::response::{Draft, embedded_error, unreadable};
 use ecociel_agent_core::{Deltas, ModelError};
 
 /// Reads `data:` lines until `message_stop`. A stream that ends before it, a
-/// broken connection and a line that is not JSON are all `Transient`.
-pub(crate) async fn read_stream(mut body: impl Body, deltas: &Deltas) -> Result<Draft, ModelError> {
+/// broken connection and a line that is not JSON are all `Transient`. The
+/// error carries the usage reported before it.
+pub(crate) async fn read_stream(body: impl Body, deltas: &Deltas) -> Result<Draft, ModelError> {
     let mut draft = Draft::default();
+    match fill(&mut draft, body, deltas).await {
+        Ok(()) => Ok(draft),
+        Err(err) => Err(ModelError {
+            usage: draft.usage(),
+            ..err
+        }),
+    }
+}
+
+async fn fill(draft: &mut Draft, mut body: impl Body, deltas: &Deltas) -> Result<(), ModelError> {
     let mut pending = Vec::new();
     while let Some(bytes) = next(&mut body).await? {
         pending.extend_from_slice(&bytes);
@@ -17,14 +28,14 @@ pub(crate) async fn read_stream(mut body: impl Body, deltas: &Deltas) -> Result<
         while let Some(len) = pending[start..].iter().position(|&b| b == b'\n') {
             let line = &pending[start..start + len];
             start += len + 1;
-            if read_line(&mut draft, line, deltas)? {
-                return Ok(draft);
+            if read_line(draft, line, deltas)? {
+                return Ok(());
             }
         }
         pending.drain(..start);
     }
-    if read_line(&mut draft, &pending, deltas)? {
-        Ok(draft)
+    if read_line(draft, &pending, deltas)? {
+        Ok(())
     } else {
         Err(unreadable("the stream ended before the reply finished"))
     }

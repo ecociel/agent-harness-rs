@@ -8,6 +8,7 @@ Full Messages API support in `ecociel-agent-anthropic` (#114). `SCHEMA_VERSION` 
 
 - `Anthropic` streams. It asks for server-sent events when the agent has a delta sink, and for one JSON reply otherwise.
 - Thinking works across tool calls. `with_thinking` sets it, and each thinking block goes back in its place while the conversation before it is unchanged. The journal keeps the signature and never the text.
+- A stream that breaks or ends with an error keeps the usage it reported before that.
 - `with_effort` and `with_cache` set the effort and prompt caching. `response_format` and `max_tokens` work as before.
 - An audio part with `text` is sent as a transcript.
 - `Message::failed` marks the answer to a call that settled as `ToolOutcome::Failed`. Anthropic gets it as `is_error: true`. Other providers send what they sent before.
