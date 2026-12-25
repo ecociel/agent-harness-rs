@@ -224,10 +224,15 @@ impl Ring {
         if cut == 0 {
             return;
         }
+        // Two chars of context: a rule may need `\n` before a secret.
         self.carry = self.buf[..cut]
             .chars()
-            .next_back()
-            .map_or(String::new(), |ch| ch.to_string());
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         self.buf.drain(..cut);
     }
 }
@@ -280,7 +285,12 @@ fn class_name(source: &Source) -> String {
 fn unbounded(class: Class) -> bool {
     matches!(
         class,
-        Class::GithubToken | Class::SlackToken | Class::Jwt | Class::Bearer
+        Class::GithubToken
+            | Class::SlackToken
+            | Class::Jwt
+            | Class::Bearer
+            | Class::ApiKey
+            | Class::Password
     )
 }
 
@@ -291,6 +301,8 @@ fn extends(open: &Open, ch: char) -> bool {
         Class::Bearer => {
             ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_' | '~' | '+' | '/' | '=')
         }
+        Class::ApiKey => ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'),
+        Class::Password => !ch.is_whitespace(),
         Class::Jwt => jwt_step(ch, open.dots).is_some(),
         _ => false,
     }
@@ -539,6 +551,8 @@ mod tests {
                 "c".repeat(200)
             ),
             format!("eyJ{}.eyJb.sig tail", "a".repeat(800)),
+            format!("sk-{} end", "a".repeat(800)),
+            format!("password: {} end", "a".repeat(800)),
         ];
         for sample in &samples {
             assert!(sample.len() > Ring::new().bound(), "{sample}");
@@ -576,24 +590,21 @@ mod tests {
     }
 
     #[test]
-    fn the_password_cap_covers_a_wide_match() {
+    fn a_wide_match_streams_like_the_whole_text() {
         let spaces = "\u{3000}".repeat(16);
         let password = format!("password{spaces}is{spaces}{}", "\u{1F600}".repeat(128));
         assert_eq!(redact(&password).unwrap().text, "[redacted:password]");
-        assert!(password.len() <= Ring::new().bound());
         assert_input(&password, None);
         let email = format!("{}@{}.{}", "a".repeat(64), "b".repeat(255), "c".repeat(24));
         assert_eq!(redact(&email).unwrap().text, "[redacted:email]");
         assert!(email.len() <= Ring::new().bound());
         let key = format!("sk-{}", "a".repeat(256));
         assert_eq!(redact(&key).unwrap().text, "[redacted:api_key]");
-        assert!(key.len() <= Ring::new().bound());
         let passwort = format!("passwort{spaces}is{spaces}{}", "\u{1F600}".repeat(128));
         assert_eq!(
             RuleSet::swiss().redact(&passwort).unwrap().text,
             "[redacted:password]"
         );
-        assert!(passwort.len() <= Ring::new().with_swiss().bound());
         assert_input_with(&passwort, RuleSet::swiss(), None);
     }
 
