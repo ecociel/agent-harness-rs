@@ -328,7 +328,7 @@ fn a_worker_still_driving_a_stopped_run_ends_with_the_stop() {
             clock(),
         );
         let token = CancelToken::new();
-        let mut run = Box::pin(worker.run(&input, &token));
+        let mut run = std::pin::pin!(worker.run(&input, &token));
         let waker = std::task::Waker::noop();
         assert!(
             run.as_mut()

@@ -218,8 +218,8 @@ mod tests {
         let count = Arc::new(Count(AtomicUsize::new(0)));
         let waker = Waker::from(count.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut first = Box::pin(token.cancelled());
-        let mut second = Box::pin(token.clone().cancelled());
+        let mut first = std::pin::pin!(token.cancelled());
+        let mut second = std::pin::pin!(token.clone().cancelled());
         for _ in 0..3 {
             assert!(first.as_mut().poll(&mut cx).is_pending());
             assert!(second.as_mut().poll(&mut cx).is_pending());
@@ -236,7 +236,7 @@ mod tests {
             (true, Some("paused"))
         );
         assert!(first.as_mut().poll(&mut cx).is_ready());
-        let mut late = Box::pin(token.cancelled());
+        let mut late = std::pin::pin!(token.cancelled());
         assert!(late.as_mut().poll(&mut cx).is_ready());
     }
 }
