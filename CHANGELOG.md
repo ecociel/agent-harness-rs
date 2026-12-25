@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 Full Messages API support in `ecociel-agent-anthropic` (#114). `SCHEMA_VERSION` stays `10`, and journals written by 0.6.0 fold.
 
@@ -31,6 +31,10 @@ Full Messages API support in `ecociel-agent-anthropic` (#114). `SCHEMA_VERSION` 
 - `anthropic::classify` takes the body as `&str`, and `anthropic::build_body` takes `Settings` and whether to stream. `anthropic::parse_response` is gone.
 - `Message` has a `failed` field.
 - An Anthropic reply's `opaque` holds its thinking blocks, not the message id. The ids in older journals are ignored.
+
+### Known issues
+
+- The known issues of 0.6.0 are still open (#110, #111, #112).
 
 ## 0.6.0
 
