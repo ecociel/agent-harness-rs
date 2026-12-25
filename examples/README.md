@@ -32,7 +32,7 @@ Run these examples with `--no-default-features --features redact`.
 
 Run each example with its matching Cargo feature.
 
-- [`anthropic_stub`](anthropic_stub.rs) calls `Anthropic` over a stub `Transport` and classifies HTTP 401. `cargo run --no-default-features --features anthropic --example anthropic_stub`
+- [`anthropic_stub`](anthropic_stub.rs) runs `Agent::run` through `Anthropic` against a Messages API stub on 127.0.0.1, streams reply text to a delta sink, sends a thinking block back, fails a tool call whose input is not JSON without running it, and keeps the thinking text out of the journal. `cargo run --no-default-features --features anthropic --example anthropic_stub`
 - [`openai_stub`](openai_stub.rs) runs `Agent::run` through `OpenAi` against a chat completions stub on 127.0.0.1, streams reply text to a delta sink, fails a tool call whose arguments are not JSON without running it, and logs the wire with a `TcpStream` `Transport` and `WrapModel`. `cargo run --no-default-features --features openai --example openai_stub`
 - [`testing`](testing.rs) replays `ScriptedProvider` and runs journal `conformance` on `MemJournal`. `cargo run --no-default-features --features testing --example testing`
 - [`eval`](eval.rs) runs `evaluate` on `Local`, adds `JsonFieldGrader` and `FnGrader` via `evaluate_with`, and checks `SuiteReport::regressions` with `evaluate_suite`. `cargo run --no-default-features --features eval --example eval`

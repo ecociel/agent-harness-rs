@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+Full Messages API support in `ecociel-agent-anthropic` (#114). `SCHEMA_VERSION` stays `10`, and journals written by 0.6.0 fold.
+
+### Added
+
+- `Anthropic` streams. It asks for server-sent events when the agent has a delta sink, and for one JSON reply otherwise.
+- Thinking works across tool calls. `with_thinking` sets it, and each thinking block goes back in its place while the conversation before it is unchanged. The journal keeps the signature and never the text.
+- A stream that breaks or ends with an error keeps the usage it reported before that.
+- `with_effort` and `with_cache` set the effort and prompt caching. `response_format` and `max_tokens` work as before.
+- An audio part with `text` is sent as a transcript.
+- `Message::failed` marks the answer to a call that settled as `ToolOutcome::Failed`. Anthropic gets it as `is_error: true`. Other providers send what they sent before.
+- `RequestHash::of_json` hashes any JSON value.
+
+### Fixed
+
+- `Usage::input` of an Anthropic reply counts the tokens read from and written to the cache, and `Usage::cached` only the ones read. `Usage::reasoning` counts its thinking tokens.
+- The results of parallel calls go to Anthropic in one user message.
+- A tool input that is not a JSON object is an invalid call. The run fails it without running it, and the model reads why.
+- A reply with tool calls and a stop reason other than `tool_use` no longer runs them. One cut off by the token limit still ends as `Length`, and a refusal as `Refusal`.
+- A reply that stopped with `schema_enforcement_failed` is a failed call of class `Transient` that keeps its usage.
+- A 429 for a spend limit is `Auth`, not `RateLimit`, so the run does not retry it.
+- Blank text blocks are left out of Anthropic requests, and so is a message with nothing else in it.
+- `max_tokens` defaults to 16000 for Anthropic when the pin sets none. It was 4096, which thinking alone can use up.
+
+### Breaking
+
+- `anthropic::Transport` has an associated `Body` type and one method, `post(&ctx, body)`. `RawReply` is generic over that body. The host sets the API key in its transport, and `Anthropic::new` takes the transport alone.
+- `anthropic::classify` takes the body as `&str`, and `anthropic::build_body` takes `Settings` and whether to stream. `anthropic::parse_response` is gone.
+- `Message` has a `failed` field.
+- An Anthropic reply's `opaque` holds its thinking blocks, not the message id. The ids in older journals are ignored.
+
 ## 0.6.0
 
 Fixes from an audit of the agent loop and its callbacks (#106, #107, #108, #109). `SCHEMA_VERSION` stays `10`, and journals written by 0.5.0 fold.

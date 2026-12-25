@@ -431,7 +431,7 @@ fn text_pushed_after_cancel_returns_skips_the_sink_before_the_runner_polls() {
     )
     .with_delta_sink(sink);
     let token = CancelToken::new();
-    let mut run = Box::pin(worker.run(&input, &token));
+    let mut run = std::pin::pin!(worker.run(&input, &token));
     let waker = std::task::Waker::noop();
     assert!(
         run.as_mut()
@@ -513,7 +513,7 @@ fn cancel_returns_only_after_a_delta_in_delivery_reached_the_sink() {
     )
     .with_delta_sink(sink);
     let token = CancelToken::new();
-    let mut run = Box::pin(worker.run(&input, &token));
+    let mut run = std::pin::pin!(worker.run(&input, &token));
     let waker = std::task::Waker::noop();
     assert!(
         run.as_mut()

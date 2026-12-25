@@ -24,6 +24,9 @@ pub enum Role {
 /// `source` is provenance for history the caller and the model did not write
 /// ("memory:kb-12", "compact"). `opaque` is provider state that must go back
 /// verbatim on the next call, and only the provider that produced it reads it.
+/// `failed` marks the answer to a tool call that settled as
+/// [`ToolOutcome::Failed`](crate::ToolOutcome), for a provider that tells the
+/// model which results are errors.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
@@ -40,6 +43,8 @@ pub struct Message {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opaque: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -219,6 +224,7 @@ impl Response {
             name: None,
             source: self.source.clone(),
             opaque: self.opaque.clone(),
+            failed: false,
         }
     }
 }
@@ -279,6 +285,7 @@ mod tests {
             name: None,
             source: None,
             opaque: None,
+            failed: false,
         }
     }
 

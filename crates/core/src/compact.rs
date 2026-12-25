@@ -38,6 +38,7 @@ pub trait Compactor: Send + Sync {
             name: None,
             source: Some("compact".into()),
             opaque: None,
+            failed: false,
         }]
     }
 }
@@ -99,6 +100,7 @@ mod tests {
                 name: None,
                 source: None,
                 opaque: None,
+                failed: false,
             })
             .collect();
         assert!(NoCompact.plan(&state, false).is_none());

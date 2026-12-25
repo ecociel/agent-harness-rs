@@ -48,7 +48,7 @@ This workspace includes no database driver, no HTTP client, and no async runtime
 | `ecociel-agent-core` | Pure state machine, `Agent`, `ToolSource`, `resolve`, `run_call`, `stop`, `refuse`, `CancelToken`, streamed `Delta`s, async `Hooks`, typed `Resolution` and `Signal`, `RunMeta`, `ResponseFormat`, `CompletionDelivered`, parallel `Effect::Read` batches, IO traits, `MemJournal`, `NoopEngine`, `NoCompact`, and `conformance` | `serde`, `serde_json`, `thiserror` |
 | `ecociel-agent-policies` | `DefaultRecover`, `SlidingCompactor`, `AllowRegistered`, `DenyTainted`, `RequireApproval`, `ValidateToolArgs`, `ValidateOutputSchema`, `validate_json`, and `default_hooks` | `serde_json` |
 | `ecociel-agent-redact` | Universal and Swiss `Rules`, fuzzy `Finders`, `Pseudonymizer`, streaming `Ring`, `Vault`, and `reveal_text` | `aho-corasick`, `hmac`, `regex`, `serde_json`, `sha2`, `thiserror` |
-| `ecociel-agent-anthropic` | `Anthropic` Messages API provider over a host `Transport` | `base64`, `serde_json` |
+| `ecociel-agent-anthropic` | `Anthropic` Messages API provider with streaming, thinking and prompt caching over a host `Transport` and `Body` | `base64`, `serde`, `serde_json` |
 | `ecociel-agent-openai` | `OpenAi` chat completions provider with streaming over a host `Transport` and `Body` | `base64`, `serde_json` |
 | `ecociel-agent-eval` | Intent-based `Scenario`, `Check`, `grade`, `Grader`, `FnGrader`, `JsonFieldGrader`, `Target`, `Local`, `evaluate_with`, `evaluate_suite`, and `SuiteReport` | `serde`, `serde_json`, `thiserror` |
 | `ecociel-agent-harness` | Root facade that re-exports `ecociel-agent-core`, optional crates behind Cargo features, and `default_agent` | Workspace crates only |
@@ -65,7 +65,7 @@ Enabling a feature adds re-exports and helpers and never changes the behavior of
 |---|---|---|
 | `policies` | Yes | `ecociel-agent-policies` (`DefaultRecover`, `SlidingCompactor`, `AllowRegistered`, `DenyTainted`, `RequireApproval`, `ValidateToolArgs`, `ValidateOutputSchema`, `validate_json`, `default_hooks`) |
 | `redact` | Yes | `ecociel-agent-redact` (`Rules`, `RuleSet`, `Finders`, `Pseudonymizer`, `Ring`, `Vault`, `MemVault`, `reveal_text`) |
-| `anthropic` | No | `ecociel-agent-anthropic` (`anthropic::Anthropic`, `anthropic::Transport`, `anthropic::classify`) |
+| `anthropic` | No | `ecociel-agent-anthropic` (`anthropic::Anthropic`, `anthropic::Transport`, `anthropic::Body`, `anthropic::RawReply`, `anthropic::Settings`, `anthropic::Thinking`, `anthropic::classify`, `anthropic::build_body`) |
 | `openai` | No | `ecociel-agent-openai` (`openai::OpenAi`, `openai::Transport`, `openai::Body`, `openai::RawReply`, `openai::classify`, `openai::build_body`) |
 | `eval` | No | `ecociel-agent-eval` (`eval::Scenario`, `eval::Check`, `eval::grade`, `eval::Grader`, `eval::FnGrader`, `eval::JsonFieldGrader`, `eval::Local`, `eval::evaluate`, `eval::evaluate_with`, `eval::evaluate_suite`, `eval::SuiteReport`, `eval::Regression`) |
 | `testing` | No | `ecociel-agent-core/testing` (`ScriptedProvider`) |
@@ -101,6 +101,28 @@ let folded = fold(&run, &log).unwrap();
 assert_eq!(folded, done);
 assert!(matches!(next(&folded, Timestamp::new(0)), Step::End));
 ```
+
+## Anthropic Messages API
+
+The `anthropic` feature adds a provider for `POST /v1/messages`.
+The host implements `Transport` and `Body` with its HTTP client and sets the URL, the key and the headers.
+The provider streams when the agent has a delta sink and asks for one JSON reply otherwise.
+
+```rust,ignore
+let model = Anthropic::new(transport)
+    .with_thinking(Thinking::Adaptive(Display::Omitted))
+    .with_effort(Effort::High)
+    .with_cache(Cache::FiveMinutes);
+```
+
+- **API version.** The crate targets `anthropic-version: 2026-10-21`. Its requests are also valid on `2023-06-01`.
+- **Temperature.** `Pin::temperature` is sent as given. `2026-10-21` rejects it on every model, so leave it unset there. The call fails with class `Invalid` otherwise.
+- **Thinking.** Thinking blocks are kept in the reply's `opaque` field and go back in their place on the next request. The API accepts a block only after the conversation it was made in. A block is left out once a compaction, a tool change or a history edit has changed what came before it. Models that take `Thinking::Budget` have no such check, so with it every block goes back.
+- **Thinking text.** It never reaches the journal or the delta sink. The guard does not scrub `opaque`, so the provider blanks the text and keeps the signature, which is what the API reads. A host that wants summaries asks for `Display::Summarized` and reads them from the bytes its `Body` returns.
+- **Audio.** The Messages API has no audio input. Set `Part::text` to a transcript and the model reads that. A part without `text` is sent as a placeholder that names it.
+- **Failed calls.** The result of a call that settled as `ToolOutcome::Failed` is sent with `is_error: true`.
+- **Usage.** `Usage::input` counts every input token, cache reads and writes included. `Usage::cached` counts the reads.
+- **Not covered.** Server tools, the MCP connector, batches, the Files API, citations and server-side compaction.
 
 ## Examples
 

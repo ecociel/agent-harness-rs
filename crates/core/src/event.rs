@@ -678,6 +678,7 @@ mod tests {
             name: None,
             source: None,
             opaque: None,
+            failed: false,
         }
     }
 
@@ -688,6 +689,34 @@ mod tests {
             at: Timestamp::new(1_700_000_000_000),
             event,
         }
+    }
+
+    #[test]
+    fn a_failed_answer_keeps_the_request_hash_of_older_journals() {
+        let answer = msg(Role::Tool, "no");
+        let failed = Message {
+            failed: true,
+            ..answer.clone()
+        };
+        assert_eq!(
+            serde_json::to_value(&answer).unwrap(),
+            json!({"role": "tool", "content": "no"})
+        );
+        assert_eq!(
+            serde_json::to_value(&failed).unwrap(),
+            json!({"role": "tool", "content": "no", "failed": true})
+        );
+        let hash = |message: Message| {
+            RequestHash::of(&Request {
+                model: "m1".into(),
+                messages: vec![message],
+                tools: vec![],
+                max_tokens: None,
+                temperature: None,
+                response_format: None,
+            })
+        };
+        assert_eq!(hash(answer), hash(failed));
     }
 
     #[test]

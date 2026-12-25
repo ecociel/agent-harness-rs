@@ -59,6 +59,9 @@ pub struct Splice {
 /// form sorts object keys and writes a float that holds an integer as that
 /// integer, so the hash survives a store that reorders keys or rewrites
 /// numbers, as Postgres `jsonb` does with `-0.0` and `1e17`.
+///
+/// The hash leaves out [`Message::failed`], which fold derives from the
+/// journal. Requests journaled before that field existed keep their hash.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RequestHash(String);
@@ -66,6 +69,19 @@ pub struct RequestHash(String);
 impl RequestHash {
     pub fn of(request: &Request) -> Self {
         let mut json = serde_json::to_value(request).expect("a request serializes to JSON");
+        let messages = json.get_mut("messages").and_then(Value::as_array_mut);
+        for message in messages
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object_mut)
+        {
+            message.remove("failed");
+        }
+        Self::of_json(json)
+    }
+
+    /// The hash of any JSON value, in the same canonical form.
+    pub fn of_json(mut json: Value) -> Self {
         canonical(&mut json);
         let mut fnv = Fnv(0xcbf2_9ce4_8422_2325);
         serde_json::to_writer(&mut fnv, &json).expect("JSON writes");
@@ -252,6 +268,7 @@ pub(crate) fn base(state: &RunState) -> impl Iterator<Item = Cow<'_, Message>> {
                 name: None,
                 source: None,
                 opaque: None,
+                failed: false,
             })
         });
     system

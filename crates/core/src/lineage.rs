@@ -122,6 +122,7 @@ pub async fn start_child<J: Journal>(
                 name: None,
                 source: None,
                 opaque: None,
+                failed: false,
             }],
         },
         pin: child_pin.pin.clone(),

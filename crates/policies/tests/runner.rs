@@ -144,6 +144,7 @@ fn message(role: Role, content: String) -> Message {
         name: None,
         source: None,
         opaque: None,
+        failed: false,
     }
 }
 
