@@ -118,6 +118,7 @@ pub fn message(role: Role, text: &str) -> Message {
         name: None,
         source: None,
         opaque: None,
+        failed: false,
     }
 }
 

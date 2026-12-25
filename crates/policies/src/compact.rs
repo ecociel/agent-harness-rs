@@ -95,6 +95,7 @@ impl<M: ModelProvider> Compactor for SlidingCompactor<M> {
                     name: None,
                     source: None,
                     opaque: None,
+                    failed: false,
                 },
                 Message {
                     role: Role::User,
@@ -105,6 +106,7 @@ impl<M: ModelProvider> Compactor for SlidingCompactor<M> {
                     name: None,
                     source: None,
                     opaque: None,
+                    failed: false,
                 },
             ],
             tools: Vec::new(),
@@ -137,6 +139,7 @@ impl<M: ModelProvider> Compactor for SlidingCompactor<M> {
             name: None,
             source: Some("compact".into()),
             opaque: None,
+            failed: false,
         }]
     }
 }
@@ -277,6 +280,7 @@ mod tests {
             name: None,
             source: None,
             opaque: None,
+            failed: false,
         }
     }
 

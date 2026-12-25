@@ -76,6 +76,7 @@ fn input(run: &RunId) -> Input {
                 name: None,
                 source: None,
                 opaque: None,
+                failed: false,
             }],
         },
         pin: pin(),

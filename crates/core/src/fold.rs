@@ -824,6 +824,7 @@ fn close_batch(s: &mut RunState) {
         }
         let content = reply(&c, texts);
         s.history.push(Message {
+            failed: matches!(c.outcome, Some(ToolOutcome::Failed { .. })),
             tool_call_id: Some(c.call.id),
             name: Some(c.call.name),
             ..message(Role::Tool, content)
@@ -884,6 +885,7 @@ fn message(role: Role, content: String) -> Message {
         name: None,
         source: None,
         opaque: None,
+        failed: false,
     }
 }
 
@@ -1725,6 +1727,37 @@ pub(crate) mod tests {
         let state = fold(&parent, &[started, done]).unwrap();
         assert_eq!((state.usage.total(), state.tainted), (0, false));
         assert_eq!(state.undelivered[0].output.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn only_a_failed_call_is_answered_with_a_failed_message() {
+        let outcomes = [
+            (
+                ToolOutcome::Failed {
+                    message: "no".into(),
+                },
+                true,
+            ),
+            (
+                ToolOutcome::Ok {
+                    content: "yes".into(),
+                    meta: None,
+                },
+                false,
+            ),
+        ];
+        for (outcome, want) in outcomes {
+            let (mut log, _) = journal();
+            log.truncate(7);
+            log[6].event = Event::ToolDone {
+                call: CallId::new("c1"),
+                outcome,
+                untrusted: false,
+            };
+            let state = fold(&RunId::new("r1"), &log).unwrap();
+            let answer = state.history.last().unwrap();
+            assert_eq!((answer.role, answer.failed), (Role::Tool, want));
+        }
     }
 
     #[test]

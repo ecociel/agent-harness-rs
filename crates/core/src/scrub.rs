@@ -513,6 +513,7 @@ mod tests {
             name: None,
             source: None,
             opaque: None,
+            failed: false,
         };
         ready(one_message(&MaskEngine, &mut message)).unwrap();
         assert!(message.parts[0].bytes.is_empty());
@@ -543,6 +544,7 @@ mod tests {
             name: None,
             source: None,
             opaque: None,
+            failed: false,
         };
         ready(one_message(&MaskEngine, &mut message)).unwrap();
         let call = &message.tool_calls[0];
@@ -561,6 +563,7 @@ mod tests {
             name: None,
             source: None,
             opaque: None,
+            failed: false,
         };
         assert!(matches!(
             ready(one_message(&MaskEngine, &mut message)),
@@ -580,6 +583,7 @@ mod tests {
             name: None,
             source: None,
             opaque: None,
+            failed: false,
         };
         ready(one_message(&NoopEngine, &mut message)).unwrap();
         assert_eq!(message.content, "mail ada@b.ch");

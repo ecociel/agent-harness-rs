@@ -94,6 +94,7 @@ fn msg(role: Role, content: &str) -> Message {
         name: None,
         source: None,
         opaque: None,
+        failed: false,
     }
 }
 

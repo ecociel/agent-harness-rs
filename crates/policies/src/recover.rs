@@ -337,6 +337,7 @@ mod tests {
                 name: None,
                 source: None,
                 opaque: None,
+                failed: false,
             })
             .collect();
         assert_eq!(

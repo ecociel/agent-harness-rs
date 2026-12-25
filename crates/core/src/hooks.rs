@@ -822,6 +822,7 @@ mod tests {
             name: None,
             source: None,
             opaque: None,
+            failed: false,
         };
         block(list.after_model(&state, &mut reply));
         assert_eq!(reply.content, "primaryfb");

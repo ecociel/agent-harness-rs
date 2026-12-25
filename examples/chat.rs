@@ -598,6 +598,7 @@ impl ChatSession {
             name: None,
             source: None,
             opaque: None,
+            failed: false,
         });
 
         let mut pin = support::pin();
