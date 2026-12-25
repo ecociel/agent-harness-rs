@@ -1,130 +1,239 @@
-//! Build an Anthropic Messages request body from a harness [`Request`].
+//! Build a Messages request body from a harness [`Request`].
 
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-use ecociel_agent_core::{Message, Part, PartKind, Request, Role};
+use super::settings::{Settings, Thinking};
+use super::thinking::{Piece, Prefix, load};
+use ecociel_agent_core::{Message, Part, PartKind, Request, Role, ToolCall};
 
-/// Anthropic Messages API JSON for one completion.
-pub fn build_body(req: &Request) -> Value {
-    let mut system = String::new();
-    let mut messages = Vec::new();
-    for message in &req.messages {
-        match message.role {
-            Role::System => {
-                if !system.is_empty() {
-                    system.push('\n');
-                }
-                system.push_str(&message.content);
-            }
-            Role::User => messages.push(json!({"role": "user", "content": user_content(message)})),
-            Role::Assistant => {
-                messages.push(json!({"role": "assistant", "content": assistant_content(message)}))
-            }
-            Role::Tool => messages.push(json!({"role": "user", "content": [tool_result(message)]})),
-        }
-    }
+/// `max_tokens` when the request sets none. Thinking counts against it.
+const MAX_TOKENS: u32 = 16_000;
+
+/// Messages API JSON for one call. `stream` asks for server-sent events.
+pub fn build_body(req: &Request, settings: &Settings, stream: bool) -> Value {
+    build(req, settings, stream).0
+}
+
+/// The body, and the prefix the reply to it follows.
+pub(crate) fn build(req: &Request, settings: &Settings, stream: bool) -> (Value, Prefix) {
+    let system = req
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::System)
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tools: Value = req
+        .tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.parameters.clone().unwrap_or_else(|| {
+                    json!({"type": "object", "properties": {}})
+                }),
+            })
+        })
+        .collect();
+    // The models that take a budget do not check prefixes, and need the
+    // thinking of a tool loop back.
+    let unchecked = matches!(settings.thinking, Some(Thinking::Budget { .. }));
+    let (messages, prefix) = Wire::new(Prefix::new(&system, &tools), unchecked).read(&req.messages);
+
     let mut body = json!({
         "model": req.model,
         "messages": messages,
-        "max_tokens": req.max_tokens.unwrap_or(4096),
+        "max_tokens": req.max_tokens.unwrap_or(match settings.thinking {
+            Some(Thinking::Budget { tokens, .. }) => tokens.saturating_add(MAX_TOKENS),
+            _ => MAX_TOKENS,
+        }),
     });
-    if !system.is_empty() {
+    if !is_blank(&system) {
         body["system"] = json!(system);
+    }
+    if !req.tools.is_empty() {
+        body["tools"] = tools;
+    }
+    if stream {
+        body["stream"] = json!(true);
     }
     if let Some(temperature) = req.temperature {
         body["temperature"] = json!(temperature);
     }
-    if !req.tools.is_empty() {
-        body["tools"] = Value::Array(
-            req.tools
-                .iter()
-                .map(|tool| {
-                    json!({
-                        "name": tool.name,
-                        "description": tool.description,
-                        "input_schema": tool.parameters.clone().unwrap_or_else(|| {
-                            json!({"type": "object", "properties": {}})
-                        }),
-                    })
-                })
-                .collect(),
-        );
+    if let Some(thinking) = settings.thinking {
+        body["thinking"] = thinking.json();
     }
-    if let Some(fmt) = &req.response_format {
-        body["output_config"] = json!({
-            "format": {
-                "type": "json_schema",
-                "schema": fmt.schema,
+    if let Some(effort) = settings.effort {
+        body["output_config"]["effort"] = json!(effort.as_str());
+    }
+    if let Some(format) = &req.response_format {
+        body["output_config"]["format"] = json!({"type": "json_schema", "schema": format.schema});
+    }
+    if let Some(cache) = settings.cache {
+        body["cache_control"] = cache.json();
+    }
+    (body, prefix)
+}
+
+/// The `messages` array as far as it is built, and its fingerprint.
+struct Wire {
+    messages: Vec<(&'static str, Vec<Value>)>,
+    prefix: Prefix,
+    unchecked: bool,
+}
+
+impl Wire {
+    fn new(prefix: Prefix, unchecked: bool) -> Self {
+        Self {
+            messages: Vec::new(),
+            prefix,
+            unchecked,
+        }
+    }
+
+    fn read(mut self, messages: &[Message]) -> (Vec<Value>, Prefix) {
+        let mut before = None;
+        for message in messages.iter().filter(|m| m.role != Role::System) {
+            // The results of one reply's calls share a user message.
+            let joins = message.role == Role::Tool && before == Some(Role::Tool);
+            before = Some(message.role);
+            let (role, blocks) = match message.role {
+                Role::Assistant => ("assistant", self.assistant(message)),
+                Role::Tool => ("user", vec![tool_result(message)]),
+                Role::User | Role::System => ("user", user_content(message)),
+            };
+            // The API takes neither an empty text block nor an empty message.
+            if blocks.is_empty() {
+                continue;
             }
-        });
+            if message.role != Role::Assistant {
+                if !joins {
+                    self.prefix.role(role);
+                }
+                blocks.iter().for_each(|block| self.prefix.add(block));
+            }
+            match self.messages.last_mut() {
+                Some((_, last)) if joins => last.extend(blocks),
+                _ => self.messages.push((role, blocks)),
+            }
+        }
+        let messages = self
+            .messages
+            .into_iter()
+            .map(|(role, content)| json!({"role": role, "content": content}))
+            .collect();
+        (messages, self.prefix)
     }
-    body
+
+    /// The blocks of an assistant message in the order the model wrote them,
+    /// without the thinking that no longer follows what it was made after.
+    fn assistant(&mut self, message: &Message) -> Vec<Value> {
+        let mut prefix = self.prefix.clone();
+        prefix.role("assistant");
+        let mut text = message.content.as_str();
+        let mut calls = message.tool_calls.iter();
+        let mut blocks = Vec::new();
+        for piece in load(
+            message.opaque.as_ref(),
+            &message.content,
+            message.tool_calls.len(),
+        ) {
+            let block = match piece {
+                Piece::Thinking { prefix: at, block } => {
+                    (self.unchecked || at == prefix).then_some(block)
+                }
+                Piece::Text(len) => {
+                    let (head, rest) = text.split_at(len);
+                    text = rest;
+                    (!is_blank(head)).then(|| text_block(head))
+                }
+                Piece::Call => calls.next().map(tool_use),
+            };
+            if let Some(block) = block {
+                prefix.add(&block);
+                blocks.push(block);
+            }
+        }
+        if !blocks.is_empty() {
+            self.prefix = prefix;
+        }
+        blocks
+    }
 }
 
-fn user_content(message: &Message) -> Value {
-    let mut blocks = Vec::new();
-    if !message.content.is_empty() {
-        blocks.push(json!({"type": "text", "text": message.content}));
-    }
-    for part in &message.parts {
-        blocks.push(part_block(part));
-    }
-    if blocks.is_empty() {
-        blocks.push(json!({"type": "text", "text": ""}));
-    }
-    Value::Array(blocks)
+/// The API rejects a text block of whitespace alone.
+fn is_blank(text: &str) -> bool {
+    text.trim().is_empty()
 }
 
-fn assistant_content(message: &Message) -> Value {
-    let mut blocks = Vec::new();
-    if !message.content.is_empty() {
-        blocks.push(json!({"type": "text", "text": message.content}));
-    }
-    for call in &message.tool_calls {
-        blocks.push(json!({
-            "type": "tool_use",
-            "id": call.id.as_str(),
-            "name": call.name,
-            "input": call.arguments,
-        }));
-    }
-    if blocks.is_empty() {
-        blocks.push(json!({"type": "text", "text": ""}));
-    }
-    Value::Array(blocks)
+pub(crate) fn text_block(text: &str) -> Value {
+    json!({"type": "text", "text": text})
+}
+
+/// The API takes only an object as `input`. An unreadable call goes back with
+/// an empty one, and its tool result says what went wrong.
+pub(crate) fn tool_use(call: &ToolCall) -> Value {
+    let input = if call.invalid.is_none() && call.arguments.is_object() {
+        call.arguments.clone()
+    } else {
+        json!({})
+    };
+    json!({"type": "tool_use", "id": call.id.as_str(), "name": call.name, "input": input})
 }
 
 fn tool_result(message: &Message) -> Value {
-    json!({
+    let mut block = json!({
         "type": "tool_result",
-        "tool_use_id": message.tool_call_id.as_ref().map(|id| id.as_str()).unwrap_or(""),
+        "tool_use_id": message.tool_call_id.as_ref().map_or("", |id| id.as_str()),
         "content": message.content,
-    })
+    });
+    if message.failed {
+        block["is_error"] = json!(true);
+        // The API rejects an error without content.
+        if is_blank(&message.content) {
+            block["content"] = json!("failed");
+        }
+    }
+    block
+}
+
+fn user_content(message: &Message) -> Vec<Value> {
+    let text = (!is_blank(&message.content)).then(|| text_block(&message.content));
+    text.into_iter()
+        .chain(message.parts.iter().map(part_block))
+        .collect()
 }
 
 fn part_block(part: &Part) -> Value {
-    let source = if part.bytes.is_empty() {
-        json!({"type": "url", "url": part.reference.as_deref().unwrap_or("")})
-    } else {
-        json!({
-            "type": "base64",
-            "media_type": part.media_type,
-            "data": base64::engine::general_purpose::STANDARD.encode(&part.bytes),
-        })
+    let source = || {
+        if part.bytes.is_empty() {
+            json!({"type": "url", "url": part.reference.as_deref().unwrap_or_default()})
+        } else {
+            json!({
+                "type": "base64",
+                "media_type": part.media_type,
+                "data": base64::engine::general_purpose::STANDARD.encode(&part.bytes),
+            })
+        }
     };
     match part.kind {
-        PartKind::Image => json!({"type": "image", "source": source}),
+        PartKind::Image => json!({"type": "image", "source": source()}),
         PartKind::Document => {
-            let mut block = json!({"type": "document", "source": source});
+            let mut block = json!({"type": "document", "source": source()});
             if let Some(name) = &part.name {
                 block["title"] = json!(name);
             }
             block
         }
-        PartKind::Audio => json!({
-            "type": "text",
-            "text": format!("[audio {}]", part.reference.as_deref().unwrap_or("-")),
-        }),
+        PartKind::Audio => {
+            let named = part.name.as_deref().or(part.reference.as_deref());
+            let named = named.unwrap_or("-");
+            match part.text.as_deref().filter(|text| !is_blank(text)) {
+                Some(text) => text_block(&format!("[transcript of audio {named}]\n{text}")),
+                None => text_block(&format!("[audio {named}]")),
+            }
+        }
     }
 }

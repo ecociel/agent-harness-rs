@@ -1,59 +1,95 @@
-//! Thin [`ModelProvider`] over an injectable HTTP transport.
+//! The provider over a host-supplied HTTP transport.
 
 use std::future::Future;
+use std::io;
 use std::time::Duration;
 
 use serde_json::Value;
 
-use super::request::build_body;
-use super::response::{classify, parse_response};
+use super::request::build;
+use super::response::classify;
+use super::settings::{Cache, Effort, Settings, Thinking};
+use super::stream::{read_all, read_stream, read_whole};
 use ecociel_agent_core::{ModelContext, ModelError, ModelProvider, Request, Response};
 
-/// HTTP reply. The transport never logs the API key.
-pub struct RawReply {
+/// The host's HTTP client. It owns the URL, the key, and the
+/// `anthropic-version` and `anthropic-beta` headers, and posts `body` as JSON
+/// to `{base}/v1/messages`.
+///
+/// `ctx` names the run, turn and attempt, so a host can log the request and
+/// the bytes its [`Body`] hands back next to the journal. A connection that
+/// fails before a status arrives is the host's to classify. Retries belong to
+/// the run's recover hook, which journals each attempt.
+pub trait Transport: Send + Sync {
+    type Body: Body;
+
+    fn post(
+        &self,
+        ctx: &ModelContext,
+        body: Value,
+    ) -> impl Future<Output = Result<RawReply<Self::Body>, ModelError>> + Send;
+}
+
+/// Status, `Retry-After` and the body still to be read.
+pub struct RawReply<B> {
     pub status: u16,
     pub retry_after: Option<Duration>,
-    pub body: Value,
+    pub body: B,
 }
 
-/// Host HTTP. Posts a Messages body with the given API key.
-pub trait Transport: Send + Sync {
-    fn post_messages(
-        &self,
-        api_key: &str,
-        body: Value,
-    ) -> impl Future<Output = Result<RawReply, ModelError>> + Send;
+/// A response body, read as its bytes arrive.
+pub trait Body: Send {
+    /// The next bytes, or `None` at the end. An error means the connection
+    /// broke, and the call fails `Transient`.
+    fn chunk(&mut self) -> impl Future<Output = io::Result<Option<Vec<u8>>>> + Send;
 }
 
-/// Messages provider. The key is not journaled.
+/// Messages API provider. It streams when `ctx.deltas` has a listener and
+/// asks for one JSON reply otherwise.
 pub struct Anthropic<T> {
-    api_key: String,
     transport: T,
+    settings: Settings,
 }
 
 impl<T> Anthropic<T> {
-    pub fn new(api_key: impl Into<String>, transport: T) -> Self {
+    pub fn new(transport: T) -> Self {
         Self {
-            api_key: api_key.into(),
             transport,
+            settings: Settings::default(),
         }
+    }
+
+    pub fn with_thinking(mut self, thinking: Thinking) -> Self {
+        self.settings.thinking = Some(thinking);
+        self
+    }
+
+    pub fn with_effort(mut self, effort: Effort) -> Self {
+        self.settings.effort = Some(effort);
+        self
+    }
+
+    pub fn with_cache(mut self, cache: Cache) -> Self {
+        self.settings.cache = Some(cache);
+        self
     }
 }
 
 impl<T: Transport> ModelProvider for Anthropic<T> {
-    fn complete(
-        &self,
-        _ctx: &ModelContext,
-        req: Request,
-    ) -> impl Future<Output = Result<Response, ModelError>> + Send {
-        let body = build_body(&req);
-        async move {
-            let reply = self.transport.post_messages(&self.api_key, body).await?;
-            if (200..300).contains(&reply.status) {
-                parse_response(&reply.body)
-            } else {
-                Err(classify(reply.status, reply.retry_after, &reply.body))
-            }
+    async fn complete(&self, ctx: &ModelContext, req: Request) -> Result<Response, ModelError> {
+        let stream = ctx.deltas.is_active();
+        let (body, prefix) = build(&req, &self.settings, stream);
+        let reply = self.transport.post(ctx, body).await?;
+        if !(200..300).contains(&reply.status) {
+            let body = read_all(reply.body).await.unwrap_or_default();
+            let body = String::from_utf8_lossy(&body);
+            return Err(classify(reply.status, reply.retry_after, &body));
         }
+        let draft = if stream {
+            read_stream(reply.body, &ctx.deltas).await?
+        } else {
+            read_whole(reply.body).await?
+        };
+        draft.response(prefix)
     }
 }
