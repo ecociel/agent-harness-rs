@@ -16,6 +16,9 @@ Full Messages API support in `ecociel-agent-anthropic` (#114). `SCHEMA_VERSION` 
 
 ### Fixed
 
+- Redaction leaves no tail. A password, an `sk-` key, or an email local part of any length is replaced whole. The password and key rules no longer have a length cap, and the streaming `Ring` treats both as open tokens. (#61)
+- Secrets after a literal `\n`, `\r` or `\t`, as in JSON text, are redacted. A JWT directly after a word character is too. (#61)
+- `Message::name` goes through the guard. A call name does not, because it is a dispatch key. (#61)
 - `Usage::input` of an Anthropic reply counts the tokens read from and written to the cache, and `Usage::cached` only the ones read. `Usage::reasoning` counts its thinking tokens.
 - The results of parallel calls go to Anthropic in one user message.
 - A tool input that is not a JSON object is an invalid call. The run fails it without running it, and the model reads why.

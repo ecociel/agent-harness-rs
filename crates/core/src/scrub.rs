@@ -340,6 +340,7 @@ async fn messages<G: Engine>(guard: &G, messages: &mut [Message]) -> Result<(), 
 async fn one_message<G: Engine>(guard: &G, message: &mut Message) -> Result<(), HarnessError> {
     slot(guard, &mut message.content).await?;
     slot_opt(guard, &mut message.source).await?;
+    slot_opt(guard, &mut message.name).await?;
     for part in &mut message.parts {
         part.bytes.clear();
         guard.check_part(part)?;
@@ -437,6 +438,30 @@ mod tests {
             text: Some("see ada@b.ch".into()),
             bytes: bytes.to_vec(),
         }
+    }
+
+    #[test]
+    fn a_message_name_passes_the_guard() {
+        let mut message = Message {
+            role: Role::Assistant,
+            content: String::new(),
+            parts: Vec::new(),
+            tool_calls: vec![ToolCall {
+                id: crate::CallId::new("c1"),
+                name: "send_to_ada@b.ch".into(),
+                arguments: serde_json::json!({}),
+                invalid: None,
+            }],
+            tool_call_id: None,
+            name: Some("ada@b.ch".into()),
+            source: None,
+            opaque: None,
+            failed: false,
+        };
+        ready(one_message(&MaskEngine, &mut message)).unwrap();
+        assert_eq!(message.name.as_deref(), Some("[masked]"));
+        // A call name is a dispatch key, so the guard leaves it alone.
+        assert_eq!(message.tool_calls[0].name, "send_to_ada@b.ch");
     }
 
     #[test]

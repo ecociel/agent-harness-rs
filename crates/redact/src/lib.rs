@@ -294,7 +294,11 @@ fn compile(specs: &[Spec]) -> Result<Vec<Rule>, String> {
 
 fn collect_hits(text: &str, rules: &[Rule], found: &mut Vec<Hit>) {
     for rule in rules {
-        for hit in rule.pattern.find_iter(text) {
+        for caps in rule.pattern.captures_iter(text) {
+            // Group `m` is the secret. Text before it is only context for the match.
+            let Some(hit) = caps.name("m").or_else(|| caps.get(0)) else {
+                continue;
+            };
             if hit.start() == hit.end() || !(rule.check)(hit.as_str()) {
                 continue;
             }
@@ -453,48 +457,46 @@ struct Spec {
     max_bytes: Option<usize>,
 }
 
-const PASSWORD_MAX_BYTES: usize = (8 + 16 + 2 + 16 + 128) * 4;
-
 const UNIVERSAL_PATTERNS: &[Spec] = &[
     Spec {
         class: Class::Card,
-        pattern: r"\b[0-9](?:[ -]?[0-9]){12,15}\b",
+        pattern: r"(?:^|[^A-Za-z0-9_]|\\[nrt])(?P<m>[0-9](?:[ -]?[0-9]){12,15})\b",
         check: card_ok,
         max_bytes: Some(31),
     },
     Spec {
         class: Class::ApiKey,
-        pattern: r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,256}\b",
+        pattern: r"(?:^|[^A-Za-z0-9_]|\\[nrt])(?P<m>(?:sk|pk|rk)-[A-Za-z0-9_-]{16,})\b",
         check: yes,
-        max_bytes: Some(259),
+        max_bytes: None,
     },
     Spec {
         class: Class::AwsKey,
-        pattern: r"\bAKIA[0-9A-Z]{16}\b",
+        pattern: r"(?:^|[^A-Za-z0-9_]|\\[nrt])(?P<m>AKIA[0-9A-Z]{16})\b",
         check: yes,
         max_bytes: Some(20),
     },
     Spec {
         class: Class::GithubToken,
-        pattern: r"\bgh[pousr]_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b",
+        pattern: r"(?:^|[^A-Za-z0-9_]|\\[nrt])(?P<m>gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b",
         check: yes,
         max_bytes: None,
     },
     Spec {
         class: Class::SlackToken,
-        pattern: r"\bxox[abprs]-[A-Za-z0-9-]{10,}",
+        pattern: r"(?:^|[^A-Za-z0-9_]|\\[nrt])(?P<m>xox[abprs]-[A-Za-z0-9-]{10,})",
         check: yes,
         max_bytes: None,
     },
     Spec {
         class: Class::Jwt,
-        pattern: r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
+        pattern: r"(?P<m>eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b",
         check: yes,
         max_bytes: None,
     },
     Spec {
         class: Class::Bearer,
-        pattern: r"(?i)\bBearer [A-Za-z0-9\-._~+/=]{8,}",
+        pattern: r"(?i)(?:^|[^A-Za-z0-9_]|\\[nrt])(?P<m>Bearer [A-Za-z0-9\-._~+/=]{8,})",
         check: yes,
         max_bytes: None,
     },
@@ -506,19 +508,19 @@ const UNIVERSAL_PATTERNS: &[Spec] = &[
     },
     Spec {
         class: Class::Password,
-        pattern: r"(?i)\b(?:password|pwd)\s{0,16}(?:[:=]|\bis\b)\s{0,16}\S{1,128}",
+        pattern: r"(?i)(?:^|[^A-Za-z0-9_]|\\[nrt])(?P<m>(?:password|pwd)\s{0,16}(?:[:=]|\bis\b)\s{0,16}\S+)",
         check: yes,
-        max_bytes: Some(PASSWORD_MAX_BYTES),
+        max_bytes: None,
     },
     Spec {
         class: Class::Email,
-        pattern: r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,24}",
+        pattern: r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,24}",
         check: yes,
         max_bytes: Some(345),
     },
     Spec {
         class: Class::Iban,
-        pattern: r"\b[A-Z]{2}[0-9]{2}(?: ?[A-Z0-9]{4}){3,7}(?: ?[A-Z0-9]{1,3})?\b",
+        pattern: r"(?:^|[^A-Za-z0-9_]|\\[nrt])(?P<m>[A-Z]{2}[0-9]{2}(?: ?[A-Z0-9]{4}){3,7}(?: ?[A-Z0-9]{1,3})?)\b",
         check: iban_ok,
         max_bytes: Some(43),
     },
@@ -527,13 +529,13 @@ const UNIVERSAL_PATTERNS: &[Spec] = &[
 const SWISS_PATTERNS: &[Spec] = &[
     Spec {
         class: Class::Password,
-        pattern: r"(?i)\bpasswort\s{0,16}(?:[:=]|\bis\b)\s{0,16}\S{1,128}",
+        pattern: r"(?i)(?:^|[^A-Za-z0-9_]|\\[nrt])(?P<m>passwort\s{0,16}(?:[:=]|\bis\b)\s{0,16}\S+)",
         check: yes,
-        max_bytes: Some(PASSWORD_MAX_BYTES),
+        max_bytes: None,
     },
     Spec {
         class: Class::Ahv,
-        pattern: r"\b756(?:[ .]?[0-9]{4}){2}[ .]?[0-9]{2}\b",
+        pattern: r"(?:^|[^A-Za-z0-9_]|\\[nrt])(?P<m>756(?:[ .]?[0-9]{4}){2}[ .]?[0-9]{2})\b",
         check: ahv_ok,
         max_bytes: Some(16),
     },
@@ -555,6 +557,46 @@ mod tests {
 
     fn swiss_text(input: &str) -> String {
         RuleSet::swiss().redact(input).unwrap().text
+    }
+
+    #[test]
+    fn long_secrets_leave_no_tail() {
+        assert_eq!(
+            text(&format!("password: {}", "a".repeat(200))),
+            "[redacted:password]"
+        );
+        assert_eq!(
+            text(&format!("key sk-{}", "a".repeat(300))),
+            "key [redacted:api_key]"
+        );
+        assert_eq!(
+            text(&format!("{}@b.ch", "x".repeat(80))),
+            "[redacted:email]"
+        );
+    }
+
+    #[test]
+    fn secrets_after_an_escaped_control_char_are_redacted() {
+        assert_eq!(text(r"x\nAKIAIOSFODNN7EXAMPLE"), r"x\n[redacted:aws_key]");
+        assert_eq!(
+            text(r"tab\tsk-1234567890abcdef12"),
+            r"tab\t[redacted:api_key]"
+        );
+        assert_eq!(text(r"a\n4111 1111 1111 1111"), r"a\n[redacted:card]");
+        let gh = format!("ghp_{}", "a".repeat(36));
+        assert_eq!(
+            text(&format!(r#"{{"log":"s\n{gh}\n"}}"#)),
+            r#"{"log":"s\n[redacted:github_token]\n"}"#
+        );
+        assert_eq!(text("id_AKIAIOSFODNN7EXAMPLE"), "id_AKIAIOSFODNN7EXAMPLE");
+    }
+
+    #[test]
+    fn a_jwt_after_a_word_char_is_redacted() {
+        assert_eq!(
+            text("xeyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.s1g"),
+            "x[redacted:jwt]"
+        );
     }
 
     #[test]
