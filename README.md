@@ -136,7 +136,7 @@ Run either command to get started.
 
 ## Crate
 
-Current release is `0.6.0`.
+Current release is `0.7.0`.
 See [CHANGELOG.md](CHANGELOG.md) for breaking API notes per release.
 
 Minimum supported Rust is 1.88.
