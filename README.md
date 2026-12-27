@@ -87,20 +87,25 @@ A redaction failure stops the run closed.
 ## Run one turn
 
 `Agent::run` reads the journal, folds it, asks `next`, executes that step, and appends the result.
-The full program is in [examples/one_turn.rs](https://github.com/ecociel/agent-harness-rs/blob/main/examples/one_turn.rs).
+`Agent::run` is async, and so are the `Journal`, `ModelProvider`, and `Tool` calls it makes.
+The host awaits them on its own runtime.
 
 ```rust,ignore
 let mut agent = default_agent(MemJournal::new(), Reply, Now);
 let run = RunId::new("demo");
-let outcome = poll(agent.run(&input(&run), &CancelToken::new())).unwrap();
+let outcome = agent.run(&input(&run), &CancelToken::new()).await.unwrap();
 let Outcome::Done(done) = outcome else {
 	panic!("run did not finish");
 };
-let log = poll(agent.journal().read(&run, Seq::new(0))).unwrap();
+let log = agent.journal().read(&run, Seq::new(0)).await.unwrap();
 let folded = fold(&run, &log).unwrap();
 assert_eq!(folded, done);
 assert!(matches!(next(&folded, Timestamp::new(0)), Step::End));
 ```
+
+The full program is in [examples/one_turn.rs](https://github.com/ecociel/agent-harness-rs/blob/main/examples/one_turn.rs).
+It runs with no runtime.
+Its model, clock, and journal never wait, so a `poll` helper polls each future once in place of `.await`.
 
 ## Anthropic Messages API
 
