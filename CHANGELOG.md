@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
 
-`SCHEMA_VERSION` stays `10`, and journals written by 0.7.0 fold to the same history.
+Fixes for parent and child runs and for lost calls, and prompt caching that works across runs. `SCHEMA_VERSION` stays `10`, and journals written by 0.7.0 fold to the same history.
 
 ### Added
 
