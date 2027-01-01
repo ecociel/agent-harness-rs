@@ -115,6 +115,12 @@ pub trait Hooks: Send + Sync {
 
     /// Mutates the request in place. `ModelStarted` journals the changes in
     /// its [`crate::RequestRecord`], not a separate hook event.
+    ///
+    /// Text added here is gone from the next request, and so is the prompt
+    /// cache entry that ended after it. A hook that adds text on every call
+    /// leaves at most the tools and the instructions cached. Text that should
+    /// stay goes into the history as a user message, through
+    /// [`Hooks::context`].
     fn before_model<'a>(
         &'a self,
         _state: &'a RunState,

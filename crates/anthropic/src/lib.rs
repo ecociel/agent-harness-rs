@@ -22,8 +22,9 @@
 //! and back to the API in their place. Each is stored with a fingerprint of
 //! everything before it. A block whose prefix has changed since, through a
 //! compaction, a tool change or a history edit, is left out, because the API
-//! would reject the request. The models that take [`Thinking::Budget`] have no
-//! such check, so with it every block goes back.
+//! would reject the request. Turning caching on or off changes the prefix too
+//! if there is more than one system message. The models that take
+//! [`Thinking::Budget`] have no such check, so with it every block goes back.
 //!
 //! The run's guard does not scrub `opaque`, so the text of a thinking block is
 //! blanked before it gets there. The signature holds the reasoning, encrypted,

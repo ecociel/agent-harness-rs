@@ -18,7 +18,9 @@ use serde_json::{Value, json};
 pub(crate) struct Prefix(RequestHash);
 
 impl Prefix {
-    pub(crate) fn new(system: &str, tools: &Value) -> Self {
+    /// `system` is the text as it is sent: a string, or an array of the
+    /// strings of more than one block.
+    pub(crate) fn new(system: &Value, tools: &Value) -> Self {
         Self(RequestHash::of_json(json!([system, tools])))
     }
 

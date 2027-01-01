@@ -46,12 +46,29 @@ pub enum Effort {
     Max,
 }
 
-/// Prompt caching up to the last block of each request, kept for this long.
-/// Amazon Bedrock's `bedrock-runtime` endpoint rejects the field.
+/// Prompt caching, and how long the cache keeps what a request wrote.
+///
+/// Each request has two markers. The first is after the first system message,
+/// where the runner puts [`Pin::instructions`](ecociel_agent_core::Pin), so a
+/// new run with the same tools and instructions reads both from the cache.
+/// Without instructions it comes after the host's own first system message.
+/// The second is on the last block, for the next request of the same run. A
+/// request without system text has only the second.
+///
+/// A read restarts the lifetime. Writing for an hour costs more than writing
+/// for five minutes.
+///
+/// Amazon Bedrock's `bedrock-runtime` endpoint rejects the second marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cache {
+    /// Both markers last five minutes. For turns less than 5 minutes apart.
     FiveMinutes,
+    /// Both markers last an hour. For turns 5 to 60 minutes apart that go on
+    /// with the same messages.
     OneHour,
+    /// The first marker lasts an hour and the second five minutes. For new
+    /// runs 5 to 60 minutes apart that share only tools and instructions.
+    OneHourPrefix,
 }
 
 impl Thinking {
@@ -88,9 +105,18 @@ impl Effort {
 }
 
 impl Cache {
-    pub(crate) fn json(self) -> Value {
+    /// The marker after the first system message.
+    pub(crate) fn prefix(self) -> Value {
         match self {
             Self::FiveMinutes => json!({"type": "ephemeral"}),
+            Self::OneHour | Self::OneHourPrefix => json!({"type": "ephemeral", "ttl": "1h"}),
+        }
+    }
+
+    /// The marker on the last block.
+    pub(crate) fn tail(self) -> Value {
+        match self {
+            Self::FiveMinutes | Self::OneHourPrefix => json!({"type": "ephemeral"}),
             Self::OneHour => json!({"type": "ephemeral", "ttl": "1h"}),
         }
     }

@@ -69,6 +69,8 @@ impl<T> Anthropic<T> {
         self
     }
 
+    /// Caches the tools and the first system message for every run that shares
+    /// them, and the whole request for the next one of its run. See [`Cache`].
     pub fn with_cache(mut self, cache: Cache) -> Self {
         self.settings.cache = Some(cache);
         self

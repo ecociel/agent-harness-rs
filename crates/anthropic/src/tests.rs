@@ -494,7 +494,10 @@ fn request_shape() {
         build_body(&req, &settings, true),
         json!({
             "model": "claude-test",
-            "system": "be brief\nand kind",
+            "system": [
+                {"type": "text", "text": "be brief", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                {"type": "text", "text": "\nand kind"},
+            ],
             "tools": [{"name": "now", "description": "the time",
                 "input_schema": {"type": "object", "properties": {}}}],
             "messages": [
@@ -528,6 +531,98 @@ fn request_shape() {
             "max_tokens": 16000,
         })
     );
+}
+
+/// The blocks of `body` in the order the API renders them, up to and including
+/// the first that carries a cache marker. The top-level marker is on the last.
+fn cached_prefix(body: &Value) -> Vec<Value> {
+    let list = |value: &Value| match value {
+        Value::Array(items) => items.clone(),
+        Value::String(text) => vec![json!({"type": "text", "text": text})],
+        _ => Vec::new(),
+    };
+    let mut blocks = list(&body["tools"]);
+    blocks.extend(list(&body["system"]));
+    for message in list(&body["messages"]) {
+        blocks.extend(list(&message["content"]));
+    }
+    let marked = blocks
+        .iter()
+        .position(|block| block.get("cache_control").is_some());
+    blocks.truncate(marked.map_or(blocks.len(), |at| at + 1));
+    blocks
+}
+
+#[test]
+fn a_new_run_shares_the_cached_instructions_and_tools() {
+    let run = |memory: &str, question: &str| {
+        let req = Request {
+            tools: vec![ToolSpec {
+                name: "now".into(),
+                description: "the time".into(),
+                parameters: None,
+            }],
+            ..request(vec![
+                msg(Role::System, "be brief"),
+                msg(Role::System, memory),
+                msg(Role::User, question),
+            ])
+        };
+        let settings = Settings {
+            cache: Some(Cache::OneHour),
+            ..Settings::default()
+        };
+        cached_prefix(&build_body(&req, &settings, false))
+    };
+    let first = run("likes tea", "hi");
+    assert_eq!(first, run("likes coffee", "what now?"));
+    let kept = json!(first).to_string();
+    assert!(
+        kept.contains("the time") && kept.contains("be brief") && !kept.contains("likes"),
+        "{kept}"
+    );
+}
+
+#[test]
+fn cache_markers_sit_after_the_first_system_message_and_on_the_last_block() {
+    let (short, long) = (
+        json!({"type": "ephemeral"}),
+        json!({"type": "ephemeral", "ttl": "1h"}),
+    );
+    let send = |cache, system: &[&str]| {
+        let mut messages: Vec<_> = system.iter().map(|text| msg(Role::System, text)).collect();
+        messages.push(msg(Role::User, "hi"));
+        let settings = Settings {
+            cache,
+            ..Settings::default()
+        };
+        build_body(&request(messages), &settings, false)
+    };
+    for (cache, first, last) in [
+        (Cache::FiveMinutes, &short, &short),
+        (Cache::OneHour, &long, &long),
+        (Cache::OneHourPrefix, &long, &short),
+    ] {
+        let marked = |text: &str| json!({"type": "text", "text": text, "cache_control": first});
+        for (system, want) in [
+            (&["a"][..], json!([marked("a")])),
+            (
+                &["a", "b", "c"],
+                json!([marked("a"), {"type": "text", "text": "\nb\nc"}]),
+            ),
+            (&["", "b"], json!([marked("\nb")])),
+            (&["a", " "], json!([marked("a")])),
+            (&[" ", ""], Value::Null),
+            (&[], Value::Null),
+        ] {
+            let body = send(Some(cache), system);
+            assert_eq!(body["system"], want, "{cache:?} {system:?}");
+            assert_eq!(&body["cache_control"], last, "{cache:?} {system:?}");
+        }
+    }
+    let plain = send(None, &["a", "b"]);
+    assert_eq!(plain["system"], "a\nb");
+    assert!(!plain.to_string().contains("cache_control"), "{plain}");
 }
 
 #[test]
@@ -723,6 +818,92 @@ fn thinking_is_left_out_once_anything_before_it_changed() {
         ..settings
     };
     assert_eq!(kinds(with(&|_| ()), vec![tool], &budget), all, "budget");
+}
+
+/// The API ignores cache markers and takes a string for one block, but text
+/// split into two blocks is a change that makes it reject the thinking.
+#[test]
+fn thinking_goes_back_while_the_system_text_has_the_same_blocks() {
+    let plain = Settings::default();
+    let cached = |cache| Settings {
+        cache: Some(cache),
+        ..plain
+    };
+    let after = |made: Settings, system: &[&str], sent: Settings| {
+        let mut messages: Vec<_> = system.iter().map(|text| msg(Role::System, text)).collect();
+        messages.push(msg(Role::User, "hi"));
+        let mut provider = Anthropic::new(canned(200, fixture("thinking.sse")));
+        if let Some(cache) = made.cache {
+            provider = provider.with_cache(cache);
+        }
+        let ctx = ModelContext {
+            deltas: Deltas::from_fn(|_| ()),
+            ..ModelContext::default()
+        };
+        let reply = ready(provider.complete(&ctx, request(messages.clone()))).unwrap();
+        messages.extend([reply.message(), result("toolu_1", "sunny")]);
+        let kinds = kinds(messages, Vec::new(), &sent);
+        kinds
+            .iter()
+            .filter(|kind| kind.contains("thinking"))
+            .count()
+    };
+    let (short, long) = (cached(Cache::FiveMinutes), cached(Cache::OneHourPrefix));
+    let two = ["be brief", "likes tea"];
+    for (made, system, sent, kept) in [
+        (short, &two[..], short, 3),
+        (short, &two, long, 3),
+        (short, &two, plain, 0),
+        (plain, &two, short, 0),
+        (plain, &two[..1], short, 3),
+        (plain, &[], short, 3),
+    ] {
+        assert_eq!(
+            after(made, system, sent),
+            kept,
+            "{made:?} {system:?} {sent:?}"
+        );
+    }
+}
+
+/// Another fingerprint for the same request would drop it without an error.
+#[test]
+fn thinking_stored_by_0_7_0_goes_back() {
+    let (mut messages, reply) = thought();
+    let stored = json!({"anthropic": [
+        {"thinking": {"prefix": "71d02674c0a67375",
+            "block": {"type": "thinking", "thinking": "", "signature": "sig-a"}}},
+        {"thinking": {"prefix": "9ad3086d58da5c57",
+            "block": {"type": "redacted_thinking", "data": "enc-b"}}},
+        {"text": 11},
+        {"thinking": {"prefix": "db4685b6d094b89c",
+            "block": {"type": "thinking", "thinking": "", "signature": "sig-c"}}},
+        "call",
+    ]});
+    messages.extend([
+        Message {
+            opaque: Some(stored),
+            ..reply.message()
+        },
+        result("toolu_1", "sunny"),
+    ]);
+    for cache in [None, Some(Cache::FiveMinutes)] {
+        let settings = Settings {
+            cache,
+            ..Settings::default()
+        };
+        assert_eq!(
+            kinds(messages.clone(), Vec::new(), &settings),
+            [
+                "thinking",
+                "redacted_thinking",
+                "text",
+                "thinking",
+                "tool_use"
+            ],
+            "{cache:?}"
+        );
+    }
 }
 
 #[test]

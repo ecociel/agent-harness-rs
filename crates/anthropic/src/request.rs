@@ -17,13 +17,14 @@ pub fn build_body(req: &Request, settings: &Settings, stream: bool) -> Value {
 
 /// The body, and the prefix the reply to it follows.
 pub(crate) fn build(req: &Request, settings: &Settings, stream: bool) -> (Value, Prefix) {
-    let system = req
-        .messages
-        .iter()
-        .filter(|message| message.role == Role::System)
-        .map(|message| message.content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let texts = system_texts(&req.messages, settings.cache.is_some());
+    // The API's check of thinking ignores markers and takes a string for one
+    // block. Text split in two is a change, so the fingerprint shows the split.
+    let system = match texts.as_slice() {
+        [] => json!(""),
+        [text] => json!(text),
+        texts => json!(texts),
+    };
     let tools: Value = req
         .tools
         .iter()
@@ -50,8 +51,15 @@ pub(crate) fn build(req: &Request, settings: &Settings, stream: bool) -> (Value,
             _ => MAX_TOKENS,
         }),
     });
-    if !is_blank(&system) {
-        body["system"] = json!(system);
+    if !texts.is_empty() {
+        body["system"] = match settings.cache {
+            None => system,
+            Some(cache) => {
+                let mut blocks: Vec<Value> = texts.iter().map(|text| text_block(text)).collect();
+                blocks[0]["cache_control"] = cache.prefix();
+                json!(blocks)
+            }
+        };
     }
     if !req.tools.is_empty() {
         body["tools"] = tools;
@@ -72,9 +80,27 @@ pub(crate) fn build(req: &Request, settings: &Settings, stream: bool) -> (Value,
         body["output_config"]["format"] = json!({"type": "json_schema", "schema": format.schema});
     }
     if let Some(cache) = settings.cache {
-        body["cache_control"] = cache.json();
+        body["cache_control"] = cache.tail();
     }
     (body, prefix)
+}
+
+/// The system text as it is sent, in one piece or, with `split`, the first
+/// system message and then the rest. A change to the rest then leaves the
+/// first as it is. The pieces read as one text, and none is blank.
+fn system_texts(messages: &[Message], split: bool) -> Vec<String> {
+    let all: Vec<&str> = messages
+        .iter()
+        .filter(|message| message.role == Role::System)
+        .map(|message| message.content.as_str())
+        .collect();
+    let (first, rest) = all.split_at(if split { all.len().min(1) } else { all.len() });
+    let mut texts = vec![first.join("\n")];
+    if !rest.is_empty() {
+        texts.push(format!("\n{}", rest.join("\n")));
+    }
+    texts.retain(|text| !is_blank(text));
+    texts
 }
 
 /// The `messages` array as far as it is built, and its fingerprint.
