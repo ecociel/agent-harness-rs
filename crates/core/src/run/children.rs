@@ -1,14 +1,18 @@
 //! Background child runs: start, run, steer, cancel, and complete the parent.
 
+use super::control::stop_batch;
 use super::*;
 use crate::fold::credited;
-use crate::lineage::reported;
+use crate::lineage::{reported, spawned_from};
 
 impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C, W, G> {
     /// Advances a child by id. The host schedules; this reuses [`Self::run`].
     ///
     /// The child uses this agent's hooks. There is no per-child hook list,
     /// so a child cannot drop the parent's gate, recover, or other hooks.
+    ///
+    /// A child whose parent was stopped before it recorded the child runs
+    /// nothing. It ends `Cancelled`, and the parent then records it.
     ///
     /// A panic inside the child run is caught here. The child ends `Failed`
     /// and still appends `ChildCompleted` to its parent, unless another worker
@@ -19,6 +23,12 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         cancel: &CancelToken,
     ) -> Result<Outcome, crate::HarnessError> {
         let state = self.load(child).await?;
+        if let Some(link) = state.parent.clone() {
+            let parent = self.load(&link.run).await?;
+            if let Some(state) = self.stop_orphan(&parent, child).await? {
+                return Ok(Outcome::Done(state));
+            }
+        }
         let pin = state
             .pin
             .clone()
@@ -228,10 +238,69 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         Ok((wait, opened, answered))
     }
 
+    /// A `ChildSpawned` for each child that a `start_background` call of this
+    /// batch started and `state` does not name, because a worker died between
+    /// the two writes.
+    pub(super) async fn unnamed_children(
+        &self,
+        state: &RunState,
+    ) -> Result<Vec<Event>, crate::HarnessError> {
+        let mut spawned = Vec::new();
+        for c in &state.calls {
+            let ran = c.started.is_some() || c.lost;
+            let child = child_id(&state.id, &c.call.id, state.turn);
+            if !ran || c.call.name != START_BACKGROUND || state.children.contains_key(&child) {
+                continue;
+            }
+            let log = self.journal.read(&child, Seq::new(0)).await?;
+            spawned.extend(spawned_from(&state.id, &child, &log));
+        }
+        Ok(spawned)
+    }
+
+    /// Ends `child` and records it on `parent` when `parent` was stopped
+    /// before it named the child, so whoever stopped the parent could not
+    /// find it. Returns the ended child, or `None` when `child` is no such
+    /// orphan.
+    ///
+    /// The child ends before the parent names it, so a child of a stopped
+    /// parent that is still unnamed is one this has not finished with.
+    async fn stop_orphan(
+        &mut self,
+        parent: &RunState,
+        child: &RunId,
+    ) -> Result<Option<RunState>, crate::HarnessError> {
+        let stopped = matches!(
+            parent.state,
+            crate::State::Closing | crate::State::Stopped | crate::State::Failed
+        ) && parent.stop != Some(StopReason::Completed);
+        if !stopped || parent.children.contains_key(child) {
+            return Ok(None);
+        }
+        let log = self.journal.read(child, Seq::new(0)).await?;
+        let Some(spawned) = spawned_from(&parent.id, child, &log) else {
+            return Ok(None);
+        };
+        let detail = Some("parent stopped before it recorded this child");
+        let state = self
+            .write_derived(fold(child, &log)?, None, |state| {
+                stop_batch(state, None, StopReason::Cancelled, detail)
+            })
+            .await?;
+        let key = IdemKey::new(format!("{}:spawn:{child}", parent.id));
+        self.record_child_fact(&parent.id, key, spawned).await?;
+        self.complete_parent(&state, false).await?;
+        Ok(Some(state))
+    }
+
     /// Appends `ChildCompleted` to the parent at the parent's epoch. No claim.
     /// A seq race retries the same idem key. A completion the parent already
     /// holds is not appended again, only woken again. A terminal parent is
     /// not woken.
+    ///
+    /// An ended child is reported at the seq of its `RunEnded`, so its end is
+    /// reported once although its journal still grows when a child of its own
+    /// reports to it. Usage such a late report adds does not reach the parent.
     pub(super) async fn complete_parent(
         &mut self,
         state: &RunState,
@@ -254,18 +323,22 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         if !report {
             return Ok(());
         }
-        let key = IdemKey::new(format!(
-            "{parent}:child:{}:{}",
-            state.id,
-            state.seq.as_u64()
-        ));
+        let end_seq = if parked {
+            state.seq
+        } else {
+            let log = self.journal.read(&state.id, Seq::new(0)).await?;
+            log.iter()
+                .find(|rec| matches!(rec.event, Event::RunEnded { .. }))
+                .map_or(state.seq, |end| end.seq)
+        };
+        let key = IdemKey::new(format!("{parent}:child:{}:{}", state.id, end_seq.as_u64()));
         for _ in 0..32 {
             let parent_state = self.load(&parent).await?;
             let terminal = matches!(
                 parent_state.state,
                 crate::State::Done | crate::State::Stopped | crate::State::Failed
             );
-            if let Some(known) = reported(&parent_state, &state.id, state.seq) {
+            if let Some(known) = reported(&parent_state, &state.id, end_seq) {
                 if !terminal {
                     self.waker.wake(&parent, known).await;
                 }
@@ -274,7 +347,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             let credited = credited(&parent_state, &state.id);
             let completion = Completion {
                 child: state.id.clone(),
-                end_seq: state.seq,
+                end_seq,
                 reason: state.stop.unwrap_or(StopReason::Suspended),
                 output: answer(state),
                 usage: state.usage.saturating_sub(&credited),
@@ -312,9 +385,13 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                     }
                     return Ok(());
                 }
-                Err(crate::HarnessError::Conflict(_)) | Err(crate::HarnessError::Fenced(_)) => {
-                    continue;
-                }
+                // `Idempotency` is another worker's report of this end, made
+                // before or after a late usage change.
+                Err(
+                    crate::HarnessError::Conflict(_)
+                    | crate::HarnessError::Fenced(_)
+                    | crate::HarnessError::Idempotency,
+                ) => continue,
                 Err(err) => return Err(err),
             }
         }
@@ -418,8 +495,18 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             untrusted: child_pin.tainted,
         };
         // The child exists, so the parent records it even once the token fires.
-        self.write_batch_step(state, Fence::new(fence.epoch), key, &[spawned, done])
+        let written = self
+            .write_batch_step(state, Fence::new(fence.epoch), key, &[spawned, done])
+            .await;
+        let Err(WriteError::Conflict(parent, seq)) = written else {
+            return written;
+        };
+        // A stop may have landed before the child existed, so it named none.
+        self.stop_orphan(&parent, &child)
             .await
+            .map_err(WriteError::Other)?;
+        let parent = self.load(&parent.id).await.map_err(WriteError::Other)?;
+        Err(WriteError::Conflict(Box::new(parent), seq))
     }
 
     async fn reconcile_background(

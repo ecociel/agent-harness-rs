@@ -152,6 +152,7 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Model, E::RunStopping, &[S::Closing]),
 
     (S::Gate, E::ToolGated, &[S::Gate, S::Tools, S::Suspended, S::Compose, S::Closing]),
+    (S::Gate, E::ChildSpawned, &[S::Gate]),
     (S::Gate, E::ChildCompleted, &[S::Gate]),
     (S::Gate, E::ChildSteered, &[S::Gate]),
     (S::Gate, E::ChildCancelRequested, &[S::Gate]),
@@ -179,6 +180,7 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Verify, E::RunStopping, &[S::Closing]),
 
     (S::Suspended, E::WaitResolved, &[S::Suspended, S::Gate, S::Tools, S::Compose, S::Closing]),
+    (S::Suspended, E::ChildSpawned, &[S::Suspended]),
     (S::Suspended, E::ChildCompleted, &[S::Suspended, S::Gate, S::Tools, S::Compose]),
     (S::Suspended, E::ChildSteered, &[S::Suspended]),
     (S::Suspended, E::ChildCancelRequested, &[S::Suspended]),
@@ -186,6 +188,7 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Suspended, E::RunStopping, &[S::Closing]),
 
     (S::Closing, E::RunEnded, &[S::Done, S::Stopped, S::Failed]),
+    (S::Closing, E::ChildSpawned, &[S::Closing]),
     (S::Closing, E::ChildCompleted, &[S::Closing]),
     (S::Closing, E::ChildSteered, &[S::Closing]),
     (S::Closing, E::ChildCancelRequested, &[S::Closing]),
@@ -194,9 +197,11 @@ pub const EDGES: &[(State, EventKind, &[State])] = &[
     (S::Done, E::ChildCompleted, &[S::Done]),
     (S::Done, E::ChildSteered, &[S::Done]),
     (S::Done, E::ChildCancelRequested, &[S::Done]),
+    (S::Stopped, E::ChildSpawned, &[S::Stopped]),
     (S::Stopped, E::ChildCompleted, &[S::Stopped]),
     (S::Stopped, E::ChildSteered, &[S::Stopped]),
     (S::Stopped, E::ChildCancelRequested, &[S::Stopped]),
+    (S::Failed, E::ChildSpawned, &[S::Failed]),
     (S::Failed, E::ChildCompleted, &[S::Failed]),
     (S::Failed, E::ChildSteered, &[S::Failed]),
     (S::Failed, E::ChildCancelRequested, &[S::Failed]),
@@ -272,9 +277,14 @@ mod tests {
             key: ChildKey::new("ck"),
             task: ChildTask { prompt: "p".into() },
         };
-        assert!(legal(S::Compose, &spawned));
-        assert!(legal(S::Tools, &spawned));
-        assert!(!legal(S::Start, &spawned));
+        for from in STATES {
+            assert_eq!(
+                legal(from, &spawned),
+                !matches!(from, S::Start | S::Model | S::Verify | S::Done),
+                "{}",
+                from.as_str()
+            );
+        }
         let completed = Event::ChildCompleted { completion };
         for from in STATES {
             assert_eq!(

@@ -12,7 +12,7 @@ use std::future::Future;
 
 use crate::{
     CallId, ChildKey, ChildTask, Completion, Epoch, Event, HarnessError, IdemKey, Journal, Message,
-    ParentRef, Pin, Role, RunId, RunInput, RunState, Seq, State, Timestamp, fold,
+    ParentRef, Pin, Recorded, Role, RunId, RunInput, RunState, Seq, State, Timestamp, fold,
 };
 
 /// Caps a spawn may ask for. Absent fields inherit the parent.
@@ -157,6 +157,31 @@ pub async fn start_child<J: Journal>(
     ))
 }
 
+/// The `ChildSpawned` that records `child` on `parent`, rebuilt from the
+/// child's own `log`. `None` when [`start_child`] did not write that log's
+/// start for `parent`, as when the child has no journal yet.
+pub(crate) fn spawned_from(parent: &RunId, child: &RunId, log: &[Recorded]) -> Option<Event> {
+    let Event::RunStarted {
+        input,
+        parent: Some(link),
+        ..
+    } = &log.first()?.event
+    else {
+        return None;
+    };
+    if &link.run != parent {
+        return None;
+    }
+    let key = child.as_str().strip_prefix(&format!("child:{parent}:"))?;
+    Some(Event::ChildSpawned {
+        child: child.clone(),
+        key: ChildKey::new(key),
+        task: ChildTask {
+            prompt: input.messages.first()?.content.clone(),
+        },
+    })
+}
+
 /// Lists the children of a parent in spawn order.
 pub trait LineageReader: Journal {
     fn children(
@@ -167,7 +192,8 @@ pub trait LineageReader: Journal {
 
 /// Child runs that have not ended, and ended ones whose end the parent has
 /// not recorded, as when a worker died in between. [`crate::Agent::run_child`]
-/// on an ended child runs nothing and delivers that report. A child whose
+/// on an ended child runs nothing and delivers that report, and on a child
+/// whose parent was stopped before recording it ends the child. A child whose
 /// parent has no journal is left out, because its report has nowhere to go.
 ///
 /// The host passes every run id it can see (for example [`crate::MemJournal::run_ids`]).

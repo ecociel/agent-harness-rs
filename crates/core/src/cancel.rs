@@ -24,6 +24,8 @@ use std::thread::{self, ThreadId};
 /// A `start_background` call that sees the token before it starts its child
 /// starts none. One that has started its child in this drive first records
 /// `ChildSpawned` and the call's `ToolDone`, so the parent names the child.
+/// The stop also records a child that an earlier worker started and died
+/// before recording.
 ///
 /// Once `cancel` returns, the call's text no longer reaches the delta sink,
 /// whether or not the runner has seen the cancel yet.

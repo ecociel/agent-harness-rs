@@ -1,6 +1,7 @@
 //! Journal writes: redact, check legality, append, and emit to sinks.
 
 use std::hash::{BuildHasher, RandomState};
+use std::time::SystemTime;
 
 use super::*;
 
@@ -348,10 +349,16 @@ pub(super) fn step_key(run: &RunId, epoch: Epoch, seq: Seq, kind: EventKind) -> 
 /// A claim's key, with a random nonce. Two workers that read the same journal
 /// claim the same epoch at the same seq. Under one key the journal would take
 /// the second claim for a retry of the first, and both would drive the run.
+/// Workers forked from one process inherit the same `RandomState` seed, so the
+/// process id and the time go in too.
 pub(super) fn claim_key(run: &RunId, epoch: Epoch, seq: Seq) -> IdemKey {
     let step = step_key(run, epoch, seq, EventKind::RunClaimed);
-    let nonce = RandomState::new().hash_one(());
+    let nonce = claim_nonce(&RandomState::new(), std::process::id(), SystemTime::now());
     IdemKey::new(format!("{step}:{nonce:016x}"))
+}
+
+pub(super) fn claim_nonce(seed: &RandomState, process: u32, at: SystemTime) -> u64 {
+    seed.hash_one((process, at))
 }
 
 /// A stop's key, for a host's and a fired token's alike. It differs from the

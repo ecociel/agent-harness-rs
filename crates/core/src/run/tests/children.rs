@@ -527,3 +527,162 @@ fn a_stale_workers_panic_leaves_the_child_to_its_takeover() {
         "{end:?}"
     );
 }
+
+/// The worker dies between the child's start and the parent's record. The
+/// run is then ended by a token or a stop, right away or once the next drive
+/// has journaled the loss.
+#[test]
+fn a_cancel_or_stop_after_a_crashed_spawn_names_the_child() {
+    const THROUGH_CHILD_RUN_STARTED: usize = 8;
+    const CLAIM_AND_LOSS: usize = 2;
+    for (by_token, loss_journaled) in [(true, false), (false, false), (true, true), (false, true)] {
+        let case = format!("token {by_token}, loss journaled {loss_journaled}");
+        let journal = CrashJournal::after(THROUGH_CHILD_RUN_STARTED);
+        let mut worker = worker(journal, vec![Ok(spawn_call("c1", "look"))]);
+        let (input, token) = (input_background("crashed-stop"), CancelToken::new());
+        assert!(ready(worker.run(&input, &token)).is_err());
+        if loss_journaled {
+            *worker.journal.left.lock().unwrap() = Some(CLAIM_AND_LOSS);
+            assert!(ready(worker.run(&input, &token)).is_err());
+            assert_eq!(state_of(&worker.journal, &input.run).state, State::Gate);
+        }
+        worker.journal.clear();
+        if by_token {
+            token.cancel(Some("paused"));
+            ready(worker.run(&input, &token)).unwrap();
+        } else {
+            ready(worker.stop(&input.run, StopReason::Cancelled, None)).unwrap();
+        }
+        assert_eq!(
+            state_of(&worker.journal, &input.run).state,
+            State::Stopped,
+            "{case}"
+        );
+        let child = child_of(&input.run);
+        let named = ready(worker.journal.inner.children(&input.run)).unwrap();
+        assert_eq!(named, std::slice::from_ref(&child), "{case}");
+        let log = log_of(&worker.journal, &input.run);
+        let task = log.iter().find_map(|rec| match &rec.event {
+            Event::ChildSpawned { key, task, .. } => Some((key.as_str(), task.prompt.as_str())),
+            _ => None,
+        });
+        assert_eq!(task, Some(("1:c1", "look")), "{case}");
+
+        ready(worker.cancel_child(&input.run, &child)).unwrap();
+        assert_eq!(state_of(&worker.journal, &child).state, State::Stopped);
+        assert_eq!(sweep(&worker.journal, &worker.journal.inner), [], "{case}");
+    }
+}
+
+/// Stops the parent just before its child's start lands. When `dies`, the
+/// parent's worker writes nothing after that start until `dead` clears.
+struct StopsBeforeChild {
+    inner: Arc<MemJournal>,
+    child: RunId,
+    parent: RunId,
+    dies: bool,
+    dead: AtomicBool,
+}
+
+impl Journal for StopsBeforeChild {
+    async fn append(
+        &self,
+        run: &RunId,
+        expected: Seq,
+        epoch: Epoch,
+        idem: &IdemKey,
+        at: Timestamp,
+        events: &[Event],
+    ) -> Result<Seq, HarnessError> {
+        if self.dead.load(Ordering::SeqCst) {
+            return Err(HarnessError::Unavailable("crash".into()));
+        }
+        if run == &self.child && expected == Seq::new(0) {
+            let mut host = worker(Shared(self.inner.clone()), vec![]);
+            ready(host.stop(&self.parent, StopReason::Cancelled, None)).unwrap();
+            self.dead.store(self.dies, Ordering::SeqCst);
+        }
+        self.inner
+            .append(run, expected, epoch, idem, at, events)
+            .await
+    }
+
+    async fn read(&self, run: &RunId, after: Seq) -> Result<Vec<Recorded>, HarnessError> {
+        self.inner.read(run, after).await
+    }
+}
+
+#[test]
+fn a_child_started_after_its_parent_was_stopped_never_runs() {
+    for dies in [false, true] {
+        let input = input_background("stopped-first");
+        let child = child_of(&input.run);
+        let inner = Arc::new(MemJournal::new());
+        let journal = StopsBeforeChild {
+            inner: inner.clone(),
+            child: child.clone(),
+            parent: input.run.clone(),
+            dies,
+            dead: AtomicBool::new(false),
+        };
+        // No reply is left for the child, so a model call of its own fails it.
+        let mut worker = worker(journal, vec![Ok(spawn_call("c1", "look"))]);
+        let token = CancelToken::new();
+        assert_eq!(ready(worker.run(&input, &token)).is_err(), dies);
+        worker.journal.dead.store(false, Ordering::SeqCst);
+        let swept = sweep(&*inner, &inner);
+        assert_eq!(swept.len(), usize::from(dies));
+        for run in &swept {
+            ready(worker.run_child(run, &token)).unwrap();
+        }
+
+        let log = log_of(&*inner, &child);
+        assert_eq!(count_kind(&log, EventKind::RunClaimed), 0, "dies {dies}");
+        assert_eq!(
+            state_of(&*inner, &child).stop,
+            Some(StopReason::Cancelled),
+            "dies {dies}"
+        );
+        let named = ready(inner.children(&input.run)).unwrap();
+        assert_eq!(named, [child], "dies {dies}");
+        assert_eq!(completions(&log_of(&*inner, &input.run)), 1, "dies {dies}");
+        assert_eq!(sweep(&*inner, &inner), [], "dies {dies}");
+    }
+}
+
+#[test]
+fn a_running_parent_gets_an_ended_childs_answer_once() {
+    let input = input_background("parked-parent");
+    let child = child_of(&input.run);
+    let ask = Wait::Approval {
+        id: WaitId::new("ok"),
+        call: CallId::new("k1"),
+    };
+    let replies = vec![
+        Ok(spawn_call("c1", "look")),
+        Ok(call("k1", "ping")),
+        Ok(spawn_call("c1", "look deeper")),
+        Ok(spent(text("child-done"), 20)),
+        Ok(spent(text("grandchild-done"), 5)),
+        Ok(text("parent-done")),
+    ];
+    let mut worker = worker(MemJournal::new(), replies).with_hook("ask", Holds(vec![("k1", ask)]));
+    let token = CancelToken::new();
+    ready(worker.run(&input, &token)).unwrap();
+    ready(worker.run_child(&child, &token)).unwrap();
+    ready(worker.run_child(&child_of(&child), &token)).unwrap();
+    ready(worker.run_child(&child, &token)).unwrap();
+    ready(worker.signal(
+        &input.run,
+        &WaitId::new("ok"),
+        Signal::approved(None),
+        &token,
+    ))
+    .unwrap();
+
+    let parent = state_of(&worker.journal, &input.run);
+    assert_eq!(parent.state, State::Done);
+    let heard = parent.history.iter().filter(|m| m.content == "child-done");
+    assert_eq!(heard.count(), 1);
+    assert_eq!(parent.usage.total(), 20);
+}
