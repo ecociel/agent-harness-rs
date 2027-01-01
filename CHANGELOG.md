@@ -11,14 +11,15 @@
 - `WaitId::lost` names the wait a `ToolLost` opens.
 - `Anthropic::with_cache` also marks the end of the first system message. A new run with the same instructions and tools reads them from the cache, whatever its other system messages and its history are. Before, it read them only if it also repeated the history of an earlier run. In a cached run with two or more system messages, the thinking that 0.7.0 stored is left out after the upgrade.
 - `Cache::OneHourPrefix` keeps the instructions and tools for an hour and the rest of the request for five minutes.
+- `Anthropic::with_settings` sets thinking, effort and caching from one `Settings` value.
 - `Usage::cache_written` counts the input tokens that a call wrote to the prompt cache, so a host can price them. Anthropic reports it. Journals without it read as 0.
-- `RequestRecord::settings` records what the provider sent beyond the request, from the new `ModelProvider::settings`. `Anthropic` returns its thinking, effort and cache settings, and `WrapModel` those of its inner provider. A host provider that wraps another one has to forward the method. The journal stores the value without the guard, so it must hold no secret.
+- `RequestRecord::settings` records what the provider sent beyond the request, from the new `ModelProvider::settings`, which gets the arguments of `complete`. `Anthropic` returns its thinking, effort and cache settings, and `WrapModel` those of its inner provider. A host provider that wraps another one has to forward the method. The journal stores the value without the guard, so it must hold no secret.
 
 ### Fixed
 
 - A model call that keeps killing its worker no longer repeats without a limit. After the allowed losses the run ends `Failed`, with the number of lost calls as the detail. (#120)
 - A call that is denied, rejected, dismissed or proposed after a crash lost an earlier run of it tells the model that the earlier run may have taken effect. Losses recorded by 0.7.0 keep their text, so stored requests still rebuild. (#121)
-- A person's `Signal::value` for a lost call of an untrusted tool taints the run, as the tool's own result does. The eval checks count it too. Calls started by 0.7.0 do not record whether their tool is untrusted, so an answer to one still does not taint. (#122)
+- A `Signal::value` for a lost call of an untrusted tool taints the run, as the tool's own result does, also when the host sends it and not a person. The eval checks count it too. Calls started by 0.7.0 do not record whether their tool is untrusted, so an answer to one still does not taint. (#122)
 - A cancel or a stop records the child of a `start_background` call whose worker died before recording it, so `LineageReader::children` returns the child. (#110)
 - A stop or a cancel that loses a write race works out its writes again. It repeated the old ones, so a parent whose child started and reported in between ended without naming that child.
 - A child started after its parent was stopped no longer runs. The worker that started it, or the next `run_child`, ends it `Cancelled` and records it on the parent. A parent's `stop` that lands while a `run_child` of a child it does not name yet is starting can still miss that child. (#110)

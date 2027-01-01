@@ -75,8 +75,8 @@ where
         result
     }
 
-    fn settings(&self) -> Option<Value> {
-        self.inner.settings()
+    fn settings(&self, ctx: &ModelContext, req: &Request) -> Option<Value> {
+        self.inner.settings(ctx, req)
     }
 }
 

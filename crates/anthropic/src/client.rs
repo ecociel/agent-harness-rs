@@ -59,6 +59,14 @@ impl<T> Anthropic<T> {
         }
     }
 
+    /// Replaces all settings. A host that makes a provider for each call can
+    /// keep them in one constant and return the same one from its own
+    /// [`ModelProvider::settings`].
+    pub fn with_settings(mut self, settings: Settings) -> Self {
+        self.settings = settings;
+        self
+    }
+
     pub fn with_thinking(mut self, thinking: Thinking) -> Self {
         self.settings.thinking = Some(thinking);
         self
@@ -95,7 +103,7 @@ impl<T: Transport> ModelProvider for Anthropic<T> {
         draft.response(prefix)
     }
 
-    fn settings(&self) -> Option<Value> {
+    fn settings(&self, _: &ModelContext, _: &Request) -> Option<Value> {
         (self.settings != Settings::default()).then(|| json!(self.settings))
     }
 }

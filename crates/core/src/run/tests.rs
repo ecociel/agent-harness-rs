@@ -4941,13 +4941,13 @@ impl ModelProvider for Configured {
         self.0.complete(ctx, req)
     }
 
-    fn settings(&self) -> Option<serde_json::Value> {
-        Some(serde_json::json!({"effort": "high"}))
+    fn settings(&self, ctx: &ModelContext, req: &Request) -> Option<serde_json::Value> {
+        Some(serde_json::json!({"model": req.model, "turn": ctx.turn}))
     }
 }
 
 #[test]
-fn every_model_started_records_the_providers_settings() {
+fn every_model_started_records_the_providers_settings_for_its_call() {
     struct Quiet;
     impl crate::ModelObserve for Quiet {}
 
@@ -4971,7 +4971,7 @@ fn every_model_started_records_the_providers_settings() {
     }
 
     let replies = || ScriptedProvider::new(vec![Ok(call("c1", "ping")), Ok(text("done"))]);
-    let want = vec![Some(serde_json::json!({"effort": "high"})); 2];
+    let want = [1, 2].map(|turn| Some(serde_json::json!({"model": "m", "turn": turn})));
     assert_eq!(recorded(Configured(replies())), want);
     let wrapped = crate::WrapModel::new(Configured(replies()), Quiet);
     assert_eq!(recorded(wrapped), want);

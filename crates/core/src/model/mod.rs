@@ -270,12 +270,13 @@ pub trait ModelProvider: Send + Sync {
         req: Request,
     ) -> impl Future<Output = Result<Response, ModelError>> + Send;
 
-    /// What the provider sends beyond the [`Request`], such as its thinking
-    /// or cache settings, for
-    /// [`RequestRecord::settings`](crate::RequestRecord). The journal stores
-    /// it as given, without passing the guard, so it must hold no secret. A
-    /// provider that wraps another one returns the inner one's.
-    fn settings(&self) -> Option<Value> {
+    /// What [`complete`](Self::complete) sends beyond `req` when it gets the
+    /// same arguments, such as thinking or cache settings, for
+    /// [`RequestRecord::settings`](crate::RequestRecord). The runner asks
+    /// before each call, when `ctx.deltas` has no listener yet. The journal
+    /// stores the value as given, without passing the guard, so it must hold
+    /// no secret. A provider that wraps another one returns the inner one's.
+    fn settings(&self, _ctx: &ModelContext, _req: &Request) -> Option<Value> {
         None
     }
 }

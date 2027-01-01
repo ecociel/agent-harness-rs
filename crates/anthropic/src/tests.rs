@@ -629,30 +629,35 @@ fn cache_markers_sit_after_the_first_system_message_and_on_the_last_block() {
 
 #[test]
 fn the_journal_gets_the_settings_that_are_set() {
-    let provider = || Anthropic::new(canned(200, ""));
-    assert_eq!(provider().settings(), None);
+    let new = || Anthropic::new(canned(200, ""));
+    let recorded = |provider: Anthropic<Canned>| {
+        provider.settings(&ModelContext::default(), &request(Vec::new()))
+    };
+    assert_eq!(recorded(new()), None);
     assert_eq!(
-        provider()
-            .with_cache(Cache::OneHourPrefix)
-            .with_thinking(Thinking::Adaptive(Display::Omitted))
-            .settings(),
+        recorded(
+            new()
+                .with_cache(Cache::OneHourPrefix)
+                .with_thinking(Thinking::Adaptive(Display::Omitted))
+        ),
         Some(json!({"thinking": {"adaptive": "omitted"}, "cache": "one_hour_prefix"}))
     );
+    let settings = Settings {
+        thinking: Some(Thinking::Budget {
+            tokens: 2000,
+            display: Display::Summarized,
+        }),
+        effort: Some(Effort::Xhigh),
+        cache: None,
+    };
+    let sent = json!({
+        "thinking": {"budget": {"tokens": 2000, "display": "summarized"}},
+        "effort": "xhigh",
+    });
+    assert_eq!(json!(settings), sent);
+    assert_eq!(recorded(new().with_settings(settings)), Some(sent));
     assert_eq!(
-        provider()
-            .with_effort(Effort::Xhigh)
-            .with_thinking(Thinking::Budget {
-                tokens: 2000,
-                display: Display::Summarized,
-            })
-            .settings(),
-        Some(json!({
-            "thinking": {"budget": {"tokens": 2000, "display": "summarized"}},
-            "effort": "xhigh",
-        }))
-    );
-    assert_eq!(
-        provider().with_thinking(Thinking::Disabled).settings(),
+        recorded(new().with_thinking(Thinking::Disabled)),
         Some(json!({"thinking": "disabled"}))
     );
 }

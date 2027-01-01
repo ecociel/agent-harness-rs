@@ -549,8 +549,9 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                 self.fail_redaction(state, fence.epoch).await,
             ));
         };
-        record.settings = self.model.settings();
         let (turn, attempt) = turn_attempt(&state);
+        let mut ctx = model_context(&state, turn, attempt);
+        record.settings = self.model.settings(&ctx, &request);
         let started = Event::ModelStarted {
             turn,
             attempt,
@@ -560,7 +561,6 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         let state = self
             .append_plain_step(state, fence, key, &[started])
             .await?;
-        let mut ctx = model_context(&state, turn, attempt);
         ctx.deltas = self.deltas(&state, turn, attempt, fence.token());
         let _shut = ctx.deltas.shut_on_drop();
         let Some(result) = fence
