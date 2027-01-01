@@ -130,12 +130,14 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
                         .catch_up(state, expected)
                         .await
                         .map_err(WriteError::Other)?;
-                    if conflict_start_after_guardrail_flip(
-                        events,
-                        prior_tainted,
-                        prior_usage,
-                        &state,
-                    ) || !still_legal(&state, events, at)
+                    if fence.derived
+                        || conflict_start_after_guardrail_flip(
+                            events,
+                            prior_tainted,
+                            prior_usage,
+                            &state,
+                        )
+                        || !still_legal(&state, events, at)
                     {
                         return Err(WriteError::Conflict(Box::new(state), seq));
                     }
@@ -180,6 +182,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
 pub(super) struct Fence<'a> {
     pub(super) epoch: Epoch,
     cancel: Option<&'a CancelToken>,
+    derived: bool,
 }
 
 impl<'a> Fence<'a> {
@@ -189,6 +192,16 @@ impl<'a> Fence<'a> {
         Self {
             epoch,
             cancel: None,
+            derived: false,
+        }
+    }
+
+    /// As [`Self::new`], for a batch derived from the folded state. A conflict
+    /// returns the newer state to derive from, and never retries the batch.
+    pub(super) fn derived(epoch: Epoch) -> Self {
+        Self {
+            derived: true,
+            ..Self::new(epoch)
         }
     }
 
@@ -197,6 +210,7 @@ impl<'a> Fence<'a> {
         Self {
             epoch,
             cancel: Some(cancel),
+            derived: false,
         }
     }
 

@@ -686,3 +686,69 @@ fn a_running_parent_gets_an_ended_childs_answer_once() {
     assert_eq!(heard.count(), 1);
     assert_eq!(parent.usage.total(), 20);
 }
+
+/// Before its first append, starts the parent's child and runs it to its end.
+struct ChildEndsFirst {
+    inner: Arc<MemJournal>,
+    parent: RunId,
+    done: AtomicBool,
+}
+
+impl Journal for ChildEndsFirst {
+    async fn append(
+        &self,
+        run: &RunId,
+        expected: Seq,
+        epoch: Epoch,
+        idem: &IdemKey,
+        at: Timestamp,
+        events: &[Event],
+    ) -> Result<Seq, HarnessError> {
+        if !self.done.swap(true, Ordering::SeqCst) {
+            let task = ChildTask {
+                prompt: "look".into(),
+            };
+            let child_pin = ChildPin {
+                pin: pin_background(),
+                tainted: false,
+            };
+            let call = CallId::new("c1");
+            let started = start_child(&*self.inner, &self.parent, &call, 1, &task, &child_pin, at);
+            let child = started.await?.child;
+            let mut host = worker(Shared(self.inner.clone()), vec![Ok(text("child-done"))]);
+            host.run_child(&child, &CancelToken::new()).await?;
+        }
+        self.inner
+            .append(run, expected, epoch, idem, at, events)
+            .await
+    }
+
+    async fn read(&self, run: &RunId, after: Seq) -> Result<Vec<Recorded>, HarnessError> {
+        self.inner.read(run, after).await
+    }
+}
+
+/// The stop reads the parent before the child exists. The child's report then
+/// makes the stop's write conflict.
+#[test]
+fn a_stop_that_loses_a_race_to_a_childs_report_names_the_child() {
+    const THROUGH_TOOL_STARTED: usize = 7;
+    let input = input_background("outrun-stop");
+    let journal = CrashJournal::after(THROUGH_TOOL_STARTED);
+    let mut first = worker(journal, vec![Ok(spawn_call("c1", "look"))]);
+    assert!(ready(first.run(&input, &CancelToken::new())).is_err());
+    let inner = Arc::new(first.journal.inner);
+    assert_eq!(inner.run_ids(), std::slice::from_ref(&input.run));
+
+    let journal = ChildEndsFirst {
+        inner: inner.clone(),
+        parent: input.run.clone(),
+        done: AtomicBool::new(false),
+    };
+    ready(worker(journal, vec![]).stop(&input.run, StopReason::Cancelled, None)).unwrap();
+
+    assert_eq!(completions(&log_of(&*inner, &input.run)), 1);
+    assert_eq!(state_of(&*inner, &input.run).state, State::Stopped);
+    let named = ready(inner.children(&input.run)).unwrap();
+    assert_eq!(named, [child_of(&input.run)]);
+}

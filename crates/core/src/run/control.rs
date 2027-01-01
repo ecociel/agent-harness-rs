@@ -232,14 +232,14 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         epoch: Option<Epoch>,
         derive: impl Fn(&RunState) -> Result<Vec<Event>, crate::HarnessError>,
     ) -> Result<RunState, crate::HarnessError> {
-        for _ in 0..32 {
+        for _ in 0..1024 {
             let derived = derive(&state)?;
             if derived.is_empty() {
                 return Ok(state);
             }
             let mut batch = self.unnamed_children(&state).await?;
             batch.extend(derived);
-            let fence = Fence::new(epoch.unwrap_or(state.epoch));
+            let fence = Fence::derived(epoch.unwrap_or(state.epoch));
             let key = stop_key(&state.id, state.seq);
             state = match self.write_batch_step(state, fence, key, &batch).await {
                 Ok(state) => state,
