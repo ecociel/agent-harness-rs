@@ -1079,6 +1079,7 @@ mod tests {
                         to: 0,
                         with: vec![msg.clone()],
                     }],
+                    settings: None,
                     hash: request_hash,
                 },
             },

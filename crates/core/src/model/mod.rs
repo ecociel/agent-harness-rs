@@ -269,6 +269,15 @@ pub trait ModelProvider: Send + Sync {
         ctx: &ModelContext,
         req: Request,
     ) -> impl Future<Output = Result<Response, ModelError>> + Send;
+
+    /// What the provider sends beyond the [`Request`], such as its thinking
+    /// or cache settings, for
+    /// [`RequestRecord::settings`](crate::RequestRecord). The journal stores
+    /// it as given, without passing the guard, so it must hold no secret. A
+    /// provider that wraps another one returns the inner one's.
+    fn settings(&self) -> Option<Value> {
+        None
+    }
 }
 
 #[cfg(test)]

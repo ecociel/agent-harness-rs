@@ -4930,6 +4930,54 @@ fn records(log: &[Recorded]) -> Vec<&crate::RequestRecord> {
         .collect()
 }
 
+struct Configured(ScriptedProvider);
+
+impl ModelProvider for Configured {
+    fn complete(
+        &self,
+        ctx: &ModelContext,
+        req: Request,
+    ) -> impl Future<Output = Result<Response, ModelError>> + Send {
+        self.0.complete(ctx, req)
+    }
+
+    fn settings(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({"effort": "high"}))
+    }
+}
+
+#[test]
+fn every_model_started_records_the_providers_settings() {
+    struct Quiet;
+    impl crate::ModelObserve for Quiet {}
+
+    fn recorded(model: impl ModelProvider) -> Vec<Option<serde_json::Value>> {
+        let input = input("settings");
+        let mut worker = test_agent(
+            MemJournal::new(),
+            model,
+            Manual(Mutex::new(Timestamp::new(0))),
+        )
+        .with_tools(ping_tools());
+        let Outcome::Done(_) = ready(worker.run(&input, &CancelToken::new())).unwrap() else {
+            panic!("run did not finish");
+        };
+        let log = ready(worker.journal.read(&input.run, Seq::new(0))).unwrap();
+        crate::requests(&input.run, &log).unwrap();
+        records(&log)
+            .iter()
+            .map(|record| record.settings.clone())
+            .collect()
+    }
+
+    let replies = || ScriptedProvider::new(vec![Ok(call("c1", "ping")), Ok(text("done"))]);
+    let want = vec![Some(serde_json::json!({"effort": "high"})); 2];
+    assert_eq!(recorded(Configured(replies())), want);
+    let wrapped = crate::WrapModel::new(Configured(replies()), Quiet);
+    assert_eq!(recorded(wrapped), want);
+    assert_eq!(recorded(replies()), [None, None]);
+}
+
 fn ping_tools() -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     tools.add(Box::new(Ping)).unwrap();

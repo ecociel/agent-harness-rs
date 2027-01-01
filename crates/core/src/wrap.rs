@@ -74,6 +74,10 @@ where
         self.observe.after(ctx, &result).await;
         result
     }
+
+    fn settings(&self) -> Option<Value> {
+        self.inner.settings()
+    }
 }
 
 /// Runs an observer around an inner tool.

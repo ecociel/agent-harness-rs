@@ -628,6 +628,36 @@ fn cache_markers_sit_after_the_first_system_message_and_on_the_last_block() {
 }
 
 #[test]
+fn the_journal_gets_the_settings_that_are_set() {
+    let provider = || Anthropic::new(canned(200, ""));
+    assert_eq!(provider().settings(), None);
+    assert_eq!(
+        provider()
+            .with_cache(Cache::OneHourPrefix)
+            .with_thinking(Thinking::Adaptive(Display::Omitted))
+            .settings(),
+        Some(json!({"thinking": {"adaptive": "omitted"}, "cache": "one_hour_prefix"}))
+    );
+    assert_eq!(
+        provider()
+            .with_effort(Effort::Xhigh)
+            .with_thinking(Thinking::Budget {
+                tokens: 2000,
+                display: Display::Summarized,
+            })
+            .settings(),
+        Some(json!({
+            "thinking": {"budget": {"tokens": 2000, "display": "summarized"}},
+            "effort": "xhigh",
+        }))
+    );
+    assert_eq!(
+        provider().with_thinking(Thinking::Disabled).settings(),
+        Some(json!({"thinking": "disabled"}))
+    );
+}
+
+#[test]
 fn a_thinking_budget_leaves_room_for_the_reply() {
     let settings = Settings {
         thinking: Some(Thinking::Budget {

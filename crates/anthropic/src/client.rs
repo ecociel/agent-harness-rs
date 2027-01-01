@@ -4,7 +4,7 @@ use std::future::Future;
 use std::io;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::request::build;
 use super::response::classify;
@@ -93,5 +93,9 @@ impl<T: Transport> ModelProvider for Anthropic<T> {
             read_whole(reply.body).await?
         };
         draft.response(prefix)
+    }
+
+    fn settings(&self) -> Option<Value> {
+        (self.settings != Settings::default()).then(|| json!(self.settings))
     }
 }

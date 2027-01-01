@@ -12,6 +12,7 @@
 - `Anthropic::with_cache` also marks the end of the first system message. A new run with the same instructions and tools reads them from the cache, whatever its other system messages and its history are. Before, it read them only if it also repeated the history of an earlier run. In a cached run with two or more system messages, the thinking that 0.7.0 stored is left out after the upgrade.
 - `Cache::OneHourPrefix` keeps the instructions and tools for an hour and the rest of the request for five minutes.
 - `Usage::cache_written` counts the input tokens that a call wrote to the prompt cache, so a host can price them. Anthropic reports it. Journals without it read as 0.
+- `RequestRecord::settings` records what the provider sent beyond the request, from the new `ModelProvider::settings`. `Anthropic` returns its thinking, effort and cache settings, and `WrapModel` those of its inner provider. A host provider that wraps another one has to forward the method. The journal stores the value without the guard, so it must hold no secret.
 
 ### Fixed
 
@@ -29,7 +30,7 @@
 - `Pin` has `max_model_losses`, `ToolTexts` has `lost`, `Event::ToolStarted` has `untrusted`, and `Event::ToolLost` has `noted`.
 - `CallState` has `noted` and `untrusted`, and `RunState` has `model_losses`.
 - With `with_cache`, `system` in the body that `Transport::post` gets is an array of text blocks and no longer a string.
-- `anthropic::Cache` has the variant `OneHourPrefix`, and `Usage` has `cache_written`.
+- `anthropic::Cache` has the variant `OneHourPrefix`, `Usage` has `cache_written`, and `RequestRecord` has `settings`.
 - `EDGES` allows `ChildSpawned` in `Gate`, `Suspended`, `Closing`, `Stopped` and `Failed`. 0.7.0 cannot fold a journal that has one there.
 
 ## 0.7.0

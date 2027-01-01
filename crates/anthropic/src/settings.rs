@@ -1,19 +1,25 @@
 //! What the provider sends beyond the harness [`Request`](ecociel_agent_core::Request).
 
+use serde::Serialize;
 use serde_json::{Value, json};
 
 /// Settings of every request a provider makes. `None` leaves the field out,
-/// and the model's own default applies.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// and the model's own default applies. The journal records them as JSON on
+/// each `ModelStarted`, see [`RequestRecord::settings`](ecociel_agent_core::RequestRecord).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Settings {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<Thinking>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache: Option<Cache>,
 }
 
 /// The request's `thinking` field. Which values a model accepts is the API's
 /// to say.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Thinking {
     /// The model decides when and how much to think. For Claude 4.6 and later.
     Adaptive(Display),
@@ -27,7 +33,8 @@ pub enum Thinking {
 
 /// What the thinking blocks on the wire hold as text. The journal never gets
 /// it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Display {
     #[default]
     Omitted,
@@ -37,7 +44,8 @@ pub enum Display {
 }
 
 /// `output_config.effort`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Effort {
     Low,
     Medium,
@@ -59,7 +67,8 @@ pub enum Effort {
 /// for five minutes.
 ///
 /// Amazon Bedrock's `bedrock-runtime` endpoint rejects the second marker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Cache {
     /// Both markers last five minutes. For turns less than 5 minutes apart.
     FiveMinutes,

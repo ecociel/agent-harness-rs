@@ -544,11 +544,12 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         };
         let mut request = self.request(&state, model, &specs);
         self.hooks.before_model(&state, &mut request).await;
-        let Ok(record) = scrub::record(&self.guard, &state, &mut request).await else {
+        let Ok(mut record) = scrub::record(&self.guard, &state, &mut request).await else {
             return Err(WriteError::Other(
                 self.fail_redaction(state, fence.epoch).await,
             ));
         };
+        record.settings = self.model.settings();
         let (turn, attempt) = turn_attempt(&state);
         let started = Event::ModelStarted {
             turn,

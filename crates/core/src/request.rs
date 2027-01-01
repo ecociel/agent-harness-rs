@@ -3,8 +3,9 @@
 //! A request starts from the pin's instructions and the history, which the
 //! journal already holds. [`RequestRecord`] keeps the rest: the model, the
 //! settings when they differ from the pin, the tools when they differ from
-//! the previous call, the `before_model` edits to the messages, and a hash of
-//! the whole request. Its size does not grow with the history.
+//! the previous call, the `before_model` edits to the messages, the
+//! provider's settings, and a hash of the whole request. Its size does not
+//! grow with the history.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -32,6 +33,11 @@ pub struct RequestRecord {
     /// history, in ascending order and not overlapping.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edits: Vec<Splice>,
+    /// What the provider sent beyond the request, from
+    /// [`ModelProvider::settings`](crate::ModelProvider::settings). Neither
+    /// the hash nor [`rebuild`](Self::rebuild) covers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Value>,
     pub hash: RequestHash,
 }
 
@@ -150,7 +156,7 @@ impl Params {
 }
 
 impl RequestRecord {
-    /// The record of `request`, sent from `state`.
+    /// The record of `request`, sent from `state`, without provider settings.
     pub fn new(state: &RunState, request: &Request) -> Self {
         Self::of(state, request, &diff(state, &request.messages))
     }
@@ -176,6 +182,7 @@ impl RequestRecord {
             params: (params != Params::pinned(state)).then_some(params),
             tools: (request.tools != state.tools).then(|| request.tools.clone()),
             edits,
+            settings: None,
             hash: RequestHash::of(request),
         }
     }
@@ -231,6 +238,7 @@ impl RequestRecord {
             params: None,
             tools: None,
             edits: Vec::new(),
+            settings: None,
             hash: RequestHash(String::new()),
         }
     }
