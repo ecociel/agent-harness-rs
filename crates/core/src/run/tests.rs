@@ -5323,6 +5323,7 @@ impl Journal for Shared {
 
 mod cancel;
 mod children;
+mod family;
 mod gate;
 mod host;
 mod lost;
