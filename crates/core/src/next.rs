@@ -134,6 +134,11 @@ fn opens_turn(s: &RunState) -> bool {
 }
 
 fn compose(s: &RunState, now: Timestamp) -> Step {
+    if losses_spent(s) {
+        return Step::Limit {
+            reason: StopReason::Failed,
+        };
+    }
     if let Some(until) = waiting(s, now) {
         return Step::Sleep { until };
     }
@@ -149,6 +154,16 @@ fn compose(s: &RunState, now: Timestamp) -> Step {
             .or_else(|| s.pin.as_ref().map(|p| p.model.clone()))
             .unwrap_or_default(),
     }
+}
+
+/// Lost model calls a turn sends again when the pin sets no cap.
+const MODEL_LOSSES: u32 = 3;
+
+/// True when this turn lost more model calls than the pin lets it send again.
+/// Nothing else caps them: a lost call opens no turn and reports no usage.
+fn losses_spent(s: &RunState) -> bool {
+    let max = s.pin.as_ref().and_then(|pin| pin.max_model_losses);
+    s.pending_model.is_some() && s.model_losses > max.unwrap_or(MODEL_LOSSES)
 }
 
 /// Caps that apply only when a new turn would open. The gate checks the

@@ -40,6 +40,11 @@ impl WaitId {
         Self(id.into())
     }
 
+    /// The [`Wait::UnknownOutcome`] that the `ToolLost` at `seq` opens.
+    pub fn lost(seq: Seq) -> Self {
+        Self(format!("lost-{seq}"))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -109,6 +114,12 @@ pub struct Pin {
     /// one for each of `fallback_models`, whatever the policy asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_model_attempts: Option<u32>,
+    /// Lost model calls one turn sends again. A call is lost when its worker
+    /// dies before the reply is recorded. One more loss ends the run
+    /// `Failed`. `None` allows 3. A lost call does not use up
+    /// `max_turns` or `budget_tokens`, because its usage is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_model_losses: Option<u32>,
     /// Models tried in order after the pinned model's attempts are spent.
     /// Each entry gets one call; the override clears when the turn ends.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -163,6 +174,11 @@ pub struct ToolTexts {
     /// The run stopped before the call ran. Default `skipped`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
+    /// Added on a line of its own after the text of a denied, rejected,
+    /// dismissed or proposed call when a crash lost an earlier run of it.
+    /// Default `an earlier run of this call may have taken effect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<String>,
 }
 
 impl ToolTexts {
@@ -180,6 +196,7 @@ impl ToolTexts {
             &mut self.cancelled,
             &mut self.unknown,
             &mut self.skipped,
+            &mut self.lost,
         ]
         .into_iter()
         .flatten()
@@ -440,6 +457,10 @@ impl Signal {
         }
     }
 
+    /// Answers a user wait, or gives the result of a lost call. The model
+    /// reads `content` as the tool's result, so it taints the run when the
+    /// lost call's tool is untrusted. Any other text a person enters, such as
+    /// the reason of [`Signal::rejected`], counts as trusted.
     pub fn value(content: impl Into<String>, by: Option<String>) -> Self {
         Self {
             resolution: Resolution::Value {
@@ -568,6 +589,10 @@ pub enum Event {
         call: CallId,
         effect: crate::tool::Effect,
         key: IdemKey,
+        /// The tool is untrusted, so a person's [`Resolution::Value`] for the
+        /// call taints the run if the call is lost. Absent before 0.8.0.
+        #[serde(default, skip_serializing_if = "is_false")]
+        untrusted: bool,
     },
     ToolDone {
         call: CallId,
@@ -585,6 +610,11 @@ pub enum Event {
         /// host has answered the unknown outcome, whichever worker drives it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cancelled: Option<Cancelled>,
+        /// The model reads of this loss if the call is denied or proposed
+        /// later. Absent before 0.8.0, so older journals rebuild the
+        /// requests they recorded.
+        #[serde(default, skip_serializing_if = "is_false")]
+        noted: bool,
     },
     /// A started call ended without a result because it needs `wait` first,
     /// such as a sign-in. `tags` describe the wait for a client, as a gate's
@@ -740,7 +770,7 @@ mod tests {
                     budget_tokens: None,
                     max_child_depth: None, max_children: None,
                     max_repeat_calls: None,
-                    max_model_attempts: None,
+                    max_model_attempts: None, max_model_losses: None,
                     fallback_models: Vec::new(),
                     compact_tokens: None,
                     meta: RunMeta::default(),
@@ -760,7 +790,7 @@ mod tests {
                 pin: Pin { schema: 1, instructions: String::new(), model: "m1".into(), max_turns: 1,
                     max_repairs: 0, max_tokens: None, temperature: None, budget_tokens: None,
                     max_child_depth: None, max_children: None, max_repeat_calls: None,
-                    max_model_attempts: None, fallback_models: Vec::new(), compact_tokens: None,
+                    max_model_attempts: None, max_model_losses: None, fallback_models: Vec::new(), compact_tokens: None,
                     meta: RunMeta::default(), response_format: None, tools: BTreeMap::new(),
                     texts: Box::default(), stop_on_reject: false },
                 parent: None, tainted: false, stored: Some(Box::new(StoredCall {
@@ -807,12 +837,15 @@ mod tests {
                 by: Some("desk".into()), tags: vec![], arguments: Some(json!({"plugin": "crm@2"})) },
              json!({"kind": "tool_gated", "call": "c1", "decision": {"kind": "propose", "approval": "ap-1"},
                 "by": "desk", "arguments": {"plugin": "crm@2"}})),
-            (Event::ToolStarted { call: c1.clone(), effect: Effect::Once, key: IdemKey::new("k1") },
+            (Event::ToolStarted { call: c1.clone(), effect: Effect::Once, key: IdemKey::new("k1"), untrusted: false },
              json!({"kind": "tool_started", "call": "c1", "effect": "once", "key": "k1"})),
             (Event::ToolDone { call: c1.clone(), outcome: ToolOutcome::Ok { content: "42".into(), meta: None }, untrusted: false },
              json!({"kind": "tool_done", "call": "c1", "outcome": {"kind": "ok", "content": "42"}})),
-            (Event::ToolLost { call: c1.clone(), cancelled: None }, json!({"kind": "tool_lost", "call": "c1"})),
-            (Event::ToolLost { call: c1.clone(), cancelled: Some(Cancelled { detail: Some("paused".into()) }) },
+            (Event::ToolLost { call: c1.clone(), cancelled: None, noted: false }, json!({"kind": "tool_lost", "call": "c1"})),
+            (Event::ToolStarted { call: c1.clone(), effect: Effect::Once, key: IdemKey::new("k1"), untrusted: true },
+                json!({"kind": "tool_started", "call": "c1", "effect": "once", "key": "k1", "untrusted": true})),
+            (Event::ToolLost { call: c1.clone(), cancelled: None, noted: true }, json!({"kind": "tool_lost", "call": "c1", "noted": true})),
+            (Event::ToolLost { call: c1.clone(), cancelled: Some(Cancelled { detail: Some("paused".into()) }), noted: false },
              json!({"kind": "tool_lost", "call": "c1", "cancelled": {"detail": "paused"}})),
             (Event::ToolAwaited { call: c1.clone(),
                 wait: Wait::Connector { id: WaitId::new("sign-in"), call: c1.clone() },
@@ -902,6 +935,7 @@ mod tests {
             Event::ToolLost {
                 call: CallId::new("c1"),
                 cancelled: None,
+                noted: false,
             },
         );
         assert_eq!(serde_json::from_value::<Recorded>(raw).unwrap(), want);

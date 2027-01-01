@@ -1126,6 +1126,7 @@ mod tests {
                 call: CallId::new("c1"),
                 effect: Effect::Read,
                 key: IdemKey::new("k1"),
+                untrusted: false,
             },
             Event::ToolDone {
                 call: CallId::new("c1"),
@@ -1140,6 +1141,7 @@ mod tests {
                 cancelled: Some(Cancelled {
                     detail: Some("stop\npressed".into()),
                 }),
+                noted: true,
             },
             Event::ToolAwaited {
                 call: CallId::new("c1"),

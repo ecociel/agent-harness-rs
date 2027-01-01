@@ -53,6 +53,10 @@ impl Hooks for AllowRegistered {
 }
 
 /// Denies matching tool calls once `state.tainted` is set.
+///
+/// An untrusted tool's text taints the run, also when a person enters it with
+/// `Signal::value` for a call lost in a crash. Other text a person enters
+/// counts as trusted.
 #[derive(Clone, Debug)]
 pub struct DenyTainted {
     matcher: ToolMatcher,

@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+`SCHEMA_VERSION` stays `10`, and journals written by 0.7.0 fold to the same history.
+
+### Added
+
+- `Pin::max_model_losses` caps how many lost model calls one turn sends again. `None` allows 3.
+- `ToolTexts::lost` sets the note the model reads after the refusal of a call whose earlier run was lost.
+- `WaitId::lost` names the wait a `ToolLost` opens.
+
+### Fixed
+
+- A model call that keeps killing its worker no longer repeats without a limit. After the allowed losses the run ends `Failed`, with the number of lost calls as the detail. (#120)
+- A call that is denied, rejected, dismissed or proposed after a crash lost an earlier run of it tells the model that the earlier run may have taken effect. Losses recorded by 0.7.0 keep their text, so stored requests still rebuild. (#121)
+- A person's `Signal::value` for a lost call of an untrusted tool taints the run, as the tool's own result does. The eval checks count it too. Calls started by 0.7.0 do not record whether their tool is untrusted, so an answer to one still does not taint. (#122)
+
+### Breaking
+
+- `Pin` has `max_model_losses`, `ToolTexts` has `lost`, `Event::ToolStarted` has `untrusted`, and `Event::ToolLost` has `noted`.
+- `CallState` has `noted` and `untrusted`, and `RunState` has `model_losses`.
+
 ## 0.7.0
 
 Full Messages API support in `ecociel-agent-anthropic` (#114). `SCHEMA_VERSION` stays `10`, and journals written by 0.6.0 fold.

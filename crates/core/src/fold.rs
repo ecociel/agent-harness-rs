@@ -49,6 +49,11 @@ pub struct CallState {
     pub key: Option<IdemKey>,
     /// An earlier run of the call was lost, so it may have taken effect.
     pub lost: bool,
+    /// A later denial or proposal tells the model of that lost run. False for
+    /// a loss recorded before 0.8.0.
+    pub noted: bool,
+    /// The latest start was of an untrusted tool.
+    pub untrusted: bool,
     /// The call has started or a person approved it, so no later ruling
     /// changes its arguments.
     pub fixed: bool,
@@ -135,11 +140,14 @@ pub struct RunState {
     pub repeat: Option<RepeatStreak>,
     /// Model starts in the current turn. Used by the default recover policy.
     pub model_attempts: u32,
+    /// Model calls lost in the current turn.
+    pub model_losses: u32,
     /// A context-length failure is waiting for one compaction before retry.
     pub compact_now: bool,
     /// Compaction already ran for this turn number.
     pub block_through: Option<u32>,
-    /// An untrusted tool has returned content. Sticky for the rest of the run.
+    /// An untrusted tool has returned content, or a person entered it for a
+    /// lost call. Sticky for the rest of the run.
     pub tainted: bool,
     /// Admission hooks have already run once for this journal.
     pub before_run_done: bool,
@@ -181,6 +189,7 @@ impl RunState {
             repairs: 0,
             repeat: None,
             model_attempts: 0,
+            model_losses: 0,
             compact_now: false,
             block_through: None,
             tainted: false,
@@ -294,6 +303,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 s.model_override = None;
                 s.fallback_index = None;
                 s.model_attempts = 1;
+                s.model_losses = 0;
                 s.compact_now = false;
                 s.context_edits = 0;
                 if s.block_through.is_some_and(|turn| s.turn > turn) {
@@ -378,7 +388,10 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 }
             }
         }
-        Event::ModelLost { .. } => State::Compose,
+        Event::ModelLost { .. } => {
+            s.model_losses = s.model_losses.saturating_add(1);
+            State::Compose
+        }
         Event::ToolGated {
             call,
             decision,
@@ -411,10 +424,16 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                 settle(&mut s)
             }
         }
-        Event::ToolStarted { call, effect, key } => {
+        Event::ToolStarted {
+            call,
+            effect,
+            key,
+            untrusted,
+        } => {
             let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
             c.started = Some(*effect);
             c.key = Some(key.clone());
+            c.untrusted = *untrusted;
             c.fixed = true;
             State::Tools
         }
@@ -429,18 +448,23 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
             call_mut(&mut s.calls, call).ok_or_else(illegal)?.outcome = Some(outcome.clone());
             settle(&mut s)
         }
-        Event::ToolLost { call, cancelled } => {
+        Event::ToolLost {
+            call,
+            cancelled,
+            noted,
+        } => {
             if cancelled.is_some() {
                 s.cancelled = cancelled.clone();
             }
             let c = call_mut(&mut s.calls, call).ok_or_else(illegal)?;
             c.lost = true;
+            c.noted |= *noted;
             match c.started.take() {
                 Some(Effect::Read | Effect::Idempotent | Effect::Atomic) => c.decision = None,
                 Some(Effect::Once) | None => {
                     c.key = None;
                     s.waits.push(Wait::UnknownOutcome {
-                        id: WaitId::new(format!("lost-{}", rec.seq)),
+                        id: WaitId::lost(rec.seq),
                         call: call.clone(),
                     });
                 }
@@ -518,6 +542,7 @@ pub fn fold_one(mut s: RunState, rec: &Recorded) -> Result<RunState, FoldError> 
                             meta: None,
                         });
                         c.started = None;
+                        s.tainted |= c.untrusted;
                     }
                 }
                 (Wait::UnknownOutcome { call, .. }, Resolution::Rejected { reason }) => {
@@ -725,6 +750,8 @@ fn open_call(call: &ToolCall) -> CallState {
         started: None,
         key: None,
         lost: false,
+        noted: false,
+        untrusted: false,
         fixed: false,
         outcome: call
             .invalid
@@ -843,6 +870,17 @@ fn reply(c: &CallState, texts: &ToolTexts) -> String {
             .map_or(default, |text| text.replace(slot, value))
     };
     let plain = |text: &Option<String>, default: &str| text.clone().unwrap_or(default.into());
+    // A refusal alone would read as if the call never ran.
+    let after_loss = |text: String| {
+        if !c.noted {
+            return text;
+        }
+        let lost = plain(
+            &texts.lost,
+            "an earlier run of this call may have taken effect",
+        );
+        format!("{text}\n{lost}")
+    };
     match &c.outcome {
         Some(ToolOutcome::Ok { content, .. }) => content.clone(),
         Some(ToolOutcome::Failed { message }) => message.clone(),
@@ -861,14 +899,14 @@ fn reply(c: &CallState, texts: &ToolTexts) -> String {
             } else {
                 format!("denied: {reason}")
             };
-            fill(text, "{reason}", reason, default)
+            after_loss(fill(text, "{reason}", reason, default))
         }
-        Some(ToolOutcome::Proposed { approval }) => fill(
+        Some(ToolOutcome::Proposed { approval }) => after_loss(fill(
             &texts.proposed,
             "{approval}",
             approval,
             format!("proposed for approval: {approval}"),
-        ),
+        )),
         Some(ToolOutcome::Cancelled) => plain(&texts.cancelled, "cancelled"),
         Some(ToolOutcome::Unknown) => plain(&texts.unknown, "outcome unknown"),
         None => plain(&texts.skipped, "skipped"),
@@ -913,13 +951,13 @@ pub(crate) mod tests {
             finish: FinishReason::ToolCalls };
         let gate = |call, decision| Event::ToolGated { call: CallId::new(call), decision, by: None, tags: vec![], arguments: None };
         let ask = |call, wait| gate(call, Decision::Await { wait });
-        let start = |call, effect| Event::ToolStarted { call: CallId::new(call), effect, key: IdemKey::new(call) };
+        let start = |call, effect| Event::ToolStarted { call: CallId::new(call), effect, key: IdemKey::new(call), untrusted: false };
         let resolved = |wait, signal| Event::WaitResolved { wait: WaitId::new(wait), signal };
         let failed = |recovery| Event::ModelFailed { turn: 1, class: ErrorClass::Transient, recovery, hook: None,
             usage: Usage::default(), message: String::new() };
         let pin = Pin { schema: 1, instructions: String::new(), model: "m".into(), max_turns: 8,
             max_repairs: 1, max_tokens: None, budget_tokens: None, temperature: None, max_child_depth: None,
-            max_children: None, max_repeat_calls: None, max_model_attempts: None, fallback_models: Vec::new(),
+            max_children: None, max_repeat_calls: None, max_model_attempts: None, max_model_losses: None, fallback_models: Vec::new(),
             compact_tokens: None, meta: RunMeta::default(), response_format: None, tools: BTreeMap::new(),
             texts: Box::default(), stop_on_reject: false };
         let kb = HistoryEdit { from: 0, to: 0, insert: vec![msg(Role::System, "kb")], source: None, usage: Usage::default() };
@@ -945,8 +983,8 @@ pub(crate) mod tests {
             (gate("c3", Decision::Allow), S::Tools),
             (start("c2", Effect::Once), S::Tools),
             (start("c3", Effect::Once), S::Tools),
-            (Event::ToolLost { call: c("c2"), cancelled: None }, S::Tools),
-            (Event::ToolLost { call: c("c3"), cancelled: None }, S::Suspended),
+            (Event::ToolLost { call: c("c2"), cancelled: None, noted: false }, S::Tools),
+            (Event::ToolLost { call: c("c3"), cancelled: None, noted: false }, S::Suspended),
             (Event::RunClaimed { epoch: Epoch::new(1) }, S::Suspended),
             (resolved("lost-22", Signal::expired()), S::Suspended),
             (resolved("lost-21", Signal::value("sent", None)), S::Compose),
@@ -1057,6 +1095,7 @@ pub(crate) mod tests {
             call: c(id),
             effect,
             key: IdemKey::new(id),
+            untrusted: false,
         };
         let resolved = |id: &str, signal| Event::WaitResolved {
             wait: w(id),
@@ -1171,6 +1210,7 @@ pub(crate) mod tests {
             cancelled: Some("stopped while running".into()),
             unknown: Some("outcome unknown: check first".into()),
             skipped: Some("not run".into()),
+            lost: Some("it may have run before".into()),
         };
         assert_eq!(
             read(Pin {
@@ -1214,6 +1254,8 @@ pub(crate) mod tests {
             started: Some(Effect::Read),
             key: None,
             lost: false,
+            noted: false,
+            untrusted: false,
             fixed: false,
             outcome: None,
         });
@@ -1394,6 +1436,7 @@ pub(crate) mod tests {
             max_children: None,
             max_repeat_calls: None,
             max_model_attempts: None,
+            max_model_losses: None,
             fallback_models: Vec::new(),
             compact_tokens: None,
             meta: RunMeta::default(),
@@ -1482,6 +1525,7 @@ pub(crate) mod tests {
             max_children: None,
             max_repeat_calls: None,
             max_model_attempts: None,
+            max_model_losses: None,
             fallback_models: Vec::new(),
             compact_tokens: None,
             meta: RunMeta::default(),
@@ -1552,6 +1596,7 @@ pub(crate) mod tests {
             max_children: None,
             max_repeat_calls: None,
             max_model_attempts: None,
+            max_model_losses: None,
             fallback_models: Vec::new(),
             compact_tokens: None,
             meta: RunMeta::default(),
@@ -1641,6 +1686,7 @@ pub(crate) mod tests {
             max_children: None,
             max_repeat_calls: None,
             max_model_attempts: None,
+            max_model_losses: None,
             fallback_models: Vec::new(),
             compact_tokens: None,
             meta: RunMeta::default(),
@@ -1703,6 +1749,7 @@ pub(crate) mod tests {
             max_children: None,
             max_repeat_calls: None,
             max_model_attempts: None,
+            max_model_losses: None,
             fallback_models: Vec::new(),
             compact_tokens: None,
             meta: RunMeta::default(),
@@ -1812,6 +1859,7 @@ pub(crate) mod tests {
             max_children: None,
             max_repeat_calls: None,
             max_model_attempts: None,
+            max_model_losses: None,
             fallback_models: Vec::new(),
             compact_tokens: None,
             meta: RunMeta::default(),
@@ -1933,6 +1981,8 @@ pub(crate) mod tests {
             started: None,
             key: None,
             lost: false,
+            noted: false,
+            untrusted: false,
             fixed: false,
             outcome: None,
         };
@@ -2155,6 +2205,7 @@ pub(crate) mod tests {
                     max_children: None,
                     max_repeat_calls: None,
                     max_model_attempts: None,
+                    max_model_losses: None,
                     fallback_models: Vec::new(),
                     compact_tokens: None,
                     meta: RunMeta::default(),
@@ -2195,6 +2246,8 @@ pub(crate) mod tests {
             started: None,
             key: None,
             lost: false,
+            noted: false,
+            untrusted: false,
             fixed: false,
             outcome: None,
         });
@@ -2258,6 +2311,8 @@ pub(crate) mod tests {
             started: None,
             key: None,
             lost: false,
+            noted: false,
+            untrusted: false,
             fixed: false,
             outcome: None,
         });
@@ -2324,6 +2379,8 @@ pub(crate) mod tests {
             started: None,
             key: None,
             lost: false,
+            noted: false,
+            untrusted: false,
             fixed: false,
             outcome: Some(ToolOutcome::Ok {
                 content: "42".into(),

@@ -71,7 +71,7 @@ pub(super) fn held(effect: Effect, release: &Arc<AtomicBool>) -> ToolRegistry {
 
 /// Polls a run until it waits on a call that never returns, then drops it,
 /// as a worker that dies mid-call would.
-fn die_mid_call<F: Future>(run: F) {
+pub(super) fn die_mid_call<F: Future>(run: F) {
     let mut run = std::pin::pin!(run);
     assert!(
         run.as_mut()
@@ -263,6 +263,7 @@ fn stop_settles_the_calls_a_dead_worker_left_open_as_unknown() {
             Event::ToolLost {
                 call: CallId::new("c1"),
                 cancelled: None,
+                noted: true,
             },
             unknown("c2"),
             stopping.clone(),
@@ -298,6 +299,7 @@ fn stop_settles_the_calls_a_dead_worker_left_open_as_unknown() {
             Event::ToolLost {
                 call: CallId::new("c1"),
                 cancelled: None,
+                noted: true,
             },
             stopping,
             ended,

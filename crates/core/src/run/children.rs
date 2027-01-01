@@ -363,6 +363,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             call: id.clone(),
             effect: Effect::Idempotent,
             key: key.clone(),
+            untrusted: false,
         };
         let child_pin = ChildPin {
             pin: narrow_pin(&pin, state.usage.total(), &child_limits(&call.arguments)),
