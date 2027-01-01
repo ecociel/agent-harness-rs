@@ -730,6 +730,8 @@ mod tests {
             started: None,
             key: None,
             lost: false,
+            noted: false,
+            untrusted: false,
             fixed: false,
             outcome: None,
         }];
@@ -862,6 +864,8 @@ mod tests {
             started: None,
             key: None,
             lost: false,
+            noted: false,
+            untrusted: false,
             fixed: false,
             outcome: None,
         }];

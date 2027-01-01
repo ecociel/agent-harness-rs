@@ -328,6 +328,7 @@ pub(super) fn cancel_batch(state: &RunState, start: &Event, detail: Option<&str>
                             cancelled: Some(Cancelled {
                                 detail: detail.map(str::to_owned),
                             }),
+                            noted: true,
                         });
                     }
                     Some(_) => batch.push(Event::ToolDone {

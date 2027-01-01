@@ -205,6 +205,7 @@ fn default_agent_redacts_retries_and_allows_registered_behind_user_hooks() {
             max_children: None,
             max_repeat_calls: None,
             max_model_attempts: Some(2),
+            max_model_losses: None,
             fallback_models: Vec::new(),
             compact_tokens: None,
             meta: Default::default(),

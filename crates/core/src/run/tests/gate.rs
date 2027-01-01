@@ -564,6 +564,7 @@ fn host_texts() -> ToolTexts {
         cancelled: Some("stopped while running".into()),
         unknown: Some("outcome unknown: check first".into()),
         skipped: Some("not run: the turn ended first".into()),
+        lost: Some("it may have run before".into()),
     }
 }
 

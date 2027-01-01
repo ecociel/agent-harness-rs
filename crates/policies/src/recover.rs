@@ -201,6 +201,7 @@ mod tests {
             max_children: None,
             max_repeat_calls: None,
             max_model_attempts: Some(2),
+            max_model_losses: None,
             fallback_models: vec!["backup".into()],
             compact_tokens: None,
             meta: Default::default(),

@@ -231,10 +231,11 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
         let started: Vec<Event> = batch
             .iter()
             .zip(&keys)
-            .map(|((c, _), key)| Event::ToolStarted {
+            .map(|((c, tool), key)| Event::ToolStarted {
                 call: c.call.id.clone(),
                 effect: Effect::Read,
                 key: key.clone(),
+                untrusted: tool.spec().untrusted,
             })
             .collect();
         let start_key = step_key(&state.id, fence.epoch, state.seq, EventKind::ToolStarted);
@@ -293,6 +294,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
             call: c.call.id.clone(),
             effect: tool.spec().effect,
             key: key.clone(),
+            untrusted: tool.spec().untrusted,
         };
         let state = self.record_step(state, fence, started).await?;
         let runs = c.runs();

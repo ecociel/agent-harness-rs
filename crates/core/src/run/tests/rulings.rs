@@ -358,7 +358,7 @@ fn the_detail_of_a_cancel_that_waits_is_journaled_redacted_then_capped() {
     let lost = serde_json::to_value(&log_of(&worker, &case.run).last().unwrap().event).unwrap();
     assert_eq!(
         lost,
-        json!({"kind": "tool_lost", "call": "c1", "cancelled": {"detail": want}})
+        json!({"kind": "tool_lost", "call": "c1", "cancelled": {"detail": want}, "noted": true})
     );
 
     let answer = Signal::value("paid", None);

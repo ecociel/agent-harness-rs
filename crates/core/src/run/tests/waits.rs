@@ -820,9 +820,16 @@ fn a_crash_at_any_write_around_a_sign_in_ends_the_same() {
                 .map(|(_, request)| request)
                 .collect();
             assert_eq!(rebuilt, sent, "{at}");
+            // The dismissed call says so when a crash lost a run of it.
+            let mut history = want.history.clone();
+            if lost(&log, "c3") > 0 {
+                let id = Some(CallId::new("c3"));
+                let c3 = history.iter_mut().find(|m| m.tool_call_id == id).unwrap();
+                c3.content += "\nan earlier run of this call may have taken effect";
+            }
             assert_eq!(
                 (state.state, state.stop, &state.history),
-                (want.state, want.stop, &want.history),
+                (want.state, want.stop, &history),
                 "{at}"
             );
             assert_eq!(tally(&log), tally(&want_log), "{at}");
