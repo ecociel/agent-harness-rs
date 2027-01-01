@@ -38,6 +38,11 @@
 //! at the drive's epoch, so a takeover worker's claim fences it. A spawn
 //! that started its child in this drive is recorded before that stop.
 //!
+//! A stop or a cancel also records a child that a lost spawn left unnamed. A
+//! stop that lands before the child's journal exists cannot, so the worker
+//! that then starts the child, or the next `run_child`, ends the child
+//! `Cancelled` and records it on the stopped parent.
+//!
 //! `start_background` is a runner builtin. When the pin lists it, the model
 //! sees its spec. The runner starts the child, then appends `ChildSpawned`
 //! with `ToolDone` in one parent write. The child inherits a narrowed pin.

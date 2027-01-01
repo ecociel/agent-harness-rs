@@ -15,11 +15,16 @@
 - A model call that keeps killing its worker no longer repeats without a limit. After the allowed losses the run ends `Failed`, with the number of lost calls as the detail. (#120)
 - A call that is denied, rejected, dismissed or proposed after a crash lost an earlier run of it tells the model that the earlier run may have taken effect. Losses recorded by 0.7.0 keep their text, so stored requests still rebuild. (#121)
 - A person's `Signal::value` for a lost call of an untrusted tool taints the run, as the tool's own result does. The eval checks count it too. Calls started by 0.7.0 do not record whether their tool is untrusted, so an answer to one still does not taint. (#122)
+- A cancel or a stop records the child of a `start_background` call whose worker died before recording it, so `LineageReader::children` returns the child. (#110)
+- A child started after its parent was stopped no longer runs. The worker that started it, or the next `run_child`, ends it `Cancelled` and records it on the parent. A parent's `stop` that lands while a `run_child` of a child it does not name yet is starting can still miss that child. (#110)
+- An ended child is reported to its parent once, at the seq of its `RunEnded`, so a running parent's model no longer reads the answer twice. Tokens a grandchild reports after that no longer reach the parent, and do not count toward its `budget_tokens`. (#111)
+- Workers forked from one process no longer share a claim key, which let both drive a run and run an `Effect::Once` tool twice. (#112)
 
 ### Breaking
 
 - `Pin` has `max_model_losses`, `ToolTexts` has `lost`, `Event::ToolStarted` has `untrusted`, and `Event::ToolLost` has `noted`.
 - `CallState` has `noted` and `untrusted`, and `RunState` has `model_losses`.
+- `EDGES` allows `ChildSpawned` in `Gate`, `Suspended`, `Closing`, `Stopped` and `Failed`. 0.7.0 cannot fold a journal that has one there.
 
 ## 0.7.0
 

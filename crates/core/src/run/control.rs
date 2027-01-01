@@ -146,7 +146,8 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
     /// Stops a run no one is driving and ends it, with `reason` and `detail`
     /// on `RunStopping` and `RunEnded`. Legal once the run has started. A
     /// call that started and has no result gets `ToolDone` `Unknown`, and
-    /// open waits close. A run already closing ends with its own reason, and
+    /// open waits close. A child that a `start_background` call started and
+    /// the run has not recorded gets its `ChildSpawned` first. A run already closing ends with its own reason, and
     /// an ended run comes back unchanged with nothing written. A driven run
     /// stops through its [`CancelToken`]. A run parked on an unknown outcome
     /// ends here without an answer, where a token writes nothing. A worker
@@ -224,17 +225,20 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
 
     /// Appends each batch `derive` makes from the folded state until it makes
     /// none. Writes at `epoch`, or at the journal's epoch when it is `None`.
-    async fn write_derived(
+    /// A batch first records the children a lost spawn left unnamed.
+    pub(super) async fn write_derived(
         &mut self,
         mut state: RunState,
         epoch: Option<Epoch>,
         derive: impl Fn(&RunState) -> Result<Vec<Event>, crate::HarnessError>,
     ) -> Result<RunState, crate::HarnessError> {
         for _ in 0..32 {
-            let batch = derive(&state)?;
-            if batch.is_empty() {
+            let derived = derive(&state)?;
+            if derived.is_empty() {
                 return Ok(state);
             }
+            let mut batch = self.unnamed_children(&state).await?;
+            batch.extend(derived);
             let fence = Fence::new(epoch.unwrap_or(state.epoch));
             let key = stop_key(&state.id, state.seq);
             state = match self.write_batch_step(state, fence, key, &batch).await {
@@ -254,7 +258,7 @@ impl<J: Journal, M: ModelProvider, C: Clock, W: Waker, G: Engine> Agent<J, M, C,
 /// The next write of a host stop, from the folded state alone. A started call
 /// without a result gets `ToolDone` `Unknown`, then the run gets
 /// `RunStopping`, then `RunEnded` as any closing run does.
-fn stop_batch(
+pub(super) fn stop_batch(
     state: &RunState,
     start: Option<&Input>,
     reason: StopReason,

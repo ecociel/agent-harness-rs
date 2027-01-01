@@ -6,6 +6,7 @@ use std::task::{Context, Poll};
 
 use super::stop::{Crash, held};
 use super::*;
+use crate::run::write::claim_nonce;
 
 /// [`Shared`], with a yield after each append and each read, so another
 /// worker can run between any two journal calls.
@@ -474,5 +475,19 @@ fn a_retry_runs_after_its_sleep_even_when_the_clock_stands_still() {
             worker.clock.0.load(Ordering::SeqCst)
         ),
         (2, 1)
+    );
+}
+
+/// A fork copies the thread's `RandomState` seed into every worker.
+#[test]
+fn claims_of_forked_workers_differ_under_one_seed() {
+    use std::time::SystemTime;
+    let seed = std::hash::RandomState::new();
+    let now = SystemTime::UNIX_EPOCH;
+    let nonce = claim_nonce(&seed, 1, now);
+    assert_ne!(nonce, claim_nonce(&seed, 2, now));
+    assert_ne!(
+        nonce,
+        claim_nonce(&seed, 1, now + Duration::from_nanos(100))
     );
 }
