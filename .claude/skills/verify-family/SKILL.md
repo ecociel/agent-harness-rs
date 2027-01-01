@@ -72,10 +72,10 @@ Do not loosen a rule to make the sweep pass. Change a rule only when the docs or
 
 ## Keep it in step
 
-The sweep was last checked against the covered code at commit `97c4bef`. List the changes since then:
+The sweep was last checked against the covered code at commit `40a139e`. List the changes since then:
 
 ```sh
-git log --oneline 97c4bef.. -- crates/core/src/run crates/core/src/lineage.rs crates/core/src/fold.rs crates/core/src/wake.rs ':!crates/core/src/run/tests*'
+git log --oneline 40a139e.. -- crates/core/src/run crates/core/src/lineage.rs crates/core/src/fold.rs crates/core/src/wake.rs ':!crates/core/src/run/tests*'
 ```
 
 If a change adds a way to start, end or report a run, add an actor or a scenario for it. Move the commit forward only after all three commands above pass at the new commit.
