@@ -231,6 +231,7 @@ fn usage_of(usage: Option<&Value>) -> Usage {
         input: num("/prompt_tokens"),
         output: num("/completion_tokens"),
         cached: num("/prompt_tokens_details/cached_tokens"),
+        cache_written: 0,
         reasoning: num("/completion_tokens_details/reasoning_tokens"),
     }
 }

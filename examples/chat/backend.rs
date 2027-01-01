@@ -860,7 +860,6 @@ fn usage(input: u64, output: u64) -> Usage {
     Usage {
         input,
         output,
-        cached: 0,
-        reasoning: 0,
+        ..Usage::default()
     }
 }

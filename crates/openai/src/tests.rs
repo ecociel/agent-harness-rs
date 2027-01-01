@@ -173,6 +173,7 @@ fn usage_comes_from_the_last_chunk() {
             input: 1043,
             output: 12,
             cached: 1024,
+            cache_written: 0,
             reasoning: 0
         }
     );
@@ -256,6 +257,7 @@ fn a_whole_reply_is_asked_for_when_no_one_listens() {
                 input: 2048,
                 output: 300,
                 cached: 1920,
+                cache_written: 0,
                 reasoning: 192
             }
         )

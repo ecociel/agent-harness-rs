@@ -129,8 +129,13 @@ pub struct Request {
 pub struct Usage {
     pub input: u64,
     pub output: u64,
+    /// The part of `input` read from the provider's prompt cache.
     #[serde(skip_serializing_if = "is_zero")]
     pub cached: u64,
+    /// The part of `input` written to the provider's prompt cache. 0 for a
+    /// provider that does not report it.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cache_written: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub reasoning: u64,
 }
@@ -140,8 +145,8 @@ fn is_zero(n: &u64) -> bool {
 }
 
 impl Usage {
-    /// Input plus output. Cached and reasoning tokens are subsets reported for
-    /// pricing and are not added again.
+    /// Input plus output. Cached, cache-written and reasoning tokens are subsets
+    /// reported for pricing and are not added again.
     pub fn total(&self) -> u64 {
         self.input.saturating_add(self.output)
     }
@@ -151,6 +156,7 @@ impl Usage {
             input: self.input.saturating_add(o.input),
             output: self.output.saturating_add(o.output),
             cached: self.cached.saturating_add(o.cached),
+            cache_written: self.cache_written.saturating_add(o.cache_written),
             reasoning: self.reasoning.saturating_add(o.reasoning),
         }
     }
@@ -160,6 +166,7 @@ impl Usage {
             input: self.input.saturating_sub(o.input),
             output: self.output.saturating_sub(o.output),
             cached: self.cached.saturating_sub(o.cached),
+            cache_written: self.cache_written.saturating_sub(o.cache_written),
             reasoning: self.reasoning.saturating_sub(o.reasoning),
         }
     }
@@ -289,11 +296,12 @@ mod tests {
         }
     }
 
-    fn usage(input: u64, output: u64, cached: u64, reasoning: u64) -> Usage {
+    fn usage([input, output, cached, cache_written, reasoning]: [u64; 5]) -> Usage {
         Usage {
             input,
             output,
             cached,
+            cache_written,
             reasoning,
         }
     }
@@ -427,7 +435,7 @@ mod tests {
             text: "calling".into(),
             tool_calls: vec![call()],
             finish: FinishReason::ToolCalls,
-            usage: usage(10, 5, 3, 0),
+            usage: usage([10, 5, 3, 0, 0]),
             opaque: Some(json!("resp-9")),
             source: Some("verify".into()),
         };
@@ -472,20 +480,27 @@ mod tests {
 
     #[test]
     fn usage_totals_and_adds() {
-        let a = usage(10, 5, 2, 1);
+        let a = usage([10, 5, 2, 3, 1]);
+        let b = usage([1, 2, 3, 4, 5]);
         assert_eq!(a.total(), 15);
-        assert_eq!(a.add(&usage(1, 2, 3, 4)), usage(11, 7, 5, 5));
+        assert_eq!(a.add(&b), usage([11, 7, 5, 7, 6]));
+        assert_eq!(a.add(&b).saturating_sub(&a), b);
+        round_trip(
+            &a,
+            json!({"input": 10, "output": 5, "cached": 2, "cache_written": 3, "reasoning": 1}),
+        );
         round_trip(&Usage::default(), json!({"input": 0, "output": 0}));
     }
 
     #[test]
     fn usage_saturates_instead_of_overflowing() {
         let max = u64::MAX;
+        assert_eq!(usage([max; 5]).add(&usage([1; 5])), usage([max; 5]));
+        assert_eq!(usage([max, 1, 0, 0, 0]).total(), max);
         assert_eq!(
-            usage(max, max, max, max).add(&usage(1, 1, 1, 1)),
-            usage(max, max, max, max)
+            usage([1; 5]).saturating_sub(&usage([2; 5])),
+            Usage::default()
         );
-        assert_eq!(usage(max, 1, 0, 0).total(), max);
     }
 
     #[test]

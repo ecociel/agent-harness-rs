@@ -247,17 +247,20 @@ fn finish(reason: Option<&str>, calls: bool, usage: Usage) -> Result<FinishReaso
 }
 
 /// The API counts cached tokens apart from `input_tokens`. `Usage::input` is
-/// all of them, and `Usage::cached` the ones read from the cache.
+/// all of them, `Usage::cached` the ones read from the cache, and
+/// `Usage::cache_written` the ones written to it.
 fn usage_of(usage: &Map<String, Value>) -> Usage {
     let count = |value: Option<&Value>| value.and_then(Value::as_u64).unwrap_or(0);
     let num = |key: &str| count(usage.get(key));
     let cached = num("cache_read_input_tokens");
+    let cache_written = num("cache_creation_input_tokens");
     Usage {
         input: num("input_tokens")
             .saturating_add(cached)
-            .saturating_add(num("cache_creation_input_tokens")),
+            .saturating_add(cache_written),
         output: num("output_tokens"),
         cached,
+        cache_written,
         reasoning: count(
             usage
                 .get("output_tokens_details")

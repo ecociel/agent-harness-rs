@@ -1540,8 +1540,7 @@ pub(crate) mod tests {
             usage: Usage {
                 input: 4,
                 output: 0,
-                cached: 0,
-                reasoning: 0,
+                ..Usage::default()
             },
             untrusted: false,
         };
@@ -1634,8 +1633,7 @@ pub(crate) mod tests {
                     usage: Usage {
                         input: 10,
                         output: 0,
-                        cached: 0,
-                        reasoning: 0,
+                        ..Usage::default()
                     },
                     untrusted: false,
                 },
@@ -1652,8 +1650,7 @@ pub(crate) mod tests {
                     usage: Usage {
                         input: 5,
                         output: 2,
-                        cached: 0,
-                        reasoning: 0,
+                        ..Usage::default()
                     },
                     untrusted: false,
                 },
@@ -1714,8 +1711,7 @@ pub(crate) mod tests {
                     usage: Usage {
                         input: 9,
                         output: 6,
-                        cached: 0,
-                        reasoning: 0,
+                        ..Usage::default()
                     },
                     untrusted: false,
                 },
@@ -1831,8 +1827,7 @@ pub(crate) mod tests {
                 usage: Usage {
                     input: 7,
                     output: 3,
-                    cached: 0,
-                    reasoning: 0,
+                    ..Usage::default()
                 },
                 message: String::new(),
             },

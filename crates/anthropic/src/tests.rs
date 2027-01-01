@@ -193,6 +193,7 @@ fn streamed_text_reaches_the_deltas() {
             input: 1125,
             output: 12,
             cached: 1000,
+            cache_written: 100,
             reasoning: 0
         }
     );
@@ -369,18 +370,19 @@ fn every_stop_reason_maps_to_a_finish_or_an_error() {
 fn usage_counts_cache_reads_and_writes_as_input() {
     #[rustfmt::skip]
     let table = [
-        (json!({"input_tokens": 10, "output_tokens": 4}), [10, 4, 0, 0]),
-        (json!({"input_tokens": 10, "output_tokens": 4, "cache_creation_input_tokens": 200}), [210, 4, 0, 0]),
-        (json!({"input_tokens": 10, "output_tokens": 4, "cache_read_input_tokens": 200}), [210, 4, 200, 0]),
+        (json!({"input_tokens": 10, "output_tokens": 4}), [10, 4, 0, 0, 0]),
+        (json!({"input_tokens": 10, "output_tokens": 4, "cache_creation_input_tokens": 200}), [210, 4, 0, 200, 0]),
+        (json!({"input_tokens": 10, "output_tokens": 4, "cache_read_input_tokens": 200}), [210, 4, 200, 0, 0]),
         (json!({"input_tokens": 10, "output_tokens": 40, "cache_read_input_tokens": 200, "cache_creation_input_tokens": 30,
-            "output_tokens_details": {"thinking_tokens": 25}}), [240, 40, 200, 25]),
+            "output_tokens_details": {"thinking_tokens": 25}}), [240, 40, 200, 30, 25]),
     ];
-    for (usage, [input, output, cached, reasoning]) in table {
+    for (usage, [input, output, cached, cache_written, reasoning]) in table {
         let reply = whole(json!({"content": [], "stop_reason": "end_turn", "usage": usage}));
         let want = Usage {
             input,
             output,
             cached,
+            cache_written,
             reasoning,
         };
         assert_eq!(reply.unwrap().usage, want, "{usage}");

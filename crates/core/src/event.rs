@@ -225,7 +225,7 @@ pub struct HistoryEdit {
 }
 
 fn usage_empty(usage: &crate::Usage) -> bool {
-    usage.input == 0 && usage.output == 0 && usage.cached == 0 && usage.reasoning == 0
+    *usage == crate::Usage::default()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -812,7 +812,7 @@ mod tests {
                 "request": {"model": "m1", "params": {"max_tokens": 64}, "tools": [],
                     "edits": [{"from": 0, "to": 0, "with": [hi_json]}], "hash": hash.as_str()}})),
             (Event::ModelDone { turn: 1, reply: msg(Role::Assistant, "yo"),
-                usage: Usage { input: 3, output: 1, cached: 0, reasoning: 0 },
+                usage: Usage { input: 3, output: 1, ..Usage::default() },
                 finish: crate::model::FinishReason::Stop },
              json!({"kind": "model_done", "turn": 1, "reply": {"role": "assistant", "content": "yo"},
                 "usage": {"input": 3, "output": 1}})),
@@ -1017,8 +1017,7 @@ mod tests {
             usage: Usage {
                 input: 12,
                 output: 3,
-                cached: 0,
-                reasoning: 0,
+                ..Usage::default()
             },
             message: String::new(),
         };

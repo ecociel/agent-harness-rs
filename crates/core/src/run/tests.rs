@@ -2763,8 +2763,7 @@ fn a_spawn_journals_the_narrowed_pin() {
         Usage {
             input: 20,
             output: 0,
-            cached: 0,
-            reasoning: 0,
+            ..Usage::default()
         },
     );
     let mut worker = background_agent(MemJournal::new(), vec![Ok(spawn), Ok(text("done"))]);
@@ -2822,16 +2821,14 @@ fn child_usage_is_added_to_the_parent() {
         Usage {
             input: 10,
             output: 0,
-            cached: 0,
-            reasoning: 0,
+            ..Usage::default()
         },
     );
     let mut child_done = text("child");
     child_done.usage = Usage {
         input: 25,
         output: 0,
-        cached: 0,
-        reasoning: 0,
+        ..Usage::default()
     };
     let mut worker = background_agent(
         MemJournal::new(),
@@ -2876,15 +2873,13 @@ fn parked_then_terminal_child_credits_usage_once() {
     park_call.usage = Usage {
         input: 8,
         output: 0,
-        cached: 0,
-        reasoning: 0,
+        ..Usage::default()
     };
     let mut done_usage = text("after");
     done_usage.usage = Usage {
         input: 4,
         output: 2,
-        cached: 0,
-        reasoning: 0,
+        ..Usage::default()
     };
     let mut worker = test_agent(
         MemJournal::new(),
@@ -3513,8 +3508,7 @@ fn model_failed_usage_folds_into_state_and_counts_toward_budget() {
         usage: Usage {
             input: 4,
             output: 2,
-            cached: 0,
-            reasoning: 0,
+            ..Usage::default()
         },
         message: "partial failure".into(),
     };
@@ -3522,8 +3516,7 @@ fn model_failed_usage_folds_into_state_and_counts_toward_budget() {
     tool_reply.usage = Usage {
         input: 4,
         output: 0,
-        cached: 0,
-        reasoning: 0,
+        ..Usage::default()
     };
     let mut worker = test_agent(
         MemJournal::new(),

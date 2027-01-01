@@ -129,7 +129,7 @@ let model = Anthropic::new(transport)
 - **Failed calls.** The result of a call that settled as `ToolOutcome::Failed` is sent with `is_error: true`.
 - **Caching.** `with_cache` sends two markers. One is after the first system message, which is `Pin::instructions`, and one is on the last block. A new run with the same tools and instructions reads both from the cache, and the next request of a run reads the whole request before it. Set the instructions for this. Without them, the first marker comes after whatever system message the host sent first, or is left out if there is none. `Cache::FiveMinutes` is for turns less than 5 minutes apart, and `Cache::OneHour` for turns 5 to 60 minutes apart. `Cache::OneHourPrefix` keeps the first marker for an hour and the last for five minutes.
 - **What loses the cache.** A change of tools during a run loses all of it. After a system message added during the run, the next request reads only the tools and the first system message, because this crate sends all system text at the front. The same happens on every call if `Hooks::before_model` adds text on every call. That text is gone from the next request, and so is the cache entry that ended after it. Text that should stay is appended as a user message through `Hooks::context`.
-- **Usage.** `Usage::input` counts every input token, cache reads and writes included. `Usage::cached` counts the reads.
+- **Usage.** `Usage::input` counts every input token, cache reads and writes included. `Usage::cached` counts the reads and `Usage::cache_written` the writes.
 - **Not covered.** Server tools, the MCP connector, batches, the Files API, citations and server-side compaction.
 
 ## Examples
